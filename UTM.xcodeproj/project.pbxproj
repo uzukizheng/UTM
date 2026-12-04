@@ -773,7 +773,9 @@
 		CE9B15412B11A74E003A32DD /* UTMRemoteKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE9B15402B11A74E003A32DD /* UTMRemoteKeyManager.swift */; };
 		CE9B15422B11A74E003A32DD /* UTMRemoteKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE9B15402B11A74E003A32DD /* UTMRemoteKeyManager.swift */; };
 		CE9B15432B11A74E003A32DD /* UTMRemoteKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE9B15402B11A74E003A32DD /* UTMRemoteKeyManager.swift */; };
+		B21F3755E8F4D55CC3D3D4B7 /* UTMRemoteRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D6531E233D94B9C182E2B8B /* UTMRemoteRelay.swift */; };
 		CE9B15442B11A74E003A32DD /* UTMRemoteKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE9B15402B11A74E003A32DD /* UTMRemoteKeyManager.swift */; };
+		F33D127346747EEC6D569D96 /* UTMRemoteRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D6531E233D94B9C182E2B8B /* UTMRemoteRelay.swift */; };
 		CE9B15472B12A87E003A32DD /* GenerateKey.c in Sources */ = {isa = PBXBuildFile; fileRef = CE9B15462B12A87E003A32DD /* GenerateKey.c */; };
 		CE9B15482B12A87E003A32DD /* GenerateKey.c in Sources */ = {isa = PBXBuildFile; fileRef = CE9B15462B12A87E003A32DD /* GenerateKey.c */; };
 		CE9B15492B12A87E003A32DD /* GenerateKey.c in Sources */ = {isa = PBXBuildFile; fileRef = CE9B15462B12A87E003A32DD /* GenerateKey.c */; };
@@ -2311,6 +2313,7 @@
 		CE9A353F26533AE6005077CF /* JailbreakInterposer.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = JailbreakInterposer.c; sourceTree = "<group>"; };
 		CE9B153E2B11A63E003A32DD /* UTMRemoteServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteServer.swift; sourceTree = "<group>"; };
 		CE9B15402B11A74E003A32DD /* UTMRemoteKeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteKeyManager.swift; sourceTree = "<group>"; };
+		8D6531E233D94B9C182E2B8B /* UTMRemoteRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteRelay.swift; sourceTree = "<group>"; };
 		CE9B15452B12A87E003A32DD /* GenerateKey.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GenerateKey.h; sourceTree = "<group>"; };
 		CE9B15462B12A87E003A32DD /* GenerateKey.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = GenerateKey.c; sourceTree = "<group>"; };
 		CE9D18F72265410E00355E14 /* qemu */ = {isa = PBXFileReference; lastKnownFileType = folder; name = qemu; path = "$(SYSROOT_DIR)/share/qemu"; sourceTree = "<group>"; };
@@ -3503,6 +3506,7 @@
 			isa = PBXGroup;
 			children = (
 				CE9B15402B11A74E003A32DD /* UTMRemoteKeyManager.swift */,
+				8D6531E233D94B9C182E2B8B /* UTMRemoteRelay.swift */,
 				CE38EC682B5DB3AE008B324B /* UTMRemoteClient.swift */,
 				CE6C13C92B63610C003B7032 /* UTMRemoteMessage.swift */,
 				CE70E8D42B648FBE007FA787 /* UTMRemoteSpiceVirtualMachine.swift */,
@@ -4952,6 +4956,7 @@
 				84C584E5268F8C65000FCABF /* VMAppleSettingsView.swift in Sources */,
 				CE7B3A112EA1B00000C0FFEE /* MultilineTextField.swift in Sources */,
 				CE9B15442B11A74E003A32DD /* UTMRemoteKeyManager.swift in Sources */,
+				F33D127346747EEC6D569D96 /* UTMRemoteRelay.swift in Sources */,
 				84F746BB276FF70700A20C87 /* VMDisplayQemuDisplayController.swift in Sources */,
 				CE772AB425C8B7B500E4E379 /* VMCommands.swift in Sources */,
 				CE2D958424AD4F990059923A /* VMConfigNetworkView.swift in Sources */,
@@ -5282,6 +5287,7 @@
 				CEF7F5A72AEEDCC400E34952 /* BusyOverlay.swift in Sources */,
 				B1AEFBC7144C4357A88FAAA1 /* UTMAlert.swift in Sources */,
 				CE9B15432B11A74E003A32DD /* UTMRemoteKeyManager.swift in Sources */,
+				B21F3755E8F4D55CC3D3D4B7 /* UTMRemoteRelay.swift in Sources */,
 				CEF7F5A82AEEDCC400E34952 /* UTMConfiguration.swift in Sources */,
 				CEF7F5A92AEEDCC400E34952 /* UTMConfigurationInfo.swift in Sources */,
 				CEF7F5AA2AEEDCC400E34952 /* VMConfigDisplayView.swift in Sources */,

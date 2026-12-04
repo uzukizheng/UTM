@@ -97,9 +97,8 @@ actor UTMRemoteClient {
 
     func connect(_ server: State.SavedServer) async throws {
         var isSuccessful = false
-        let endpoint = server.endpoint ?? NWEndpoint.hostPort(host: .init(server.hostname), port: .init(integerLiteral: UInt16(server.port ?? 0)))
         try await keyManager.load()
-        let connection = try await Connection(endpoint: endpoint, connectionQueue: connectionQueue, identity: keyManager.identity) { connection, error in
+        let errorHandler: Connection.ErrorCallback = { connection, error in
             Task {
                 do {
                     try await self.local.data.reconnect(to: server)
@@ -110,6 +109,15 @@ actor UTMRemoteClient {
                 }
             }
         }
+        // a server found on the local network is reached directly even if it also has a relay
+        let isRelayed = server.endpoint == nil && server.isRelayed
+        let connection: Connection
+        if isRelayed {
+            connection = try await connectThroughRelay(server, errorHandler: errorHandler)
+        } else {
+            let endpoint = server.endpoint ?? NWEndpoint.hostPort(host: .init(server.hostname), port: .init(integerLiteral: UInt16(server.port ?? 0)))
+            connection = try await Connection(endpoint: endpoint, connectionQueue: connectionQueue, identity: keyManager.identity, errorHandler: errorHandler)
+        }
         defer {
             if !isSuccessful {
                 connection.close()
@@ -118,7 +126,7 @@ actor UTMRemoteClient {
         guard let host = connection.connection.currentPath?.remoteEndpoint?.hostname else {
             throw ConnectionError.cannotDetermineHost
         }
-        guard let fingerprint = connection.peerCertificateChain.first?.fingerprint() else {
+        guard let fingerprint = UTMRemoteRelaySession.session(of: connection.connection)?.peerFingerprint ?? connection.peerCertificateChain.first?.fingerprint() else {
             throw ConnectionError.cannotFindFingerprint
         }
         if server.fingerprint.isEmpty {
@@ -128,7 +136,7 @@ actor UTMRemoteClient {
         }
         try Task.checkCancellation()
         let peer = Peer(connection: connection, localInterface: local)
-        let remote = Remote(peer: peer, host: host)
+        let remote = Remote(peer: peer, host: host, isRelayed: isRelayed)
         let (isAuthenticated, device) = try await remote.handshake(password: server.password)
         if !isAuthenticated {
             if server.password == nil {
@@ -150,6 +158,27 @@ actor UTMRemoteClient {
         server.model = device.model
         await state.save(server: server)
         isSuccessful = true
+    }
+}
+
+extension UTMRemoteClient {
+    /// Connects through the server's relay. The session handshake checks that the Mac on the other
+    /// end has the saved fingerprint, so the relay cannot stand in for it.
+    private func connectThroughRelay(_ server: State.SavedServer, errorHandler: @escaping Connection.ErrorCallback) async throws -> Connection {
+        guard #available(iOS 15.4, macOS 12.3, *) else {
+            throw UTMRemoteRelayError.unsupportedSystem
+        }
+        let addressText = server.relayAddress ?? ""
+        guard let address = UTMRemoteRelayAddress(addressText) else {
+            throw UTMRemoteRelayError.invalidAddress(addressText)
+        }
+        let identity = try UTMRemoteRelayIdentity(keyManager.identity)
+        let session = UTMRemoteRelaySession(role: .client(hostFingerprint: server.fingerprint, token: Data((server.relayToken ?? "").utf8)), identity: identity)
+        do {
+            return try await Connection(connection: session.makeConnection(to: address), connectionQueue: connectionQueue, errorHandler: errorHandler)
+        } catch {
+            throw session.failure ?? error
+        }
     }
 }
 
@@ -179,17 +208,24 @@ extension UTMRemoteClient {
             var password: String?
             var endpoint: NWEndpoint?
             var shouldSavePassword: Bool = false
+            var relayAddress: String?
+            var relayToken: String?
 
             private enum CodingKeys: String, CodingKey {
-                case fingerprint, hostname, port, model, name, lastSeen, password
+                case fingerprint, hostname, port, model, name, lastSeen, password, relayAddress, relayToken
             }
 
             var id: ServerFingerprint {
                 fingerprint
             }
 
+            /// Whether the server can be reached through its relay.
+            var isRelayed: Bool {
+                relayAddress?.isEmpty == false && relayToken?.isEmpty == false && !fingerprint.isEmpty
+            }
+
             var isAvailable: Bool {
-                endpoint != nil || (port != nil && port != 0)
+                endpoint != nil || (port != nil && port != 0) || isRelayed
             }
 
             init() {
@@ -206,6 +242,17 @@ extension UTMRemoteClient {
                 self.lastSeen = Date()
                 self.endpoint = discovered.endpoint
                 self.fingerprint = []
+            }
+
+            /// Takes the relay settings from a pairing link copied on the Mac, including the
+            /// fingerprint to trust: the link comes from the Mac itself, not through the relay.
+            mutating func apply(_ pairing: UTMRemoteRelayPairing) {
+                fingerprint = pairing.fingerprint
+                relayAddress = pairing.address.description
+                relayToken = pairing.token
+                if name.isEmpty, let pairingName = pairing.name {
+                    name = pairingName
+                }
             }
         }
 
@@ -258,7 +305,18 @@ extension UTMRemoteClient {
 
         func save(server: SavedServer) {
             if let idx = savedServers.firstIndex(where: { $0.fingerprint == server.fingerprint }) {
-                savedServers[idx] = server
+                // one entry per Mac keeps both ways of reaching it: the local network and the relay
+                var merged = server
+                let existing = savedServers[idx]
+                if merged.hostname.isEmpty {
+                    merged.hostname = existing.hostname
+                    merged.port = merged.port ?? existing.port
+                }
+                if merged.relayAddress == nil && merged.relayToken == nil {
+                    merged.relayAddress = existing.relayAddress
+                    merged.relayToken = existing.relayToken
+                }
+                savedServers[idx] = merged
             } else {
                 savedServers.append(server)
             }
@@ -337,11 +395,14 @@ extension UTMRemoteClient {
         typealias M = UTMRemoteMessageServer
         private let peer: Peer<UTMRemoteMessageClient>
         let host: String
+        /// Connected through a relay, where `host` is the relay and the Mac's other ports are unreachable.
+        let isRelayed: Bool
         private(set) var capabilities: UTMCapabilities?
 
-        init(peer: Peer<UTMRemoteMessageClient>, host: String) {
+        init(peer: Peer<UTMRemoteMessageClient>, host: String, isRelayed: Bool = false) {
             self.peer = peer
             self.host = host
+            self.isRelayed = isRelayed
         }
 
         func close() {

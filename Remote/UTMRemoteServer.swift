@@ -36,6 +36,8 @@ actor UTMRemoteServer {
     private var pendingConnections: [State.ClientFingerprint: Connection] = [:]
     private var establishedConnections: [State.ClientFingerprint: Remote] = [:]
     private var natPort: SwiftPortmap.Port?
+    /// The `UTMRemoteRelayHost` while relay mode is on; untyped because it needs macOS 12.3.
+    private var relayHost: AnyObject?
 
     private func _replaceCancellables(with set: Set<AnyCancellable>) {
         cancellables = set
@@ -47,6 +49,9 @@ actor UTMRemoteServer {
     @Setting("ServerPort") private var serverPort: Int = 0
     @Setting("ServerPasswordRequired") private var isServerPasswordRequired: Bool = false
     @Setting("ServerPassword") private var serverPassword: String = ""
+    @Setting("ServerRelayEnabled") private var isServerRelayEnabled: Bool = false
+    @Setting("ServerRelayAddress") private var serverRelayAddress: String = ""
+    @Setting("ServerRelayToken") private var serverRelayToken: String = ""
 
     @MainActor
     init(data: UTMData) {
@@ -129,6 +134,7 @@ actor UTMRemoteServer {
             try await keyManager.load()
             await state.setServerFingerprint(keyManager.fingerprint!)
             registerNotifications()
+            await startRelay()
             listener = Task {
                 await withErrorNotification {
                     if isServerExternal && serverPort > 0 && serverPort <= UInt16.max {
@@ -173,6 +179,7 @@ actor UTMRemoteServer {
     }
 
     func stop() async {
+        stopRelay()
         await state.disconnectAll()
         unregisterNotifications()
         if let listener = listener {
@@ -185,7 +192,10 @@ actor UTMRemoteServer {
     }
 
     private func newRemoteConnection(_ connection: Connection) async {
-        let remoteAddress = connection.connection.endpoint.hostname ?? "\(connection.connection.endpoint)"
+        var remoteAddress = connection.connection.endpoint.hostname ?? "\(connection.connection.endpoint)"
+        if UTMRemoteRelaySession.session(of: connection.connection) != nil {
+            remoteAddress = String.localizedStringWithFormat(NSLocalizedString("%@ (relay)", comment: "UTMRemoteServer"), remoteAddress)
+        }
         guard let fingerprint = connection.fingerprint else {
             connection.close()
             return
@@ -204,6 +214,102 @@ actor UTMRemoteServer {
         } else {
             pendingConnections[fingerprint] = connection
             await notifyNewConnection(remoteAddress: remoteAddress, fingerprint: fingerprint, isUnknown: true)
+        }
+    }
+
+    /// Registers with the relay server when relay mode is on. A relay problem is reported but does
+    /// not stop the server, which still serves the local network.
+    private func startRelay() async {
+        guard isServerRelayEnabled else {
+            return
+        }
+        guard #available(macOS 12.3, *) else {
+            await notifyError(UTMRemoteRelayError.unsupportedSystem)
+            return
+        }
+        guard let address = UTMRemoteRelayAddress(serverRelayAddress) else {
+            await notifyError(UTMRemoteRelayError.invalidAddress(serverRelayAddress))
+            return
+        }
+        do {
+            let host = UTMRemoteRelayHost(address: address, token: serverRelayToken, identity: try UTMRemoteRelayIdentity(keyManager.identity))
+            host.statusHandler = { [weak self, weak host] status in
+                Task {
+                    await self?.relayStatusDidChange(status, from: host)
+                }
+            }
+            host.sessionHandler = { [weak self] connection, _ in
+                Task {
+                    await self?.newRelayedConnection(connection)
+                }
+            }
+            relayHost = host
+            host.start()
+        } catch {
+            await notifyError(error)
+        }
+    }
+
+    private func stopRelay() {
+        if #available(macOS 12.3, *), let host = relayHost as? UTMRemoteRelayHost {
+            host.stop()
+        }
+        relayHost = nil
+        let serverState = self.state
+        Task { @MainActor in
+            serverState.setRelayStatus(nil)
+        }
+    }
+
+    @available(macOS 12.3, *)
+    private func relayStatusDidChange(_ status: UTMRemoteRelayHost.Status, from host: UTMRemoteRelayHost?) async {
+        guard let host = host, host === relayHost else {
+            return
+        }
+        let relayStatus: State.RelayStatus?
+        switch status {
+        case .stopped:
+            relayStatus = nil
+        case .connecting:
+            relayStatus = .connecting
+        case .connected:
+            relayStatus = .connected
+        case .disconnected(let reason):
+            logger.debug("relay connection lost: \(reason)")
+            relayStatus = .disconnected(reason)
+        }
+        await state.setRelayStatus(relayStatus)
+    }
+
+    /// A client the relay paired with us: once its handshake proves who it is, it is approved or
+    /// blocked like a client on the local network.
+    private func newRelayedConnection(_ connection: NWConnection) async {
+        // the session handshake times out on its own, but only once TCP is up; don't wait forever for that
+        let deadline = Task {
+            try await Task.sleep(nanoseconds: UInt64(UTMRemoteRelay.handshakeTimeout * 2) * NSEC_PER_SEC)
+            if connection.state != .ready {
+                connection.cancel()
+            }
+        }
+        defer {
+            deadline.cancel()
+        }
+        do {
+            let relayed = try await Connection(connection: connection, connectionQueue: connectionQueue) { connection, error in
+                Task {
+                    guard let fingerprint = connection.fingerprint else {
+                        return
+                    }
+                    if !(error is NWError) {
+                        await self.notifyError(error)
+                    }
+                    await self.state.disconnect(fingerprint)
+                }
+            }
+            await newRemoteConnection(relayed)
+        } catch {
+            let failure = UTMRemoteRelaySession.session(of: connection)?.failure
+            logger.debug("relayed session failed: \(failure?.localizedDescription ?? error.localizedDescription)")
         }
     }
 
@@ -287,6 +393,11 @@ actor UTMRemoteServer {
         await withErrorNotification {
             try await keyManager.reset()
             await state.setServerFingerprint(keyManager.fingerprint!)
+            // the relay knows this server by its fingerprint, so register again under the new one
+            if relayHost != nil {
+                stopRelay()
+                await startRelay()
+            }
         }
     }
     
@@ -522,6 +633,15 @@ extension UTMRemoteServer {
 
         @Published private(set) var externalPort: UInt16?
 
+        enum RelayStatus: Equatable {
+            case connecting
+            case connected
+            case disconnected(String)
+        }
+
+        /// Whether UTM is registered with the relay server; nil when relay mode is off.
+        @Published private(set) var relayStatus: RelayStatus?
+
         init() {
             var _approvedClients = Set<Client>()
             if let array = UserDefaults.standard.array(forKey: "TrustedClients") {
@@ -615,6 +735,10 @@ extension UTMRemoteServer {
         fileprivate func setExternalAddress(_ address: String? = nil, port: UInt16? = nil) {
             externalIPAddress = address
             externalPort = port
+        }
+
+        fileprivate func setRelayStatus(_ status: RelayStatus?) {
+            relayStatus = status
         }
     }
 }
@@ -979,6 +1103,9 @@ extension UTMRemoteServer {
 
 extension Connection {
     var fingerprint: [UInt8]? {
+        if let session = UTMRemoteRelaySession.session(of: connection) {
+            return session.peerFingerprint
+        }
         return peerCertificateChain.first?.fingerprint()
     }
 }

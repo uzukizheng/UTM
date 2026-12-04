@@ -507,6 +507,9 @@ struct ServerSettingsView: View {
     @AppStorage("ServerPort") var serverPort: Int = 0
     @AppStorage("ServerPasswordRequired") var isServerPasswordRequired: Bool = false
     @AppStorage("ServerPassword") var serverPassword: String = ""
+    @AppStorage("ServerRelayEnabled") var isServerRelayEnabled: Bool = false
+    @AppStorage("ServerRelayAddress") var serverRelayAddress: String = ""
+    @AppStorage("ServerRelayToken") var serverRelayToken: String = ""
 
     // note it is okay to store the server password in plaintext in the settings plist because if the attacker is able to see the password,
     // they can gain execution in UTM application context... which is the context needed to read the password.
@@ -544,9 +547,22 @@ struct ServerSettingsView: View {
                         }
                     }
             }
+            Section(header: Text("Relay")) {
+                Toggle("Connect to a relay server", isOn: $isServerRelayEnabled)
+                    .help("UTM connects out to the relay server, and UTM Remote reaches this Mac through it from any network. Changes take effect the next time the server starts.")
+                    .onChange(of: isServerRelayEnabled) { newValue in
+                        if newValue && !isServerPasswordRequired {
+                            isServerPasswordRequired = true
+                        }
+                    }
+                TextField("Address", text: $serverRelayAddress, prompt: Text("relay.example.com:7000"))
+                    .disabled(!isServerRelayEnabled)
+                SecureField("Token", text: $serverRelayToken)
+                    .disabled(!isServerRelayEnabled)
+            }
             Section(header: Text("Authentication")) {
                 Toggle("Require Password", isOn: $isServerPasswordRequired)
-                    .disabled(isServerExternal)
+                    .disabled(isServerExternal || isServerRelayEnabled)
                     .help("If enabled, clients must enter a password. This is required if you want to access the server externally.")
                     .onChange(of: isServerPasswordRequired) { newValue in
                         if newValue && serverPassword.count == 0 {

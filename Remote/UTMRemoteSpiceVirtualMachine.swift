@@ -202,6 +202,10 @@ extension UTMRemoteSpiceVirtualMachine {
     }
 
     func start(options: UTMVirtualMachineStartOptions) async throws {
+        // SPICE is a separate connection to the Mac that a relay does not carry; don't boot a VM we cannot show
+        if server.isRelayed {
+            throw UTMRemoteRelayError.qemuDisplayUnavailable
+        }
         try await _state.operation(before: [.stopped, .started, .paused], during: .starting, after: .started) {
             let spiceServer = try await server.startVirtualMachine(id: id, options: options)
             var options = UTMSpiceIOOptions()

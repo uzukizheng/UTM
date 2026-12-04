@@ -15,6 +15,7 @@
 //
 
 import SwiftUI
+import SystemConfiguration
 
 @available(macOS 13, *)
 struct UTMServerView: View {
@@ -51,6 +52,9 @@ struct UTMServerView: View {
                 }
             }.padding([.top, .leading, .trailing])
             ServerOverview()
+            if let relayStatus = remoteServer.relayStatus {
+                RelayStatusView(status: relayStatus)
+            }
             Divider()
             HStack {
                 if let address = remoteServer.externalIPAddress, let port = remoteServer.externalPort {
@@ -69,6 +73,63 @@ struct UTMServerView: View {
                 }
             }.padding([.bottom, .leading, .trailing])
         }.disabled(remoteServer.isBusy)
+    }
+}
+
+fileprivate struct RelayStatusView: View {
+    let status: UTMRemoteServer.State.RelayStatus
+    @EnvironmentObject private var remoteServer: UTMRemoteServer.State
+    @AppStorage("ServerRelayAddress") private var relayAddress: String = ""
+    @AppStorage("ServerRelayToken") private var relayToken: String = ""
+    @State private var isCopied = false
+
+    var body: some View {
+        HStack {
+            switch status {
+            case .connecting:
+                ProgressView().controlSize(.small)
+                Text("Connecting to the relay…")
+            case .connected:
+                Image(systemName: "circle.fill")
+                    .foregroundStyle(.green)
+                Text("Connected to the relay")
+            case .disconnected(let reason):
+                Image(systemName: "circle.fill")
+                    .foregroundStyle(.orange)
+                Text("Relay unavailable: \(reason)")
+                    .lineLimit(1)
+                    .help(reason)
+            }
+            Spacer()
+            Button {
+                copyPairingLink()
+            } label: {
+                if isCopied {
+                    Text("Copied")
+                } else {
+                    Text("Copy Pairing Link")
+                }
+            }
+            .help("The link holds the relay address, its token and this server's fingerprint. Paste it into UTM Remote on your iPhone or iPad. Share it only with your own devices.")
+            .disabled(pairingLink == nil)
+        }.padding([.leading, .trailing])
+    }
+
+    private var pairingLink: String? {
+        guard let address = UTMRemoteRelayAddress(relayAddress), !relayToken.isEmpty, !remoteServer.serverFingerprint.isEmpty else {
+            return nil
+        }
+        let name = SCDynamicStoreCopyComputerName(nil, nil) as String?
+        return UTMRemoteRelayPairing(address: address, token: relayToken, fingerprint: remoteServer.serverFingerprint, name: name).link
+    }
+
+    private func copyPairingLink() {
+        guard let link = pairingLink else {
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
+        isCopied = true
     }
 }
 

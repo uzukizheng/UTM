@@ -63,7 +63,7 @@ struct UTMRemoteConnectView: View {
                                 isAutoConnect = true
                                 selectedServer = server
                             } label: {
-                                MacDeviceLabel(server.name.isEmpty ? server.hostname : server.name, device: .init(model: server.model))
+                                MacDeviceLabel(server.displayName, device: .init(model: server.model))
                             }.disabled(!server.isAvailable)
                             .contextMenu {
                                 Button {
@@ -180,6 +180,22 @@ private struct ServerConnectView: View {
                 } header: {
                     Text("Host")
                 }
+                Section {
+                    TextField("", text: $server.relayAddress.bound, prompt: Text("Relay address"))
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    SecureField("", text: $server.relayToken.bound, prompt: Text("Relay token"))
+                    Button {
+                        pastePairingLink()
+                    } label: {
+                        Label("Paste Pairing Link", systemImage: "doc.on.clipboard")
+                    }
+                } header: {
+                    Text("Relay")
+                } footer: {
+                    Text("Used when the Mac is not found on this network. Copy the pairing link from the UTM Server window on the Mac.")
+                }
                 let fingerprint = (server.fingerprint ^ remoteClient.fingerprint).hexString()
                 if !fingerprint.isEmpty {
                     Section {
@@ -227,7 +243,7 @@ private struct ServerConnectView: View {
                                 } else {
                                     Text("Connect")
                                 }
-                            }.disabled(server.hostname.isEmpty || !server.isAvailable)
+                            }.disabled((server.hostname.isEmpty && !server.isRelayed) || !server.isAvailable)
                         }
                     }
                 }
@@ -245,6 +261,18 @@ private struct ServerConnectView: View {
         .alert(item: $remoteClientState.alertMessage) { item in
             Alert(title: Text(item.message))
         }
+    }
+
+    private func pastePairingLink() {
+        guard let text = UIPasteboard.general.string, let pairing = UTMRemoteRelayPairing(link: text) else {
+            remoteClientState.showErrorAlert(NSLocalizedString("The clipboard does not contain a UTM relay pairing link.", comment: "UTMRemoteConnectView"))
+            return
+        }
+        guard server.fingerprint.isEmpty || server.fingerprint == pairing.fingerprint else {
+            remoteClientState.showErrorAlert(NSLocalizedString("This pairing link is for a different Mac.", comment: "UTMRemoteConnectView"))
+            return
+        }
+        server.apply(pairing)
     }
 
     private func connect() {
@@ -283,6 +311,18 @@ private struct ServerConnectView: View {
             } else {
                 remoteClientState.showErrorAlert(error.localizedDescription)
             }
+        }
+    }
+}
+
+private extension UTMRemoteClient.State.SavedServer {
+    var displayName: String {
+        if !name.isEmpty {
+            return name
+        } else if !hostname.isEmpty {
+            return hostname
+        } else {
+            return relayAddress ?? ""
         }
     }
 }
