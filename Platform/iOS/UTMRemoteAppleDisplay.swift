@@ -15,6 +15,7 @@
 //
 
 import AVFoundation
+import Combine
 import CoreMedia
 import SwiftUI
 import UIKit
@@ -46,6 +47,10 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private let input: InputSender
 
     @MainActor @Published private(set) var size = CGSize.zero
+    /// Where the pointer is, from 0 to 1 of the frame from the top left: where this device last put it.
+    /// A trackpad moves it from here, and the cursor this device draws follows it, as the Mac does not
+    /// stream its own.
+    let pointer = CurrentValueSubject<CGPoint, Never>(CGPoint(x: 0.5, y: 0.5))
     @MainActor @Published private(set) var isOpen = false
     @MainActor @Published private(set) var closedReason: String?
 
@@ -245,10 +250,18 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     /// Moves the pointer to a point in 0...1 of the frame, from the top left, with these buttons held.
     func movePointer(to point: CGPoint, buttons: Int) {
+        pointer.send(point)
         input.send(.pointer(point, buttons: buttons))
     }
 
+    /// Moves the pointer by a distance in 0...1 of the frame, as a trackpad does.
+    func movePointer(by delta: CGVector, buttons: Int) {
+        let current = pointer.value
+        movePointer(to: CGPoint(x: min(max(current.x + delta.dx, 0), 1), y: min(max(current.y + delta.dy, 0), 1)), buttons: buttons)
+    }
+
     func click(at point: CGPoint, button: Int) {
+        pointer.send(point)
         input.send(.pointer(point, buttons: 0))
         input.send(.pointer(point, buttons: button))
         input.send(.pointer(point, buttons: 0))
@@ -343,40 +356,53 @@ private final class InputSender: @unchecked Sendable {
 
 // MARK: - Views
 
-/// The display, full screen: a tap clicks, two fingers tap for a right click, a long press drags,
-/// two fingers scroll, and a pointer or the keyboard work as on a Mac.
+/// The display. On a screen taller than wide, the picture sits above a Mac keyboard and trackpad, as
+/// on a MacBook; on a wider one the picture fills it, and the keyboard floats over it. On the picture,
+/// a tap clicks there, two fingers tap for a right click, a long press drags and two fingers scroll.
 struct UTMRemoteAppleDisplayView: View {
     @ObservedObject var display: UTMRemoteAppleDisplay
     @Environment(\.presentationMode) private var presentationMode
-    @State private var isKeyboardShown = false
+    @AppStorage("RemoteKeyboardTheme") private var theme = UTMRemoteKeyboardTheme.silver
+    @State private var isDeckShown = true
+    @State private var isFloatingKeyboardShown = false
+    @State private var floatingKeyboardOffset = CGSize.zero
+    @StateObject private var keyboard: UTMRemoteMacKeyboardModel
+
+    init(display: UTMRemoteAppleDisplay) {
+        self.display = display
+        _keyboard = StateObject(wrappedValue: UTMRemoteMacKeyboardModel { scanCode, isDown in
+            display.key(scanCode, isDown: isDown)
+        })
+    }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            DisplayRepresentable(display: display, isKeyboardShown: $isKeyboardShown)
-                .ignoresSafeArea()
-            HStack {
-                Button {
-                    isKeyboardShown.toggle()
-                } label: {
-                    Label("Keyboard", systemImage: "keyboard")
+        GeometryReader { geometry in
+            let isWide = geometry.size.width > geometry.size.height
+            ZStack(alignment: .topTrailing) {
+                if isWide {
+                    ZStack(alignment: .bottom) {
+                        DisplayRepresentable(display: display, showsCursor: false)
+                        if isFloatingKeyboardShown {
+                            UTMRemoteFloatingKeyboard(model: keyboard, theme: theme, width: min(geometry.size.width * 0.62, 760), offset: $floatingKeyboardOffset)
+                                .padding(.bottom, 12)
+                        }
+                    }
+                } else if isDeckShown {
+                    VStack(spacing: 0) {
+                        DisplayRepresentable(display: display, showsCursor: true)
+                            .frame(height: pictureHeight(in: geometry.size))
+                        UTMRemoteKeyboardDeck(model: keyboard, display: display, theme: theme)
+                    }
+                } else {
+                    DisplayRepresentable(display: display, showsCursor: false)
                 }
-                Button {
-                    display.close()
-                    presentationMode.wrappedValue.dismiss()
-                } label: {
-                    Label("Close", systemImage: "xmark.circle")
+                toolbar(isWide: isWide)
+                if let reason = display.closedReason {
+                    Text(reason)
+                        .padding()
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            }
-            .labelStyle(.iconOnly)
-            .font(.title2)
-            .padding(8)
-            .background(.ultraThinMaterial, in: Capsule())
-            .padding()
-            if let reason = display.closedReason {
-                Text(reason)
-                    .padding()
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(Color.black.ignoresSafeArea())
@@ -384,11 +410,54 @@ struct UTMRemoteAppleDisplayView: View {
             display.close()
         }
     }
+
+    /// Above the deck, the picture takes the full width at its own shape, as far as the deck still fits.
+    private func pictureHeight(in size: CGSize) -> CGFloat {
+        let video = display.size
+        let natural = size.width * (video.width > 0 && video.height > 0 ? video.height / video.width : 0.625)
+        let available = size.height - UTMRemoteKeyboardDeck.minimumHeight(forWidth: size.width)
+        return max(min(natural, available), size.height * 0.3)
+    }
+
+    private func toolbar(isWide: Bool) -> some View {
+        HStack {
+            Button {
+                if isWide {
+                    isFloatingKeyboardShown.toggle()
+                } else {
+                    isDeckShown.toggle()
+                }
+            } label: {
+                Label("Keyboard", systemImage: "keyboard")
+            }
+            Menu {
+                Picker("Keyboard Color", selection: $theme) {
+                    ForEach(UTMRemoteKeyboardTheme.allCases) { theme in
+                        Text(theme.title).tag(theme)
+                    }
+                }
+            } label: {
+                Label("Keyboard Color", systemImage: "paintpalette")
+            }
+            Button {
+                display.close()
+                presentationMode.wrappedValue.dismiss()
+            } label: {
+                Label("Close", systemImage: "xmark.circle")
+            }
+        }
+        .labelStyle(.iconOnly)
+        .font(.title2)
+        .padding(8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .padding()
+    }
 }
 
 private struct DisplayRepresentable: UIViewRepresentable {
     let display: UTMRemoteAppleDisplay
-    @Binding var isKeyboardShown: Bool
+    /// Whether to draw the pointer: a trackpad moves it without touching the picture.
+    let showsCursor: Bool
 
     func makeUIView(context: Context) -> RemoteAppleDisplayUIView {
         RemoteAppleDisplayUIView(display: display)
@@ -396,32 +465,59 @@ private struct DisplayRepresentable: UIViewRepresentable {
 
     func updateUIView(_ view: RemoteAppleDisplayUIView, context: Context) {
         view.videoSize = display.size
-        view.isKeyboardRequested = isKeyboardShown
+        view.showsCursor = showsCursor
     }
 }
 
 private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
     private let display: UTMRemoteAppleDisplay
     private var dragButtons = 0
-    var videoSize = CGSize.zero
-    var isKeyboardRequested = false {
+    var videoSize = CGSize.zero {
         didSet {
-            guard isKeyboardRequested != oldValue else {
-                return
-            }
-            if isKeyboardRequested {
-                becomeFirstResponder()
-            } else {
-                resignFirstResponder()
-            }
+            updateCursor()
         }
     }
+    var showsCursor = false {
+        didSet {
+            cursor.isHidden = !showsCursor
+            updateCursor()
+        }
+    }
+    private let cursor = CAShapeLayer()
+    private var pointerObserver: AnyCancellable?
+    private let noKeyboard = UIView(frame: .zero)
+
+    /// An arrow with its tip at the origin.
+    private static let arrow: CGPath = {
+        let path = UIBezierPath()
+        path.move(to: .zero)
+        path.addLine(to: CGPoint(x: 0, y: 17))
+        path.addLine(to: CGPoint(x: 4.2, y: 13))
+        path.addLine(to: CGPoint(x: 7, y: 19.5))
+        path.addLine(to: CGPoint(x: 9.6, y: 18.4))
+        path.addLine(to: CGPoint(x: 6.9, y: 12))
+        path.addLine(to: CGPoint(x: 12, y: 12))
+        path.close()
+        return path.cgPath
+    }()
 
     init(display: UTMRemoteAppleDisplay) {
         self.display = display
         super.init(frame: .zero)
         backgroundColor = .black
         layer.addSublayer(display.layer)
+        cursor.path = Self.arrow
+        cursor.fillColor = UIColor.black.cgColor
+        cursor.strokeColor = UIColor.white.cgColor
+        cursor.lineWidth = 1.5
+        cursor.lineJoin = .round
+        cursor.anchorPoint = .zero
+        cursor.bounds = CGRect(x: 0, y: 0, width: 13, height: 20)
+        cursor.isHidden = true
+        layer.addSublayer(cursor)
+        pointerObserver = display.pointer.sink { [weak self] _ in
+            self?.updateCursor()
+        }
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
         let rightTap = UITapGestureRecognizer(target: self, action: #selector(rightTapped(_:)))
         rightTap.numberOfTouchesRequired = 2
@@ -438,6 +534,9 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
             addGestureRecognizer(recognizer)
         }
         pan.require(toFail: press)
+        // no undo, redo or paste bar above the keyboard: keys go to the virtual machine
+        inputAssistantItem.leadingBarButtonGroups = []
+        inputAssistantItem.trailingBarButtonGroups = []
     }
 
     required init?(coder: NSCoder) {
@@ -450,13 +549,31 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
         CATransaction.setDisableActions(true)
         display.layer.frame = bounds
         CATransaction.commit()
+        updateCursor()
+    }
+
+    /// Where the picture is in the view.
+    private var videoRect: CGRect {
+        videoSize.width > 0 && videoSize.height > 0 ? AVMakeRect(aspectRatio: videoSize, insideRect: bounds) : bounds
     }
 
     /// A point of the view as a point of the frame, from 0 to 1 from the top left.
     private func framePoint(_ point: CGPoint) -> CGPoint {
-        let video = videoSize.width > 0 && videoSize.height > 0 ? AVMakeRect(aspectRatio: videoSize, insideRect: bounds) : bounds
+        let video = videoRect
         return CGPoint(x: min(max((point.x - video.minX) / max(video.width, 1), 0), 1),
                        y: min(max((point.y - video.minY) / max(video.height, 1), 0), 1))
+    }
+
+    private func updateCursor() {
+        guard showsCursor else {
+            return
+        }
+        let video = videoRect
+        let point = display.pointer.value
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursor.position = CGPoint(x: video.minX + point.x * video.width, y: video.minY + point.y * video.height)
+        CATransaction.commit()
     }
 
     @objc private func tapped(_ recognizer: UITapGestureRecognizer) {
@@ -503,6 +620,12 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
         true
     }
 
+    /// No software keyboard: the on-screen Mac keyboard takes its place. As first responder, the view
+    /// still gets a hardware keyboard's keys.
+    override var inputView: UIView? {
+        noKeyboard
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         // a hardware keyboard works without showing the software one
@@ -520,8 +643,18 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
             display.key(0x1C, isDown: true)
             display.key(0x1C, isDown: false)
         } else {
-            display.type(text)
+            display.type(Self.typeable(text))
         }
+    }
+
+    /// Typographic punctuation a keyboard can still produce, as the ASCII that key presses make.
+    private static func typeable(_ text: String) -> String {
+        text.replacingOccurrences(of: "[“”„]", with: "\"", options: .regularExpression)
+            .replacingOccurrences(of: "[‘’‚]", with: "'", options: .regularExpression)
+            .replacingOccurrences(of: "…", with: "...")
+            .replacingOccurrences(of: "—", with: "--")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
     }
 
     func deleteBackward() {

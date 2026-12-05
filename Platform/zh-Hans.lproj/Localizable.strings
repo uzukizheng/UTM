@@ -1458,6 +1458,9 @@ UTMQemuConstants */
 /* UTMData */
 "Space cannot be reclaimed from a drive while it holds snapshots or a suspended state." = "当驱动器包含快照或处于挂起状态时，无法从驱动器中回收空间。";
 
+/* UTMRemoteMacKeyboard */
+"Space Gray" = "深空灰色";
+
 /* No comment provided by engineer. */
 "Specify the size of the drive where data will be stored into." = "指定将在其中存储数据的驱动器大小。";
 
@@ -2482,6 +2485,9 @@ VMWizardOSMacView */
 /* No comment provided by engineer. */
 "Keyboard" = "键盘";
 
+/* UTMRemoteMacKeyboard */
+"Keyboard Color" = "键盘颜色";
+
 /* No comment provided by engineer. */
 "Keyboard Shortcuts…" = "键盘快捷键…";
 
@@ -2793,6 +2799,9 @@ VMWizardOSMacView */
 
 /* No comment provided by engineer. */
 "Show UTM preferences" = "显示 UTM 偏好设置";
+
+/* UTMRemoteMacKeyboard */
+"Silver" = "银色";
 
 /* No comment provided by engineer. */
 "Skip Boot Image" = "跳过启动映像";

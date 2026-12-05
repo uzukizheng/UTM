@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		D34F3AF775C8982B4CC46BF1 /* UTMRemoteMacKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = E494767116818F8D90AD97F1 /* UTMRemoteMacKeyboard.swift */; };
 		FB85E647A4D0E30ED7423A80 /* UTMRemoteAppleDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F3230BA8388FD990917BA88 /* UTMRemoteAppleDisplay.swift */; };
 		917D06132CA0EB1AC3BB8708 /* VMDisplayAppleDisplayWindowController+RemoteDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 761539373EEC51A5192AA9AA /* VMDisplayAppleDisplayWindowController+RemoteDisplay.swift */; };
 		4D447CD9CA7B970C295BA159 /* UTMRemoteDisplaySession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10F686A135038BB44EB1FFE /* UTMRemoteDisplaySession.swift */; };
@@ -2404,6 +2405,7 @@
 		CEE0421024418F2E0001680F /* UTMLegacyQemuConfiguration+Miscellaneous.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "UTMLegacyQemuConfiguration+Miscellaneous.h"; sourceTree = "<group>"; };
 		CEE0421124418F2E0001680F /* UTMLegacyQemuConfiguration+Miscellaneous.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "UTMLegacyQemuConfiguration+Miscellaneous.m"; sourceTree = "<group>"; };
 		CEE06B262B2FC89400A811AE /* UTMServerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMServerView.swift; sourceTree = "<group>"; };
+		E494767116818F8D90AD97F1 /* UTMRemoteMacKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteMacKeyboard.swift; sourceTree = "<group>"; };
 		4F3230BA8388FD990917BA88 /* UTMRemoteAppleDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteAppleDisplay.swift; sourceTree = "<group>"; };
 		CEE06B282B30013500A811AE /* UTMRemoteConnectView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteConnectView.swift; sourceTree = "<group>"; };
 		CEE7E934287CFDB100282049 /* UTMLegacyQemuConfiguration+Constants.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = "UTMLegacyQemuConfiguration+Constants.m"; sourceTree = "<group>"; };
@@ -3272,6 +3274,7 @@
 				842B9F8C28CC58B700031EE7 /* UTMPatches.swift */,
 				CEE06B282B30013500A811AE /* UTMRemoteConnectView.swift */,
 				4F3230BA8388FD990917BA88 /* UTMRemoteAppleDisplay.swift */,
+				E494767116818F8D90AD97F1 /* UTMRemoteMacKeyboard.swift */,
 				84CE3DB02904C7A100FF068B /* UTMSettingsView.swift */,
 				CE2D954D24AD4F980059923A /* VMConfigNetworkPortForwardView.swift */,
 				84CF5DD2288DCE6400D01721 /* VMDisplayHostedView.swift */,
@@ -5277,6 +5280,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				D34F3AF775C8982B4CC46BF1 /* UTMRemoteMacKeyboard.swift in Sources */,
 				FB85E647A4D0E30ED7423A80 /* UTMRemoteAppleDisplay.swift in Sources */,
 				5324DE20FD9339463499B17C /* VMConfigQEMUCommandLineView.swift in Sources */,
 				E75442DAFC2ED7AF55CC87CA /* VMConfigQEMUArgumentsView.swift in Sources */,
