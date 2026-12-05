@@ -522,14 +522,18 @@ struct UTMRemoteAppleDisplayView: View {
         .ignoresSafeArea(.container, edges: .top)
     }
 
-    /// The picture across the screen, under the strip where the status bar was; on a screen wider than
-    /// tall, the Mac keyboard floats over it.
+    /// The picture across the screen, under the strip where the status bar was. On a screen wider than
+    /// tall, the picture sits in the middle, with as much black below it as above, and the Mac keyboard
+    /// floats over it.
     private func picture(isWide: Bool) -> some View {
         GeometryReader { screen in
-            let stripHeight = max(screen.safeAreaInsets.top, Self.minimumStatusBarHeight)
             let video = display.size
             let aspect = video.width > 0 && video.height > 0 ? video.height / video.width : 0.625
-            let height = max(0, min(screen.size.width * aspect, screen.size.height - stripHeight))
+            let minimumStrip = max(screen.safeAreaInsets.top, Self.minimumStatusBarHeight)
+            // both bars at least as tall as the strip needs and the home indicator takes
+            let minimumMargin = isWide ? max(minimumStrip, screen.safeAreaInsets.bottom) : minimumStrip
+            let height = max(0, min(screen.size.width * aspect, screen.size.height - minimumMargin * (isWide ? 2 : 1)))
+            let stripHeight = isWide ? (screen.size.height - height) / 2 : minimumStrip
             ZStack(alignment: .top) {
                 Color.black
                 DisplayRepresentable(display: display, showsCursor: false)
@@ -537,13 +541,14 @@ struct UTMRemoteAppleDisplayView: View {
                     .padding(.top, stripHeight)
                 if isWide && isFloatingKeyboardShown {
                     UTMRemoteFloatingKeyboard(model: keyboard, theme: theme, width: min(screen.size.width * 0.62, 760), offset: $floatingKeyboardOffset)
-                        .padding(.bottom, 12)
+                        .padding(.bottom, 12 + screen.safeAreaInsets.bottom)
                         .frame(maxHeight: .infinity, alignment: .bottom)
                 }
                 statusBar(width: screen.size.width, height: stripHeight, cornerRadius: UTMRemoteMacBookLayout.cornerRadius(of: screen), isWide: isWide)
             }
         }
-        .ignoresSafeArea(.container, edges: [.top, .horizontal])
+        // on a wide screen the bottom bar reaches the bottom edge, to match the top one
+        .ignoresSafeArea(.container, edges: isWide ? .all : [.top, .horizontal])
     }
 
     /// The strip where the status bar was, across the top of the screen, and the display's buttons,
