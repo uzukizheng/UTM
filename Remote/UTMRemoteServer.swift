@@ -163,7 +163,7 @@ actor UTMRemoteServer {
                                     // connection errors are too noisy
                                     await self.notifyError(error)
                                 }
-                                await self.state.disconnect(fingerprint)
+                                await self.disconnect(fingerprint, ifEstablishedWith: connection.connection)
                             }
                         }
                         if let connection = connection {
@@ -303,7 +303,7 @@ actor UTMRemoteServer {
                     if !(error is NWError) {
                         await self.notifyError(error)
                     }
-                    await self.state.disconnect(fingerprint)
+                    await self.disconnect(fingerprint, ifEstablishedWith: connection.connection)
                 }
             }
             await newRemoteConnection(relayed)
@@ -370,7 +370,7 @@ actor UTMRemoteServer {
             return
         }
         await withErrorNotification {
-            let remote = Remote()
+            let remote = Remote(connection: connection.connection)
             let local = Local(server: self, client: remote)
             let peer = Peer(connection: connection, localInterface: local)
             remote.peer = peer
@@ -384,9 +384,22 @@ actor UTMRemoteServer {
                 peer.close()
                 throw error
             }
+            // a client that reconnects replaces its previous connection, which may not be noticed as closed yet
+            establishedConnections[fingerprint]?.close()
             establishedConnections.updateValue(remote, forKey: fingerprint)
             await state.connect(fingerprint)
         }
+    }
+
+    /// Disconnect a client after `connection` failed, unless the client has connected again since.
+    ///
+    /// A closed connection is only noticed when a later write to it fails, which can be well after the
+    /// client replaced it.
+    private func disconnect(_ fingerprint: State.ClientFingerprint, ifEstablishedWith connection: NWConnection) async {
+        guard establishedConnections[fingerprint]?.connection === connection else {
+            return
+        }
+        await state.disconnect(fingerprint)
     }
 
     private func resetServer() async {
@@ -408,7 +421,7 @@ actor UTMRemoteServer {
     /// - Parameter body: What to broadcast
     func broadcast(_ body: @escaping (Remote) async throws -> Void) async {
         enum BroadcastError: Error {
-            case connectionError(NWError, State.ClientFingerprint)
+            case connectionError(NWError, State.ClientFingerprint, NWConnection)
         }
         await withThrowingTaskGroup(of: Void.self) { group in
             for (fingerprint, remote) in establishedConnections {
@@ -420,7 +433,7 @@ actor UTMRemoteServer {
                         try await body(remote)
                     } catch {
                         if let error = error as? NWError {
-                            throw BroadcastError.connectionError(error, fingerprint)
+                            throw BroadcastError.connectionError(error, fingerprint, remote.connection)
                         } else {
                             throw error
                         }
@@ -430,9 +443,9 @@ actor UTMRemoteServer {
             while !group.isEmpty {
                 switch await group.nextResult() {
                 case .failure(let error):
-                    if case BroadcastError.connectionError(_, let fingerprint) = error {
+                    if case BroadcastError.connectionError(_, let fingerprint, let connection) = error {
                         // disconnect any clients who failed to respond
-                        await state.disconnect(fingerprint)
+                        await disconnect(fingerprint, ifEstablishedWith: connection)
                     } else {
                         logger.error("client returned error on broadcast: \(error)")
                     }
@@ -1007,7 +1020,12 @@ extension UTMRemoteServer {
     class Remote: Identifiable {
         typealias M = UTMRemoteMessageClient
         fileprivate(set) var peer: Peer<UTMRemoteMessageServer>!
+        fileprivate let connection: NWConnection
         let id = UUID()
+
+        fileprivate init(connection: NWConnection) {
+            self.connection = connection
+        }
 
         func close() {
             peer.close()
