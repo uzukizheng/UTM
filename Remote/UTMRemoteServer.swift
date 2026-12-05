@@ -152,29 +152,61 @@ actor UTMRemoteServer {
                             }
                         }
                     }
-                    let port = serverPort > 0 && serverPort <= UInt16.max ? NWEndpoint.Port(integerLiteral: UInt16(serverPort)) : .any
-                    for try await connection in Connection.advertise(on: port, forServiceType: service, txtRecord: metadata, connectionQueue: connectionQueue, identity: keyManager.identity) {
-                        let connection = try? await Connection(connection: connection, connectionQueue: connectionQueue) { connection, error in
-                            Task {
-                                guard let fingerprint = connection.fingerprint else {
-                                    return
-                                }
-                                if !(error is NWError) {
-                                    // connection errors are too noisy
-                                    await self.notifyError(error)
-                                }
-                                await self.disconnect(fingerprint, ifEstablishedWith: connection.connection)
-                            }
-                        }
-                        if let connection = connection {
-                            await newRemoteConnection(connection)
-                        }
-                    }
+                    try await listen()
                 }
                 natPort = nil
-                await stop()
+                // stop() cancels this task and waits for it, which this task cannot do for itself:
+                // when the listener ended on its own, let go of it first
+                if !Task.isCancelled {
+                    listener = nil
+                    await stop()
+                }
             }
             await state.setServerActive(true)
+        }
+    }
+
+    /// Takes clients on the local network until the server stops. Bonjour can fail the listener, as it
+    /// does when the system's mDNSResponder restarts: listen again then, after a pause that grows while
+    /// it keeps failing, instead of stopping the server and its relay with it.
+    private func listen() async throws {
+        let port = serverPort > 0 && serverPort <= UInt16.max ? NWEndpoint.Port(integerLiteral: UInt16(serverPort)) : .any
+        var failures = 0
+        while !Task.isCancelled {
+            let started = Date()
+            do {
+                for try await connection in Connection.advertise(on: port, forServiceType: service, txtRecord: metadata, connectionQueue: connectionQueue, identity: keyManager.identity) {
+                    let connection = try? await Connection(connection: connection, connectionQueue: connectionQueue) { connection, error in
+                        Task {
+                            guard let fingerprint = connection.fingerprint else {
+                                return
+                            }
+                            if !(error is NWError) {
+                                // connection errors are too noisy
+                                await self.notifyError(error)
+                            }
+                            await self.disconnect(fingerprint, ifEstablishedWith: connection.connection)
+                        }
+                    }
+                    if let connection = connection {
+                        await newRemoteConnection(connection)
+                    }
+                }
+                // the listener was cancelled: the server is stopping
+                return
+            } catch Connection.ConnectionError.localNetworkDenied {
+                // only the user can allow it
+                throw Connection.ConnectionError.localNetworkDenied
+            } catch {
+                // a listener that ran for a while failed afresh: the pauses start over
+                failures = Date().timeIntervalSince(started) > 30 ? 1 : failures + 1
+                if failures == 3 {
+                    await notifyError(error)
+                }
+                let delay = min(30, 1 << min(failures - 1, 5))
+                logger.debug("server listener failed: \(error); listening again in \(delay) s")
+                try? await Task.sleep(nanoseconds: UInt64(delay) * NSEC_PER_SEC)
+            }
         }
     }
 
