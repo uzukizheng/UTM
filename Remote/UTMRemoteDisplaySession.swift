@@ -49,8 +49,11 @@ final class UTMRemoteDisplaySession {
     /// After client input, a redrawn picture is redrawn at full rate this long: a sleeping display
     /// takes about a second to light up.
     private static let inputRedrawTime: UInt64 = 2_000_000_000
-    /// After the picture changes, or a keyframe, frames keep going this long, for the quality to settle.
+    /// How long the picture settles after it changes, or after a frame too big for the bitrate.
     private static let settleTime: UInt64 = 500_000_000
+    /// While a small change settles, the unchanged picture goes again only after these delays: a picture
+    /// that changes a few times a second (a blinking text cursor) shouldn't stream at the full frame rate.
+    private static let settleDelays: [UInt64] = [100_000_000, 250_000_000, settleTime]
     /// A still, settled picture is sent again only this often.
     private static let stillRefreshInterval: UInt64 = 1_000_000_000
 
@@ -86,6 +89,10 @@ final class UTMRemoteDisplaySession {
     private var missingPictureSince: UInt64?
     private var lastRedraw: UInt64?
     private var lastPictureChange: UInt64 = 0
+    private var settleFramesSent = 0
+    /// When a frame last took more than half its share of the bitrate: the encoder sharpens such a
+    /// picture over the frames that follow (after a keyframe, say), so frames keep going at full rate.
+    private var lastLargeFrame: UInt64 = 0
     private var lastEncode: UInt64 = 0
     private var lastInput: UInt64 = 0
 
@@ -200,7 +207,7 @@ final class UTMRemoteDisplaySession {
             return
         }
         if source != .surface, let lastRedraw = lastRedraw {
-            let isStill = !isKeyframeRequested && now - lastPictureChange > Self.settleTime && now - lastInput > Self.inputRedrawTime
+            let isStill = !isKeyframeRequested && now - max(lastPictureChange, lastLargeFrame) > Self.settleTime && now - lastInput > Self.inputRedrawTime
             if now - lastRedraw < (isStill ? Self.stillRedrawInterval : Self.minimumRedrawInterval) {
                 return
             }
@@ -234,9 +241,15 @@ final class UTMRemoteDisplaySession {
             generationChanges += 1
             lastGeneration = frame.generation
             lastPictureChange = now
-        } else if !isKeyframeRequested && now - lastPictureChange > Self.settleTime && now - lastEncode < Self.stillRefreshInterval {
-            skippedUnchanged += 1
-            return
+            settleFramesSent = 0
+        } else if !isKeyframeRequested && now - lastLargeFrame >= Self.settleTime {
+            // an unchanged picture goes again only to settle, or once in a while
+            if settleFramesSent < Self.settleDelays.count && now - lastPictureChange >= Self.settleDelays[settleFramesSent] {
+                settleFramesSent += 1
+            } else if now - lastEncode < Self.stillRefreshInterval {
+                skippedUnchanged += 1
+                return
+            }
         }
         if frame.source == .surface {
             surfaceFrames += 1
@@ -263,6 +276,7 @@ final class UTMRemoteDisplaySession {
         lastEncode = now
         if isKeyframe {
             lastPictureChange = now
+            settleFramesSent = 0
         }
         let isProbe = isProbing
         let sequence = pointerSequence
@@ -297,6 +311,9 @@ final class UTMRemoteDisplaySession {
                                                   parameterSets: encoded.parameterSets,
                                                   data: encoded.data)
         unacknowledged[number] = Self.now()
+        if Double(encoded.data.count * 8) > bitrate / Double(frameRate) / 2 {
+            lastLargeFrame = max(lastLargeFrame, captured)
+        }
         framesSent += 1
         bytesSent += encoded.data.count
         keyframesSent += encoded.isKeyframe ? 1 : 0
