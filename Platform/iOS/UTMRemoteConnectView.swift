@@ -99,16 +99,26 @@ struct UTMRemoteConnectView: View {
                 }
             }.listStyle(.insetGrouped)
         }.alert(item: $remoteClientState.alertMessage) { item in
-            Alert(title: Text(item.message), primaryButton: .default(Text("Open Settings")) {
-                UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
-            }, secondaryButton: .cancel(Text("Retry")) {
-                if !remoteClientState.isScanning {
-                    Task {
-                        await remoteClient.startScanning()
-                    }
-                }
-            })
+            item.alert
         }
+        .overlay(alignment: .bottom) {
+            if let toast = remoteClientState.toastMessage {
+                Text(toast.message)
+                    .font(.callout)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 32)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .task(id: toast.id) {
+                        try? await Task.sleep(nanoseconds: 3 * NSEC_PER_SEC)
+                        if !Task.isCancelled && remoteClientState.toastMessage?.id == toast.id {
+                            remoteClientState.toastMessage = nil
+                        }
+                    }
+            }
+        }
+        .animation(.easeInOut, value: remoteClientState.toastMessage)
         .sheet(item: $selectedServer) { server in
             ServerConnectView(remoteClientState: remoteClientState, server: server, isAutoConnect: $isAutoConnect)
         }
@@ -123,9 +133,9 @@ struct UTMRemoteConnectView: View {
             }
         }
         .onChange(of: scenePhase) { newValue in
-            if newValue == .active && !remoteClientState.isScanning {
+            if newValue == .active {
                 Task {
-                    await remoteClient.startScanning()
+                    await remoteClient.resumeScanning()
                 }
             }
         }
@@ -133,7 +143,14 @@ struct UTMRemoteConnectView: View {
 
     @ViewBuilder
     private var helpText: some View {
-        if remoteClientState.foundServers.isEmpty {
+        if remoteClientState.isLocalNetworkDenied {
+            VStack(alignment: .leading) {
+                Text("Please allow this app to access your local network when prompted or in Settings.")
+                Button("Open Settings") {
+                    UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
+                }
+            }
+        } else if remoteClientState.foundServers.isEmpty {
             Text("Make sure the latest version of UTM is running on your Mac and UTM Server is enabled. You can download UTM from the Mac App Store.")
         }
     }
@@ -259,7 +276,7 @@ private struct ServerConnectView: View {
             }
         }
         .alert(item: $remoteClientState.alertMessage) { item in
-            Alert(title: Text(item.message))
+            item.alert
         }
     }
 
@@ -338,6 +355,18 @@ private struct FocusedPasswordView: View {
             .onAppear {
                 isFocused = true
             }
+    }
+}
+
+private extension UTMRemoteClient.State.AlertMessage {
+    /// The alert for this message, with a way to Settings when the problem can only be fixed there.
+    var alert: Alert {
+        guard isSettingsOffered else {
+            return Alert(title: Text(message))
+        }
+        return Alert(title: Text(message), primaryButton: .default(Text("Open Settings")) {
+            UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
+        }, secondaryButton: .cancel())
     }
 }
 

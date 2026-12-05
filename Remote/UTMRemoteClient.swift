@@ -26,7 +26,8 @@ actor UTMRemoteClient {
     private let connectionQueue = DispatchQueue(label: "UTM Remote Client Connection")
     private var local: Local
 
-    private var scanTask: Task<Void, Error>?
+    private var scanTask: Task<Void, Never>?
+    private var isWaitingToScanAgain = false
 
     private(set) var server: Remote!
 
@@ -40,40 +41,85 @@ actor UTMRemoteClient {
         self.local = Local(data: data)
     }
 
-    private func withErrorAlert(_ body: () async throws -> Void) async {
-        do {
-            try await body()
-        } catch {
-            await state.showErrorAlert(error.localizedDescription)
+    /// Looks for servers on the local network until stopped; does nothing if it already is.
+    ///
+    /// The browser fails when its connection to the system's DNS service breaks, as it does after the
+    /// app has been in the background. That is not the user's to fix, so the browser is started again,
+    /// after a pause that grows while it keeps failing, and a toast says so once. A refused local
+    /// network permission, which only the user can change, gets an alert, once it is refused again:
+    /// the first browse is also when the system asks for it.
+    func startScanning() async {
+        guard scanTask == nil else {
+            return
         }
-    }
-
-    func startScanning() {
         scanTask = Task {
-            await MainActor.run {
-                state.isScanning = true
-            }
-            await withErrorAlert {
-                defer {
-                    Task { @MainActor in
-                        state.isScanning = false
+            var failures = 0
+            var denials = 0
+            while !Task.isCancelled {
+                let started = Date()
+                var isDenied = false
+                do {
+                    for try await results in Connection.browse(forServiceType: service) {
+                        denials = 0
+                        await state.setLocalNetworkDenied(false)
+                        await didFindResults(results)
                     }
+                    return
+                } catch Connection.ConnectionError.localNetworkDenied {
+                    isDenied = true
+                } catch {
+                    logger.debug("Local network discovery failed: \(error)")
                 }
-                for try await results in Connection.browse(forServiceType: service) {
-                    await self.didFindResults(results)
+                if Date().timeIntervalSince(started) > 30 {
+                    failures = 0
+                }
+                failures += 1
+                if isDenied {
+                    denials += 1
+                    if denials > 1 {
+                        await state.setLocalNetworkDenied(true)
+                    }
+                } else if failures == 1 {
+                    await state.showToast(NSLocalizedString("Searching the local network was interrupted. Trying again…", comment: "UTMRemoteClient"))
+                }
+                isWaitingToScanAgain = true
+                defer {
+                    isWaitingToScanAgain = false
+                }
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(min(30, 1 << min(failures - 1, 5))) * NSEC_PER_SEC)
+                } catch {
+                    return
                 }
             }
         }
+        await MainActor.run {
+            state.isScanning = true
+        }
     }
 
-    func stopScanning() {
+    func stopScanning() async {
         scanTask?.cancel()
         scanTask = nil
+        isWaitingToScanAgain = false
+        await MainActor.run {
+            state.isScanning = false
+        }
     }
 
-    func refresh() {
-        stopScanning()
-        startScanning()
+    func refresh() async {
+        await stopScanning()
+        await startScanning()
+    }
+
+    /// When the app is active again: looks again at once if the last browser failed, instead of
+    /// waiting out the pause before the next one.
+    func resumeScanning() async {
+        if isWaitingToScanAgain {
+            await refresh()
+        } else {
+            await startScanning()
+        }
     }
 
     func didFindResults(_ results: Set<NWBrowser.Result>) async {
@@ -259,6 +305,14 @@ extension UTMRemoteClient {
         struct AlertMessage: Identifiable {
             let id = UUID()
             let message: String
+            /// Whether the alert offers to open Settings, for a problem only the user can fix there.
+            var isSettingsOffered = false
+        }
+
+        /// A short notice that goes away by itself, for something the app is already handling.
+        struct ToastMessage: Identifiable, Equatable {
+            let id = UUID()
+            let message: String
         }
 
         @Published var savedServers: [SavedServer] {
@@ -271,9 +325,14 @@ extension UTMRemoteClient {
 
         @Published var isScanning: Bool = false
 
+        /// Set while this app keeps being refused access to the local network, which only the user can allow.
+        @Published private(set) var isLocalNetworkDenied: Bool = false
+
         @Published private(set) var isConnected: Bool = false
 
         @Published var alertMessage: AlertMessage?
+
+        @Published var toastMessage: ToastMessage?
 
         init() {
             var _savedServers = Array<SavedServer>()
@@ -287,6 +346,21 @@ extension UTMRemoteClient {
 
         func showErrorAlert(_ message: String) {
             alertMessage = AlertMessage(message: message)
+        }
+
+        func showToast(_ message: String) {
+            toastMessage = ToastMessage(message: message)
+        }
+
+        /// Records whether the local network is refused, with an alert when it becomes refused.
+        func setLocalNetworkDenied(_ isDenied: Bool) {
+            guard isLocalNetworkDenied != isDenied else {
+                return
+            }
+            isLocalNetworkDenied = isDenied
+            if isDenied {
+                alertMessage = AlertMessage(message: Connection.ConnectionError.localNetworkDenied.localizedDescription, isSettingsOffered: true)
+            }
         }
 
         func updateFoundServers(_ servers: [DiscoveredServer]) {

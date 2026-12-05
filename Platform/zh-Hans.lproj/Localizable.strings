@@ -1356,6 +1356,9 @@ VMQemuDisplayMetalWindowController */
 /* UTMQemuConstants */
 "SD Card" = "SD 卡";
 
+/* UTMRemoteClient */
+"Searching the local network was interrupted. Trying again…" = "局域网搜索中断，正在重试…";
+
 /* No comment provided by engineer. */
 "Select a file." = "选择一个文件。";
 
