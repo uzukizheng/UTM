@@ -44,6 +44,10 @@ final class UTMRemoteDisplaySession {
     private static let missingPictureTimeout: UInt64 = 5_000_000_000
     /// A redraw takes the main thread for a while: at most this often.
     private static let minimumRedrawInterval: UInt64 = 33_000_000
+    /// After the picture changes, or a keyframe, frames keep going this long, for the quality to settle.
+    private static let settleTime: UInt64 = 500_000_000
+    /// A still, settled picture is sent again only this often.
+    private static let stillRefreshInterval: UInt64 = 1_000_000_000
 
     let vmID: UUID
     private weak var vm: UTMAppleVirtualMachine?
@@ -76,6 +80,8 @@ final class UTMRemoteDisplaySession {
     private var windowSkips = 0
     private var missingPictureSince: UInt64?
     private var lastRedraw: UInt64?
+    private var lastPictureChange: UInt64 = 0
+    private var lastEncode: UInt64 = 0
 
     // input
     private var pointerSequence: UInt32 = 0
@@ -96,6 +102,7 @@ final class UTMRemoteDisplaySession {
     private var surfaceFrames = 0
     private var redrawFrames = 0
     private var generationChanges = 0
+    private var skippedUnchanged = 0
     private var lastGeneration: UInt64?
     private var captureTime: UInt64 = 0
     private var encodeTime: UInt64 = 0
@@ -215,6 +222,10 @@ final class UTMRemoteDisplaySession {
         if frame.generation != lastGeneration {
             generationChanges += 1
             lastGeneration = frame.generation
+            lastPictureChange = now
+        } else if !isKeyframeRequested && now - lastPictureChange > Self.settleTime && now - lastEncode < Self.stillRefreshInterval {
+            skippedUnchanged += 1
+            return
         }
         if frame.source == .surface {
             surfaceFrames += 1
@@ -240,6 +251,10 @@ final class UTMRemoteDisplaySession {
         captureTime += captured - now
         let isKeyframe = isKeyframeRequested
         isKeyframeRequested = false
+        lastEncode = now
+        if isKeyframe {
+            lastPictureChange = now
+        }
         let isProbe = isProbing
         let sequence = pointerSequence
         encoding += 1
@@ -528,6 +543,7 @@ final class UTMRemoteDisplaySession {
             "surfaceFrames": surfaceFrames,
             "redrawFrames": redrawFrames,
             "generationChanges": generationChanges,
+            "skippedUnchanged": skippedUnchanged,
             "captureMs": ms(captureTime, surfaceFrames + redrawFrames),
             "encodeMs": ms(encodeTime, framesSent),
             "roundTripMs": ms(roundTripTime, acknowledgements),
