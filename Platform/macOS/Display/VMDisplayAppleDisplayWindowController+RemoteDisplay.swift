@@ -29,6 +29,9 @@ final class VMAppleRemoteDisplayState {
     /// Pixel buffer wrapping the surface last captured, reused while the surface stays the same.
     var surfaceBuffer: (surface: IOSurfaceRef, buffer: CVPixelBuffer)?
     var redrawPool: CVPixelBufferPool?
+    /// The picture last redrawn and the buffer it went into: an identical redraw reuses them.
+    var lastRedrawn: (picture: NSBitmapImageRep, buffer: CVPixelBuffer)?
+    /// Changes only when a redraw gives a different picture.
     var redrawGeneration: UInt64 = 0
 }
 
@@ -175,6 +178,7 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
         guard let surface = largest?.surface else {
             return nil
         }
+        remoteDisplay.lastRedrawn = nil
         let buffer: CVPixelBuffer
         if let cached = remoteDisplay.surfaceBuffer, cached.surface === surface {
             buffer = cached.buffer
@@ -198,6 +202,10 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
             return nil
         }
         view.cacheDisplay(in: bounds, to: representation)
+        // an unchanged picture keeps its generation, so a still display (a sleeping one is all black) is not sent every frame
+        if let last = remoteDisplay.lastRedrawn, Self.isSamePicture(representation, as: last.picture) {
+            return UTMAppleRemoteDisplayFrame(pixelBuffer: last.buffer, source: .redraw, generation: remoteDisplay.redrawGeneration)
+        }
         guard let image = representation.cgImage else {
             return nil
         }
@@ -237,6 +245,7 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
         }
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         remoteDisplay.redrawGeneration += 1
+        remoteDisplay.lastRedrawn = (representation, buffer)
         return UTMAppleRemoteDisplayFrame(pixelBuffer: buffer, source: .redraw, generation: remoteDisplay.redrawGeneration)
     }
 
@@ -251,6 +260,28 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
             body(layer, depth)
             queue.append(contentsOf: (layer.sublayers ?? []).map { ($0, depth + 1) })
         }
+    }
+
+    /// Whether two redraws hold the same pixels.
+    private static func isSamePicture(_ picture: NSBitmapImageRep, as other: NSBitmapImageRep) -> Bool {
+        guard picture.pixelsWide == other.pixelsWide,
+              picture.pixelsHigh == other.pixelsHigh,
+              picture.bytesPerRow == other.bytesPerRow,
+              picture.bitsPerPixel == other.bitsPerPixel,
+              picture.bitmapFormat == other.bitmapFormat,
+              !picture.isPlanar, !other.isPlanar,
+              let bytes = picture.bitmapData, let otherBytes = other.bitmapData else {
+            return false
+        }
+        // rows can end in padding that drawing never touches: compare only the pixels
+        let rowLength = (picture.pixelsWide * picture.bitsPerPixel + 7) / 8
+        for row in 0..<picture.pixelsHigh {
+            let offset = row * picture.bytesPerRow
+            if memcmp(bytes + offset, otherBytes + offset, rowLength) != 0 {
+                return false
+            }
+        }
+        return true
     }
 
     private static func surface(of object: AnyObject) -> IOSurfaceRef? {

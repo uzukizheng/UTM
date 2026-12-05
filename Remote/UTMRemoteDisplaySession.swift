@@ -44,6 +44,11 @@ final class UTMRemoteDisplaySession {
     private static let missingPictureTimeout: UInt64 = 5_000_000_000
     /// A redraw takes the main thread for a while: at most this often.
     private static let minimumRedrawInterval: UInt64 = 33_000_000
+    /// While a redrawn picture stays still and the client sends no input, it is redrawn only this often.
+    private static let stillRedrawInterval: UInt64 = 250_000_000
+    /// After client input, a redrawn picture is redrawn at full rate this long: a sleeping display
+    /// takes about a second to light up.
+    private static let inputRedrawTime: UInt64 = 2_000_000_000
     /// After the picture changes, or a keyframe, frames keep going this long, for the quality to settle.
     private static let settleTime: UInt64 = 500_000_000
     /// A still, settled picture is sent again only this often.
@@ -82,6 +87,7 @@ final class UTMRemoteDisplaySession {
     private var lastRedraw: UInt64?
     private var lastPictureChange: UInt64 = 0
     private var lastEncode: UInt64 = 0
+    private var lastInput: UInt64 = 0
 
     // input
     private var pointerSequence: UInt32 = 0
@@ -193,8 +199,11 @@ final class UTMRemoteDisplaySession {
             // paused, or saving its state: the picture does not change
             return
         }
-        if source != .surface, let lastRedraw = lastRedraw, now - lastRedraw < Self.minimumRedrawInterval {
-            return
+        if source != .surface, let lastRedraw = lastRedraw {
+            let isStill = !isKeyframeRequested && now - lastPictureChange > Self.settleTime && now - lastInput > Self.inputRedrawTime
+            if now - lastRedraw < (isStill ? Self.stillRedrawInterval : Self.minimumRedrawInterval) {
+                return
+            }
         }
         if !isProbing && now - lastProbe > 3_000_000_000 {
             // every few seconds, drain the pipeline and send one frame alone: its round trip has no queue in it
@@ -219,6 +228,8 @@ final class UTMRemoteDisplaySession {
             return
         }
         missingPictureSince = nil
+        // a redraw counts even when its picture is skipped: the next one waits for it
+        lastRedraw = frame.source == .surface ? nil : now
         if frame.generation != lastGeneration {
             generationChanges += 1
             lastGeneration = frame.generation
@@ -229,10 +240,8 @@ final class UTMRemoteDisplaySession {
         }
         if frame.source == .surface {
             surfaceFrames += 1
-            lastRedraw = nil
         } else {
             redrawFrames += 1
-            lastRedraw = now
         }
         let (width, height) = streamSize(of: frame.pixelBuffer)
         if encoder?.width != width || encoder?.height != height {
@@ -427,12 +436,14 @@ final class UTMRemoteDisplaySession {
         }
         pointer = point
         pointerSequence = request.sequence
+        lastInput = Self.now()
     }
 
     func scroll(_ request: Server.SendDisplayScroll.Request) throws {
         guard try inputProvider().sendRemoteScroll(deltaX: request.deltaX, deltaY: request.deltaY, isLines: request.isLines) else {
             throw UTMRemoteDisplayError.displayNotOpen
         }
+        lastInput = Self.now()
     }
 
     /// Presses or releases a key, after any text still being typed.
@@ -446,6 +457,7 @@ final class UTMRemoteDisplaySession {
         } else {
             heldScanCodes.remove(request.scanCode)
         }
+        lastInput = Self.now()
         enqueueKeyboard {
             _ = provider.sendKey(keyCode, isDown: request.isDown)
         }
@@ -454,6 +466,7 @@ final class UTMRemoteDisplaySession {
     /// Types text in the background, so frames keep flowing while it types.
     func type(_ text: String) throws {
         let provider = try inputProvider()
+        lastInput = Self.now()
         enqueueKeyboard {
             let recorded = RecordedKeys()
             await VMKeyboardMap().mapText(text) { scanCode in
