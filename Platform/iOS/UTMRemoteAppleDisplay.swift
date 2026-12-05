@@ -454,14 +454,16 @@ struct UTMRemoteAppleDisplayView: View {
             let isWide = geometry.size.width > geometry.size.height
             ZStack(alignment: .topTrailing) {
                 if isWide {
-                    ZStack(alignment: .bottom) {
-                        DisplayRepresentable(display: display, showsCursor: false)
-                        if isFloatingKeyboardShown {
-                            UTMRemoteFloatingKeyboard(model: keyboard, theme: theme, width: min(geometry.size.width * 0.62, 760), offset: $floatingKeyboardOffset)
-                                .padding(.bottom, 12)
+                    HStack(spacing: 0) {
+                        ZStack(alignment: .bottom) {
+                            DisplayRepresentable(display: display, showsCursor: false)
+                            if isFloatingKeyboardShown {
+                                UTMRemoteFloatingKeyboard(model: keyboard, theme: theme, width: min(geometry.size.width * 0.62, 760), offset: $floatingKeyboardOffset)
+                                    .padding(.bottom, 12)
+                            }
                         }
+                        toolbar(isWide: isWide)
                     }
-                    toolbar(isWide: isWide)
                 } else if isDeckShown {
                     macBook
                 } else {
@@ -523,59 +525,77 @@ struct UTMRemoteAppleDisplayView: View {
         .ignoresSafeArea(.container, edges: .top)
     }
 
+    /// The display's buttons: in a column beside the picture on a screen wider than tall, where the
+    /// picture leaves room at the side, and floating over the picture otherwise.
+    @ViewBuilder
     private func toolbar(isWide: Bool) -> some View {
-        HStack {
-            Button {
-                if isWide {
-                    isFloatingKeyboardShown.toggle()
-                } else {
-                    isDeckShown.toggle()
-                }
-            } label: {
-                Label("Keyboard", systemImage: "keyboard")
+        if isWide {
+            VStack(spacing: 24) {
+                toolbarButtons(isWide: true)
             }
-            Menu {
-                Picker(selection: $frameRate) {
-                    ForEach(UTMRemoteAppleDisplay.frameRates, id: \.self) { frameRate in
-                        Text("\(frameRate) fps").tag(frameRate)
-                    }
-                } label: {
-                    Label("Frame Rate", systemImage: "film")
-                }
-                Picker(selection: $bitrate) {
-                    ForEach(UTMRemoteAppleDisplay.bitrates, id: \.self) { bitrate in
-                        if bitrate > 0 {
-                            Text("\(bitrate / 1_000_000) Mbit/s").tag(bitrate)
-                        } else {
-                            Text("Automatic").tag(bitrate)
-                        }
-                    }
-                } label: {
-                    Label("Bitrate", systemImage: "speedometer")
-                }
-                Picker(selection: $theme) {
-                    ForEach(UTMRemoteKeyboardTheme.allCases) { theme in
-                        Text(theme.title).tag(theme)
-                    }
-                } label: {
-                    Label("Keyboard Color", systemImage: "paintpalette")
-                }
-            } label: {
-                Label("Display Options", systemImage: "slider.horizontal.3")
+            .labelStyle(.iconOnly)
+            .font(.title2)
+            .padding(.horizontal, 12)
+            .frame(maxHeight: .infinity)
+        } else {
+            HStack {
+                toolbarButtons(isWide: false)
             }
-            .pickerStyle(.menu)
-            Button {
-                display.close()
-                presentationMode.wrappedValue.dismiss()
-            } label: {
-                Label("Close", systemImage: "xmark.circle")
-            }
+            .labelStyle(.iconOnly)
+            .font(.title2)
+            .padding(8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .padding()
         }
-        .labelStyle(.iconOnly)
-        .font(.title2)
-        .padding(8)
-        .background(.ultraThinMaterial, in: Capsule())
-        .padding()
+    }
+
+    @ViewBuilder
+    private func toolbarButtons(isWide: Bool) -> some View {
+        Button {
+            if isWide {
+                isFloatingKeyboardShown.toggle()
+            } else {
+                isDeckShown.toggle()
+            }
+        } label: {
+            Label("Keyboard", systemImage: "keyboard")
+        }
+        Menu {
+            Picker(selection: $frameRate) {
+                ForEach(UTMRemoteAppleDisplay.frameRates, id: \.self) { frameRate in
+                    Text("\(frameRate) fps").tag(frameRate)
+                }
+            } label: {
+                Label("Frame Rate", systemImage: "film")
+            }
+            Picker(selection: $bitrate) {
+                ForEach(UTMRemoteAppleDisplay.bitrates, id: \.self) { bitrate in
+                    if bitrate > 0 {
+                        Text("\(bitrate / 1_000_000) Mbit/s").tag(bitrate)
+                    } else {
+                        Text("Automatic").tag(bitrate)
+                    }
+                }
+            } label: {
+                Label("Bitrate", systemImage: "speedometer")
+            }
+            Picker(selection: $theme) {
+                ForEach(UTMRemoteKeyboardTheme.allCases) { theme in
+                    Text(theme.title).tag(theme)
+                }
+            } label: {
+                Label("Keyboard Color", systemImage: "paintpalette")
+            }
+        } label: {
+            Label("Display Options", systemImage: "slider.horizontal.3")
+        }
+        .pickerStyle(.menu)
+        Button {
+            display.close()
+            presentationMode.wrappedValue.dismiss()
+        } label: {
+            Label("Close", systemImage: "xmark.circle")
+        }
     }
 }
 
