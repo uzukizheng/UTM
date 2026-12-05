@@ -90,8 +90,9 @@ final class UTMRemoteDisplaySession {
     private var lastRedraw: UInt64?
     private var lastPictureChange: UInt64 = 0
     private var settleFramesSent = 0
-    /// When a frame last took more than half its share of the bitrate: the encoder sharpens such a
-    /// picture over the frames that follow (after a keyframe, say), so frames keep going at full rate.
+    /// When a change or a keyframe last took more than half its share of the bitrate: the encoder sharpens
+    /// such a picture over the frames that follow, so they keep going at full rate. Those frames don't count
+    /// themselves: at a low bitrate, every frame fills its share.
     private var lastLargeFrame: UInt64 = 0
     private var lastEncode: UInt64 = 0
     private var lastInput: UInt64 = 0
@@ -237,7 +238,8 @@ final class UTMRemoteDisplaySession {
         missingPictureSince = nil
         // a redraw counts even when its picture is skipped: the next one waits for it
         lastRedraw = frame.source == .surface ? nil : now
-        if frame.generation != lastGeneration {
+        let isChange = frame.generation != lastGeneration
+        if isChange {
             generationChanges += 1
             lastGeneration = frame.generation
             lastPictureChange = now
@@ -283,12 +285,12 @@ final class UTMRemoteDisplaySession {
         encoding += 1
         encoder.encode(buffer, time: captured, forceKeyframe: isKeyframe) { [weak self] encoded in
             Task { @MainActor in
-                self?.send(encoded, capturedAt: captured, pointerSequence: sequence, isProbe: isProbe, by: encoder)
+                self?.send(encoded, capturedAt: captured, isChange: isChange, pointerSequence: sequence, isProbe: isProbe, by: encoder)
             }
         }
     }
 
-    private func send(_ encoded: EncodedFrame?, capturedAt captured: UInt64, pointerSequence sequence: UInt32, isProbe: Bool, by frameEncoder: DisplayEncoder) {
+    private func send(_ encoded: EncodedFrame?, capturedAt captured: UInt64, isChange: Bool, pointerSequence sequence: UInt32, isProbe: Bool, by frameEncoder: DisplayEncoder) {
         encoding = max(0, encoding - 1)
         guard !isClosed else {
             return
@@ -311,7 +313,7 @@ final class UTMRemoteDisplaySession {
                                                   parameterSets: encoded.parameterSets,
                                                   data: encoded.data)
         unacknowledged[number] = Self.now()
-        if Double(encoded.data.count * 8) > bitrate / Double(frameRate) / 2 {
+        if (isChange || encoded.isKeyframe) && Double(encoded.data.count * 8) > bitrate / Double(frameRate) / 2 {
             lastLargeFrame = max(lastLargeFrame, captured)
         }
         framesSent += 1
