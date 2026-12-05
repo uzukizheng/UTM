@@ -17,6 +17,8 @@
 import AVFoundation
 import Combine
 import CoreMedia
+import CoreTelephony
+import Network
 import SwiftUI
 import UIKit
 
@@ -65,6 +67,10 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     @MainActor private(set) var frameRate = 60
     /// Bits a second this device asked for: 0 lets the Mac adapt it to the link.
     @MainActor private(set) var bitrate = 0
+    /// Whether the stream comes through the relay rather than straight from the Mac.
+    var isRelayed: Bool {
+        server.isRelayed
+    }
 
     // decoding, on `queue`
     private let queue = DispatchQueue(label: "UTM Remote Apple Display")
@@ -435,13 +441,17 @@ struct UTMRemoteAppleDisplayView: View {
     @ObservedObject var display: UTMRemoteAppleDisplay
     /// Called when the user closes the display.
     let onClose: () -> Void
+    /// The least room the status strip takes above the picture, where the screen has no safe area there.
+    private static let minimumStatusBarHeight: CGFloat = 20
     @AppStorage("RemoteKeyboardTheme") private var theme = UTMRemoteKeyboardTheme.silver
     @AppStorage(UTMRemoteAppleDisplay.frameRateKey) private var frameRate = 60
     @AppStorage(UTMRemoteAppleDisplay.bitrateKey) private var bitrate = 0
     @State private var isDeckShown = true
     @State private var isFloatingKeyboardShown = false
     @State private var floatingKeyboardOffset = CGSize.zero
+    @State private var isToolbarExpanded = false
     @StateObject private var keyboard: UTMRemoteMacKeyboardModel
+    @StateObject private var deviceStatus = UTMRemoteDeviceStatus()
 
     init(display: UTMRemoteAppleDisplay, onClose: @escaping () -> Void) {
         self.display = display
@@ -454,23 +464,11 @@ struct UTMRemoteAppleDisplayView: View {
     var body: some View {
         GeometryReader { geometry in
             let isWide = geometry.size.width > geometry.size.height
-            ZStack(alignment: .topTrailing) {
-                if isWide {
-                    HStack(spacing: 0) {
-                        ZStack(alignment: .bottom) {
-                            DisplayRepresentable(display: display, showsCursor: false)
-                            if isFloatingKeyboardShown {
-                                UTMRemoteFloatingKeyboard(model: keyboard, theme: theme, width: min(geometry.size.width * 0.62, 760), offset: $floatingKeyboardOffset)
-                                    .padding(.bottom, 12)
-                            }
-                        }
-                        toolbar(isWide: isWide)
-                    }
-                } else if isDeckShown {
+            ZStack {
+                if !isWide && isDeckShown {
                     macBook
                 } else {
-                    DisplayRepresentable(display: display, showsCursor: false)
-                    toolbar(isWide: isWide)
+                    picture(isWide: isWide)
                 }
                 if let reason = display.closedReason {
                     Text(reason)
@@ -515,10 +513,7 @@ struct UTMRemoteAppleDisplayView: View {
                             .frame(width: screen.size.width, height: hinge.height)
                             .padding(.top, hinge.minY)
                     }
-                    toolbar(isWide: false)
-                        .frame(width: layout.picture.width, alignment: .trailing)
-                        .padding(.leading, layout.picture.minX)
-                        .padding(.top, layout.picture.minY)
+                    statusBar(width: screen.size.width, height: layout.picture.minY, cornerRadius: layout.cornerRadius, isWide: false)
                 }
                 .frame(height: layout.deckTop)
                 UTMRemoteKeyboardDeck(model: keyboard, display: display, theme: theme)
@@ -527,28 +522,57 @@ struct UTMRemoteAppleDisplayView: View {
         .ignoresSafeArea(.container, edges: .top)
     }
 
-    /// The display's buttons: in a column beside the picture on a screen wider than tall, where the
-    /// picture leaves room at the side, and floating over the picture otherwise.
-    @ViewBuilder
-    private func toolbar(isWide: Bool) -> some View {
-        if isWide {
-            VStack(spacing: 24) {
-                toolbarButtons(isWide: true)
+    /// The picture across the screen, under the strip where the status bar was; on a screen wider than
+    /// tall, the Mac keyboard floats over it.
+    private func picture(isWide: Bool) -> some View {
+        GeometryReader { screen in
+            let stripHeight = max(screen.safeAreaInsets.top, Self.minimumStatusBarHeight)
+            let video = display.size
+            let aspect = video.width > 0 && video.height > 0 ? video.height / video.width : 0.625
+            let height = max(0, min(screen.size.width * aspect, screen.size.height - stripHeight))
+            ZStack(alignment: .top) {
+                Color.black
+                DisplayRepresentable(display: display, showsCursor: false)
+                    .frame(width: height / aspect, height: height)
+                    .padding(.top, stripHeight)
+                if isWide && isFloatingKeyboardShown {
+                    UTMRemoteFloatingKeyboard(model: keyboard, theme: theme, width: min(screen.size.width * 0.62, 760), offset: $floatingKeyboardOffset)
+                        .padding(.bottom, 12)
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                }
+                statusBar(width: screen.size.width, height: stripHeight, cornerRadius: UTMRemoteMacBookLayout.cornerRadius(of: screen), isWide: isWide)
             }
-            .labelStyle(.iconOnly)
-            .font(.title2)
-            .padding(.horizontal, 12)
-            .frame(maxHeight: .infinity)
-        } else {
-            HStack {
-                toolbarButtons(isWide: false)
-            }
-            .labelStyle(.iconOnly)
-            .font(.title2)
-            .padding(8)
-            .background(.ultraThinMaterial, in: Capsule())
-            .padding()
         }
+        .ignoresSafeArea(.container, edges: [.top, .horizontal])
+    }
+
+    /// The strip where the status bar was, across the top of the screen, and the display's buttons,
+    /// which open below it on demand.
+    private func statusBar(width: CGFloat, height: CGFloat, cornerRadius: CGFloat, isWide: Bool) -> some View {
+        let inset = UTMRemoteMacBookLayout.cornerInset(radius: cornerRadius, atHeight: height / 2) + 10
+        return VStack(alignment: .trailing, spacing: 0) {
+            UTMRemoteStatusBar(status: deviceStatus, isRelayed: display.isRelayed, isExpanded: $isToolbarExpanded)
+                .padding(.horizontal, inset)
+                .frame(width: width, height: height)
+            if isToolbarExpanded {
+                toolbar(isWide: isWide)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .frame(width: width, alignment: .trailing)
+    }
+
+    /// The display's buttons, in a capsule that opens below the status strip.
+    private func toolbar(isWide: Bool) -> some View {
+        HStack {
+            toolbarButtons(isWide: isWide)
+        }
+        .labelStyle(.iconOnly)
+        .font(.title2)
+        .padding(8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.horizontal)
+        .padding(.top, 8)
     }
 
     @ViewBuilder
@@ -613,14 +637,29 @@ private struct UTMRemoteMacBookLayout {
     let hinge: CGRect?
     /// Where the keyboard deck starts.
     let deckTop: CGFloat
+    /// The radius of the screen's top corners, or 0 if it is not known.
+    let cornerRadius: CGFloat
+
+    /// The radius of the top corners of a screen that `screen` covers from its top edge.
+    static func cornerRadius(of screen: GeometryProxy) -> CGFloat {
+        if #available(iOS 27.0, *), let radii = screen.concentricCornerRadii {
+            return max(radii.topLeading, radii.topTrailing)
+        }
+        return 0
+    }
+
+    /// How far from the side of the screen something `y` from its top has to be to clear a rounded corner.
+    static func cornerInset(radius: CGFloat, atHeight y: CGFloat) -> CGFloat {
+        guard radius > 0, y < radius else {
+            return 0
+        }
+        return radius - (radius * radius - (radius - y) * (radius - y)).squareRoot()
+    }
 
     init(screen: GeometryProxy, video: CGSize) {
-        var cornerRadius: CGFloat = 0
+        let cornerRadius = Self.cornerRadius(of: screen)
         var occlusions: [CGRect]?
         var fold: CGRect?
-        if #available(iOS 27.0, *), let radii = screen.concentricCornerRadii {
-            cornerRadius = max(radii.topLeading, radii.topTrailing)
-        }
         if #available(iOS 27.1, *) {
             occlusions = screen.reservedRegions(kind: .occlusion).map(\.frame)
             fold = screen.reservedRegions(kind: .division, options: .includeInactive)
@@ -651,10 +690,8 @@ private struct UTMRemoteMacBookLayout {
         func top(forWidth width: CGFloat) -> CGFloat {
             let margin = (size.width - width) / 2
             var top = occlusions == nil ? safeTop : 0
-            if margin < radius {
-                // its corner stays inside the screen's rounded corner
-                top = max(top, radius - (radius * radius - (radius - margin) * (radius - margin)).squareRoot())
-            }
+            // its corners stay inside the screen's rounded ones
+            top = max(top, Self.cornerInset(radius: radius, atHeight: margin))
             for occlusion in topOcclusions where occlusion.maxX > margin && occlusion.minX < size.width - margin {
                 top = max(top, occlusion.maxY + Self.occlusionGap)
             }
@@ -675,6 +712,179 @@ private struct UTMRemoteMacBookLayout {
         picture = CGRect(x: (size.width - width) / 2, y: top(forWidth: width), width: width, height: low)
         self.hinge = hinge
         deckTop = hinge?.maxY ?? picture.maxY
+        cornerRadius = radius
+    }
+}
+
+/// The phone's battery and network, which the display shows in place of the status bar it hides.
+@MainActor
+private final class UTMRemoteDeviceStatus: ObservableObject {
+    enum Link: Equatable {
+        case none
+        case wifi
+        case wired
+        /// With its generation, such as 5G, when it is known.
+        case cellular(String?)
+        case other
+    }
+
+    @Published private(set) var link = Link.none
+    @Published private(set) var batteryLevel: Float = -1
+    @Published private(set) var isCharging = false
+
+    private let monitor = NWPathMonitor()
+    private let telephony = CTTelephonyNetworkInfo()
+    private var cancellables: Set<AnyCancellable> = []
+
+    init() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        updateBattery()
+        NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)
+            .merge(with: NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateBattery()
+            }
+            .store(in: &cancellables)
+        monitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in
+                self?.update(path)
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "UTM Remote Network Status"))
+    }
+
+    deinit {
+        monitor.cancel()
+    }
+
+    var batteryPercent: Int? {
+        batteryLevel >= 0 ? Int((batteryLevel * 100).rounded()) : nil
+    }
+
+    var batterySymbol: String {
+        if isCharging {
+            return "battery.100.bolt"
+        }
+        switch batteryLevel {
+        case ..<0:
+            return "battery.100"
+        case ..<0.13:
+            return "battery.0"
+        case ..<0.38:
+            return "battery.25"
+        case ..<0.63:
+            return "battery.50"
+        case ..<0.88:
+            return "battery.75"
+        default:
+            return "battery.100"
+        }
+    }
+
+    var batteryColor: Color {
+        if isCharging {
+            return .green
+        } else if batteryLevel >= 0 && batteryLevel < 0.2 {
+            return .red
+        } else {
+            return .white
+        }
+    }
+
+    private func updateBattery() {
+        let device = UIDevice.current
+        batteryLevel = device.batteryLevel
+        isCharging = device.batteryState == .charging || device.batteryState == .full
+    }
+
+    private func update(_ path: NWPath) {
+        if path.status != .satisfied {
+            link = .none
+        } else if path.usesInterfaceType(.wifi) {
+            link = .wifi
+        } else if path.usesInterfaceType(.wiredEthernet) {
+            link = .wired
+        } else if path.usesInterfaceType(.cellular) {
+            link = .cellular(cellularGeneration)
+        } else {
+            link = .other
+        }
+    }
+
+    /// The generation of the mobile network carrying data.
+    private var cellularGeneration: String? {
+        let technologies = telephony.serviceCurrentRadioAccessTechnology ?? [:]
+        guard let technology = telephony.dataServiceIdentifier.flatMap({ technologies[$0] }) ?? technologies.values.first else {
+            return nil
+        }
+        switch technology {
+        case CTRadioAccessTechnologyNR, CTRadioAccessTechnologyNRNSA:
+            return "5G"
+        case CTRadioAccessTechnologyLTE:
+            return "4G"
+        case CTRadioAccessTechnologyWCDMA, CTRadioAccessTechnologyHSDPA, CTRadioAccessTechnologyHSUPA,
+             CTRadioAccessTechnologyCDMAEVDORev0, CTRadioAccessTechnologyCDMAEVDORevA, CTRadioAccessTechnologyCDMAEVDORevB,
+             CTRadioAccessTechnologyeHRPD:
+            return "3G"
+        case CTRadioAccessTechnologyEdge, CTRadioAccessTechnologyGPRS, CTRadioAccessTechnologyCDMA1x:
+            return "2G"
+        default:
+            return nil
+        }
+    }
+}
+
+/// Where the hidden status bar was: the phone's network and how it reaches the Mac on one side, its
+/// battery on the other, and a button that opens or hides the display's buttons.
+private struct UTMRemoteStatusBar: View {
+    @ObservedObject var status: UTMRemoteDeviceStatus
+    let isRelayed: Bool
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            link
+            Image(systemName: isRelayed ? "cloud" : "link")
+                .accessibilityLabel(isRelayed ? Text("Through the relay") : Text("Direct connection"))
+            Spacer(minLength: 16)
+            if let percent = status.batteryPercent {
+                Text(verbatim: "\(percent)%")
+            }
+            Image(systemName: status.batterySymbol)
+                .foregroundColor(status.batteryColor)
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                Image(systemName: isExpanded ? "chevron.up" : "slider.horizontal.3")
+                    .frame(width: 36, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Display Options"))
+        }
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundColor(.white)
+    }
+
+    @ViewBuilder
+    private var link: some View {
+        switch status.link {
+        case .wifi:
+            Image(systemName: "wifi")
+        case .wired:
+            Image(systemName: "cable.connector")
+        case .cellular(let generation?):
+            Text(verbatim: generation)
+        case .cellular(nil):
+            Image(systemName: "antenna.radiowaves.left.and.right")
+        case .other:
+            Image(systemName: "network")
+        case .none:
+            Image(systemName: "wifi.slash")
+        }
     }
 }
 

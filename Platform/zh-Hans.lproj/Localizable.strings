@@ -443,6 +443,9 @@ UTMQemuConstants */
 /* No comment provided by engineer. */
 "Devices" = "设备";
 
+/* UTMRemoteAppleDisplay */
+"Direct connection" = "直连";
+
 /* VMDisplayAppleWindowController */
 "Directory sharing" = "目录共享";
 
@@ -1788,6 +1791,9 @@ VMSnapshotsView */
 
 /* No comment provided by engineer. */
 "This VM is unavailable." = "此虚拟机不可用。";
+
+/* UTMRemoteAppleDisplay */
+"Through the relay" = "经中继";
 
 /* VMDisplayWindowController */
 "This will reset the VM and any unsaved state will be lost." = "这将重置虚拟机，所有未保存的状态都将丢失。";
