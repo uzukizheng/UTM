@@ -461,16 +461,13 @@ struct UTMRemoteAppleDisplayView: View {
                                 .padding(.bottom, 12)
                         }
                     }
+                    toolbar(isWide: isWide)
                 } else if isDeckShown {
-                    VStack(spacing: 0) {
-                        DisplayRepresentable(display: display, showsCursor: true)
-                            .frame(height: pictureHeight(in: geometry.size))
-                        UTMRemoteKeyboardDeck(model: keyboard, display: display, theme: theme)
-                    }
+                    macBook
                 } else {
                     DisplayRepresentable(display: display, showsCursor: false)
+                    toolbar(isWide: isWide)
                 }
-                toolbar(isWide: isWide)
                 if let reason = display.closedReason {
                     Text(reason)
                         .padding()
@@ -480,6 +477,7 @@ struct UTMRemoteAppleDisplayView: View {
             }
         }
         .background(Color.black.ignoresSafeArea())
+        .statusBarHidden()
         .onChange(of: frameRate) { newValue in
             Task {
                 await display.setFrameRate(newValue)
@@ -493,12 +491,36 @@ struct UTMRemoteAppleDisplayView: View {
         }
     }
 
-    /// Above the deck, the picture takes the full width at its own shape, as far as the deck still fits.
-    private func pictureHeight(in size: CGSize) -> CGFloat {
-        let video = display.size
-        let natural = size.width * (video.width > 0 && video.height > 0 ? video.height / video.width : 0.625)
-        let available = size.height - UTMRemoteKeyboardDeck.minimumHeight(forWidth: size.width)
-        return max(min(natural, available), size.height * 0.3)
+    /// The picture above the keyboard deck, as on a MacBook. With the status bar gone, the picture goes
+    /// up as far as the screen's rounded corners and anything covering the screen, such as a camera,
+    /// allow. On a foldable phone it stays above the fold, where an Apple logo sits instead.
+    private var macBook: some View {
+        GeometryReader { screen in
+            let layout = UTMRemoteMacBookLayout(screen: screen, video: display.size)
+            VStack(spacing: 0) {
+                ZStack(alignment: .topLeading) {
+                    Color.black
+                    DisplayRepresentable(display: display, showsCursor: true)
+                        .frame(width: layout.picture.width, height: layout.picture.height)
+                        .padding(.leading, layout.picture.minX)
+                        .padding(.top, layout.picture.minY)
+                    if let hinge = layout.hinge {
+                        Image(systemName: "apple.logo")
+                            .font(.system(size: min(hinge.height * 0.5, 16)))
+                            .foregroundColor(Color(white: 0.4))
+                            .frame(width: screen.size.width, height: hinge.height)
+                            .padding(.top, hinge.minY)
+                    }
+                    toolbar(isWide: false)
+                        .frame(width: layout.picture.width, alignment: .trailing)
+                        .padding(.leading, layout.picture.minX)
+                        .padding(.top, layout.picture.minY)
+                }
+                .frame(height: layout.deckTop)
+                UTMRemoteKeyboardDeck(model: keyboard, display: display, theme: theme)
+            }
+        }
+        .ignoresSafeArea(.container, edges: .top)
     }
 
     private func toolbar(isWide: Bool) -> some View {
@@ -554,6 +576,83 @@ struct UTMRemoteAppleDisplayView: View {
         .padding(8)
         .background(.ultraThinMaterial, in: Capsule())
         .padding()
+    }
+}
+
+/// Where the picture, a foldable phone's fold and the keyboard deck go on a screen taller than wide, in
+/// the space of a reader that starts at the top of the screen.
+private struct UTMRemoteMacBookLayout {
+    private static let minimumHingeHeight: CGFloat = 28
+    private static let occlusionGap: CGFloat = 4
+
+    /// The picture: as large as fits, at its own shape.
+    let picture: CGRect
+    /// A band across the fold, which the picture stays clear of.
+    let hinge: CGRect?
+    /// Where the keyboard deck starts.
+    let deckTop: CGFloat
+
+    init(screen: GeometryProxy, video: CGSize) {
+        var cornerRadius: CGFloat = 0
+        var occlusions: [CGRect]?
+        var fold: CGRect?
+        if #available(iOS 27.0, *), let radii = screen.concentricCornerRadii {
+            cornerRadius = max(radii.topLeading, radii.topTrailing)
+        }
+        if #available(iOS 27.1, *) {
+            occlusions = screen.reservedRegions(kind: .occlusion).map(\.frame)
+            fold = screen.reservedRegions(kind: .division, options: .includeInactive)
+                .map { region in
+                    let margins = region.margins
+                    return CGRect(x: region.frame.minX - margins.leading,
+                                  y: region.frame.minY - margins.top,
+                                  width: region.frame.width + margins.leading + margins.trailing,
+                                  height: region.frame.height + margins.top + margins.bottom)
+                }
+                .first { $0.width > $0.height }
+        }
+        self.init(size: screen.size, safeTop: screen.safeAreaInsets.top, video: video, cornerRadius: cornerRadius, occlusions: occlusions, fold: fold)
+    }
+
+    /// - Parameter occlusions: What covers the screen, or nil if that is not known: the picture then
+    ///   starts no higher than the safe area.
+    init(size: CGSize, safeTop: CGFloat, video: CGSize, cornerRadius radius: CGFloat, occlusions: [CGRect]?, fold: CGRect?) {
+        let aspect = video.width > 0 && video.height > 0 ? video.height / video.width : 0.625
+        let hinge = fold.map { fold in
+            // room for the logo where the fold itself is thin
+            let height = max(fold.height, Self.minimumHingeHeight)
+            return CGRect(x: 0, y: fold.midY - height / 2, width: size.width, height: height)
+        }
+        let bottom = hinge?.minY ?? size.height - UTMRemoteKeyboardDeck.minimumHeight(forWidth: size.width)
+        let topOcclusions = (occlusions ?? []).filter { $0.maxY < size.height / 4 }
+        // a wider picture comes nearer the corners, so it has to start lower
+        func top(forWidth width: CGFloat) -> CGFloat {
+            let margin = (size.width - width) / 2
+            var top = occlusions == nil ? safeTop : 0
+            if margin < radius {
+                // its corner stays inside the screen's rounded corner
+                top = max(top, radius - (radius * radius - (radius - margin) * (radius - margin)).squareRoot())
+            }
+            for occlusion in topOcclusions where occlusion.maxX > margin && occlusion.minX < size.width - margin {
+                top = max(top, occlusion.maxY + Self.occlusionGap)
+            }
+            return top
+        }
+        // the tallest picture that still fits above the bottom
+        var low: CGFloat = 0
+        var high = max(0, min(size.width * aspect, bottom))
+        for _ in 0..<24 {
+            let height = (low + high) / 2
+            if top(forWidth: height / aspect) + height <= bottom {
+                low = height
+            } else {
+                high = height
+            }
+        }
+        let width = low / aspect
+        picture = CGRect(x: (size.width - width) / 2, y: top(forWidth: width), width: width, height: low)
+        self.hinge = hinge
+        deckTop = hinge?.maxY ?? picture.maxY
     }
 }
 
