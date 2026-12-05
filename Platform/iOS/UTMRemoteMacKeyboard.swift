@@ -377,7 +377,8 @@ struct UTMRemoteFloatingKeyboard: View {
                 .frame(width: 44, height: 5)
                 .frame(maxWidth: .infinity, minHeight: 20)
                 .contentShape(Rectangle())
-                .gesture(DragGesture()
+                // in the screen's space: in the keyboard's own, which moves with it, the drag jitters
+                .gesture(DragGesture(coordinateSpace: .global)
                     .updating($dragged) { value, state, _ in
                         state = value.translation
                     }
