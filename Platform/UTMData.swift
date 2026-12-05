@@ -1345,6 +1345,10 @@ class UTMRemoteData: UTMData {
     /// Remote access client
     private(set) var remoteClient: UTMRemoteClient!
 
+    /// The Apple virtual machine display that is open, shown in place of everything else: presented
+    /// from its controls, which a popover holds, it closed whenever the popover did, as on rotation.
+    @Published var appleDisplay: UTMRemoteAppleDisplay?
+
     override init() {
         super.init()
         self.remoteClient = UTMRemoteClient(data: self)

@@ -433,7 +433,8 @@ private final class InputSender: @unchecked Sendable {
 /// a tap clicks there, two fingers tap for a right click, a long press drags and two fingers scroll.
 struct UTMRemoteAppleDisplayView: View {
     @ObservedObject var display: UTMRemoteAppleDisplay
-    @Environment(\.presentationMode) private var presentationMode
+    /// Called when the user closes the display.
+    let onClose: () -> Void
     @AppStorage("RemoteKeyboardTheme") private var theme = UTMRemoteKeyboardTheme.silver
     @AppStorage(UTMRemoteAppleDisplay.frameRateKey) private var frameRate = 60
     @AppStorage(UTMRemoteAppleDisplay.bitrateKey) private var bitrate = 0
@@ -442,8 +443,9 @@ struct UTMRemoteAppleDisplayView: View {
     @State private var floatingKeyboardOffset = CGSize.zero
     @StateObject private var keyboard: UTMRemoteMacKeyboardModel
 
-    init(display: UTMRemoteAppleDisplay) {
+    init(display: UTMRemoteAppleDisplay, onClose: @escaping () -> Void) {
         self.display = display
+        self.onClose = onClose
         _keyboard = StateObject(wrappedValue: UTMRemoteMacKeyboardModel { scanCode, isDown in
             display.key(scanCode, isDown: isDown)
         })
@@ -592,7 +594,7 @@ struct UTMRemoteAppleDisplayView: View {
         .pickerStyle(.menu)
         Button {
             display.close()
-            presentationMode.wrappedValue.dismiss()
+            onClose()
         } label: {
             Label("Close", systemImage: "xmark.circle")
         }
@@ -945,7 +947,6 @@ extension VMRemoteData {
 struct UTMRemoteAppleVMControlsView: View {
     @ObservedObject var vm: VMRemoteData
     @EnvironmentObject private var data: UTMData
-    @State private var display: UTMRemoteAppleDisplay?
     @AppStorage(UTMRemoteAppleDisplay.frameRateKey) private var frameRate = 60
     @AppStorage(UTMRemoteAppleDisplay.bitrateKey) private var bitrate = 0
     @State private var isBusy = false
@@ -968,7 +969,7 @@ struct UTMRemoteAppleVMControlsView: View {
                         perform { server in
                             let display = UTMRemoteAppleDisplay(id: vm.id, name: vm.detailsTitleLabel, server: server)
                             try await display.open(frameRate: frameRate, bitrate: bitrate)
-                            self.display = display
+                            (data as? UTMRemoteData)?.appleDisplay = display
                         }
                     }
                     Button("Pause") {
@@ -1000,9 +1001,6 @@ struct UTMRemoteAppleVMControlsView: View {
             }
         }
         .padding()
-        .fullScreenCover(item: $display) { display in
-            UTMRemoteAppleDisplayView(display: display)
-        }
     }
 
     private func perform(_ action: @escaping (UTMRemoteClient.Remote) async throws -> Void) {

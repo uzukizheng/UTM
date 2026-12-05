@@ -21,12 +21,25 @@ struct RemoteContentView: View {
     @EnvironmentObject private var data: UTMRemoteData
 
     var body: some View {
-        if remoteClientState.isConnected {
-            ContentView()
-                .environmentObject(data as UTMData)
-        } else {
-            UTMRemoteConnectView(remoteClientState: remoteClientState)
-                .transition(.move(edge: .leading))
+        Group {
+            if remoteClientState.isConnected {
+                if let display = data.appleDisplay {
+                    UTMRemoteAppleDisplayView(display: display) {
+                        data.appleDisplay = nil
+                    }
+                } else {
+                    ContentView()
+                        .environmentObject(data as UTMData)
+                }
+            } else {
+                UTMRemoteConnectView(remoteClientState: remoteClientState)
+                    .transition(.move(edge: .leading))
+            }
+        }
+        .onChange(of: remoteClientState.isConnected) { isConnected in
+            if !isConnected {
+                data.appleDisplay = nil
+            }
         }
     }
 }
