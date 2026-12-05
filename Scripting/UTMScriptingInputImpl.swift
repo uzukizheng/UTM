@@ -255,7 +255,7 @@ private extension UTMScriptingMouseButton {
 // MARK: - Apple VM key codes
 
 /// Key events recorded from the keyboard map's callbacks, which may run on any thread.
-private final class RecordedKeys: @unchecked Sendable {
+final class RecordedKeys: @unchecked Sendable {
     private let lock = NSLock()
     private var _keys: [(Int, Bool)] = []
 
@@ -279,7 +279,7 @@ private extension Int {
     }
 }
 
-private enum AppleKeyCodes {
+enum AppleKeyCodes {
     /// PC scan codes (set 1 make codes) to macOS virtual key codes, the reverse of the display's own map
     static let fromScanCode: [Int: UInt16] = {
         var map: [Int: UInt16] = [:]

@@ -52,6 +52,8 @@ class VMDisplayAppleDisplayWindowController: VMDisplayAppleWindowController {
     @Setting("FullScreenAutoCapture") private var isFullScreenAutoCapture: Bool = false
     /// Modifier keys held down by scripted input, by key code
     private var scriptedModifierKeys: Set<UInt16> = []
+    /// Pointer and frame state of remote display clients
+    let remoteDisplay = VMAppleRemoteDisplayState()
     
     override func windowDidLoad() {
         mainView = VMAppleVirtualMachineView()
@@ -257,7 +259,7 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleInputProvider {
         kVK_Function: .function,
     ]
 
-    private var scriptedModifiers: NSEvent.ModifierFlags {
+    var scriptedModifiers: NSEvent.ModifierFlags {
         scriptedModifierKeys.reduce(into: []) { flags, keyCode in
             flags.formUnion(Self.modifierFlags[Int(keyCode)] ?? [])
         }

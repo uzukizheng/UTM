@@ -816,6 +816,20 @@ extension UTMRemoteServer {
                 return try await _restoreSnapshotVirtualMachine(parameters: .decode(data)).encode()
             case .changePointerTypeVirtualMachine:
                 return try await _changePointerTypeVirtualMachine(parameters: .decode(data)).encode()
+            case .openDisplay:
+                return try await _openDisplay(parameters: .decode(data)).encode()
+            case .closeDisplay:
+                return try await _closeDisplay(parameters: .decode(data)).encode()
+            case .sendDisplayPointer:
+                return try await _sendDisplayPointer(parameters: .decode(data)).encode()
+            case .sendDisplayScroll:
+                return try await _sendDisplayScroll(parameters: .decode(data)).encode()
+            case .sendDisplayKey:
+                return try await _sendDisplayKey(parameters: .decode(data)).encode()
+            case .sendDisplayText:
+                return try await _sendDisplayText(parameters: .decode(data)).encode()
+            case .configureDisplay:
+                return try await _configureDisplay(parameters: .decode(data)).encode()
             }
         }
 
@@ -884,7 +898,7 @@ extension UTMRemoteServer {
                                                        isShortcut: vm.isShortcut,
                                                        isSuspended: vm.registryEntry?.isSuspended ?? false,
                                                        isTakeoverAllowed: isTakeoverAllowed,
-                                                       backend: vm.wrapped is UTMQemuVirtualMachine ? .qemu : .unknown,
+                                                       backend: vm.wrapped is UTMQemuVirtualMachine ? .qemu : vm.wrapped is UTMAppleVirtualMachine ? .apple : .unknown,
                                                        state: vm.wrapped?.state ?? .stopped,
                                                        mountedDrives: mountedDrives)
                 }
@@ -1013,6 +1027,40 @@ extension UTMRemoteServer {
             try await wrapped.changeInputTablet(parameters.isTabletMode)
             return .init()
         }
+
+        private func _openDisplay(parameters: M.OpenDisplay.Request) async throws -> M.OpenDisplay.Reply {
+            let vm = try await findVM(withId: parameters.id)
+            return try await client.openDisplay(of: vm, request: parameters)
+        }
+
+        private func _closeDisplay(parameters: M.CloseDisplay.Request) async throws -> M.CloseDisplay.Reply {
+            await client.closeDisplay(of: parameters.id)
+            return .init()
+        }
+
+        private func _sendDisplayPointer(parameters: M.SendDisplayPointer.Request) async throws -> M.SendDisplayPointer.Reply {
+            try await client.displaySession(of: parameters.id).movePointer(parameters)
+            return .init()
+        }
+
+        private func _sendDisplayScroll(parameters: M.SendDisplayScroll.Request) async throws -> M.SendDisplayScroll.Reply {
+            try await client.displaySession(of: parameters.id).scroll(parameters)
+            return .init()
+        }
+
+        private func _sendDisplayKey(parameters: M.SendDisplayKey.Request) async throws -> M.SendDisplayKey.Reply {
+            try await client.displaySession(of: parameters.id).press(parameters)
+            return .init()
+        }
+
+        private func _sendDisplayText(parameters: M.SendDisplayText.Request) async throws -> M.SendDisplayText.Reply {
+            try await client.displaySession(of: parameters.id).type(parameters.text)
+            return .init()
+        }
+
+        private func _configureDisplay(parameters: M.ConfigureDisplay.Request) async throws -> M.ConfigureDisplay.Reply {
+            .init(diagnostics: try await client.displaySession(of: parameters.id).configure(parameters))
+        }
     }
 }
 
@@ -1022,6 +1070,8 @@ extension UTMRemoteServer {
         fileprivate(set) var peer: Peer<UTMRemoteMessageServer>!
         fileprivate let connection: NWConnection
         let id = UUID()
+        /// Displays of Apple virtual machines this client has open, by virtual machine
+        @MainActor private var displaySessions: [UUID: UTMRemoteDisplaySession] = [:]
 
         fileprivate init(connection: NWConnection) {
             self.connection = connection
@@ -1029,6 +1079,41 @@ extension UTMRemoteServer {
 
         func close() {
             peer.close()
+            Task { @MainActor in
+                for session in displaySessions.values {
+                    session.close(reason: NSLocalizedString("The client disconnected.", comment: "UTMRemoteServer"), notifyClient: false)
+                }
+                displaySessions.removeAll()
+            }
+        }
+
+        @MainActor
+        fileprivate func openDisplay(of vm: VMData, request: UTMRemoteMessageServer.OpenDisplay.Request) throws -> UTMRemoteMessageServer.OpenDisplay.Reply {
+            guard let wrapped = vm.wrapped as? UTMAppleVirtualMachine else {
+                throw UTMRemoteDisplayError.notAppleVirtualMachine
+            }
+            closeDisplay(of: vm.id)
+            let session = try UTMRemoteDisplaySession(vm: wrapped, id: vm.id, request: request, peer: peer) { [weak self] session in
+                if self?.displaySessions[session.vmID] === session {
+                    self?.displaySessions.removeValue(forKey: session.vmID)
+                }
+            }
+            displaySessions[vm.id] = session
+            session.start()
+            return session.format
+        }
+
+        @MainActor
+        fileprivate func closeDisplay(of id: UUID) {
+            displaySessions.removeValue(forKey: id)?.close(reason: NSLocalizedString("The client closed the display.", comment: "UTMRemoteServer"), notifyClient: false)
+        }
+
+        @MainActor
+        fileprivate func displaySession(of id: UUID) throws -> UTMRemoteDisplaySession {
+            guard let session = displaySessions[id] else {
+                throw UTMRemoteDisplayError.notOpen
+            }
+            return session
         }
 
         func handshake() async throws {

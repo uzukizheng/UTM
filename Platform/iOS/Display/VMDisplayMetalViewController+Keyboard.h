@@ -19,6 +19,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// PC scan code (set 1 make code, 0xE0xx for extended keys) of a hardware key, or 0 if it has none.
+int hidToPs2(UIKeyboardHIDUsage hidCode);
+
 @interface VMDisplayMetalViewController (Keyboard) <VMKeyboardViewDelegate>
 
 - (void)keyboardDonePressed:(UIButton *)sender;

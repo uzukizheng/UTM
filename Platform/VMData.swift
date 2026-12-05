@@ -438,12 +438,13 @@ extension VMData {
 #if WITH_REMOTE
 @MainActor
 class VMRemoteData: VMData {
-    private var backend: UTMBackend
+    private(set) var backend: UTMBackend
     private var _isShortcut: Bool
     override var isShortcut: Bool {
         _isShortcut
     }
-    private var initialState: UTMVirtualMachineState
+    /// The state on the server; the only state a VM that is not loaded, such as an Apple VM, has.
+    @Published var remoteState: UTMVirtualMachineState
     private var existingWrapped: UTMRemoteSpiceVirtualMachine?
 
     /// Set by caller when VM is unavailable and there is a reason for it.
@@ -452,7 +453,7 @@ class VMRemoteData: VMData {
     init(fromRemoteItem item: UTMRemoteMessageServer.VirtualMachineInformation, existingWrapped: UTMRemoteSpiceVirtualMachine? = nil) {
         self.backend = item.backend
         self._isShortcut = item.isShortcut
-        self.initialState = item.state
+        self.remoteState = item.state
         self.existingWrapped = existingWrapped
         super.init()
         self.isTakeoverAllowed = item.isTakeoverAllowed
@@ -485,7 +486,7 @@ class VMRemoteData: VMData {
         }
         vm.updateConfigFromRegistry()
         subscribeToChildren()
-        await vm.updateRemoteState(initialState)
+        await vm.updateRemoteState(remoteState)
     }
 
     func reloadConfiguration(withRemoteServer server: UTMRemoteClient.Remote, config: UTMQemuConfiguration) async {

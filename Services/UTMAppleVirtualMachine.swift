@@ -1514,6 +1514,38 @@ protocol UTMAppleInputProvider: AnyObject {
     @MainActor func sendMouseClick(at point: CGPoint, button: Int) -> Bool
 }
 
+/// The display of an Apple VM as a remote client sees it: its frames, and the pointer. The VM's
+/// display window provides it while open, as its `inputDelegate`.
+protocol UTMAppleRemoteDisplayProvider: UTMAppleInputProvider {
+    /// The display's current picture, or nil when it has none.
+    @MainActor func remoteDisplayFrame(source: UTMAppleRemoteDisplaySource) -> UTMAppleRemoteDisplayFrame?
+    /// What the frame sources find, for diagnosing a stream.
+    @MainActor func remoteDisplayDiagnostics() -> [String: Any]
+    /// Move the pointer to a point of the display, from 0 to 1 from the top left, with these buttons
+    /// held (bit 0 left, bit 1 right, bit 2 middle): buttons that changed are pressed or released there.
+    @MainActor func sendRemotePointer(at point: CGPoint, buttons: Int) -> Bool
+    /// Scroll as a scroll wheel event does: positive y up, positive x left; lines or pixels.
+    @MainActor func sendRemoteScroll(deltaX: Double, deltaY: Double, isLines: Bool) -> Bool
+}
+
+/// Where the frames of a remote display come from.
+enum UTMAppleRemoteDisplaySource: String, CaseIterable {
+    /// The view's own surface when it has one, a redraw otherwise.
+    case automatic
+    /// The surface the display view shows, without a copy.
+    case surface
+    /// The view drawn into a new buffer on the CPU: slower, but needs nothing from the view.
+    case redraw
+}
+
+struct UTMAppleRemoteDisplayFrame {
+    let pixelBuffer: CVPixelBuffer
+    /// The source that produced the frame: surface or redraw.
+    let source: UTMAppleRemoteDisplaySource
+    /// Changes whenever the source can tell the picture changed.
+    let generation: UInt64
+}
+
 enum UTMAppleVirtualMachineError: Error {
     case cannotAccessResource(URL)
     case operatingSystemInstallNotSupported

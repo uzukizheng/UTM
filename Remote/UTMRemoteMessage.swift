@@ -38,6 +38,13 @@ enum UTMRemoteMessageServer: UInt8, MessageID {
     case deleteSnapshotVirtualMachine
     case restoreSnapshotVirtualMachine
     case changePointerTypeVirtualMachine
+    case openDisplay
+    case closeDisplay
+    case sendDisplayPointer
+    case sendDisplayScroll
+    case sendDisplayKey
+    case sendDisplayText
+    case configureDisplay
 }
 
 
@@ -49,6 +56,9 @@ enum UTMRemoteMessageClient: UInt8, MessageID {
     case mountedDrivesHasChanged
     case virtualMachineDidTransition
     case virtualMachineDidError
+    case displayFrame
+    case displayDidChangeFormat
+    case displayDidClose
 }
 
 extension UTMRemoteMessageServer {
@@ -291,6 +301,119 @@ extension UTMRemoteMessageServer {
 
         struct Reply: Serializable, Codable {}
     }
+
+    // MARK: - Displays of Apple virtual machines
+
+    /// Starts streaming the display of a running Apple virtual machine to this client, as
+    /// `DisplayFrame` messages. The display's window must be open on the server.
+    struct OpenDisplay: Message {
+        static let id = UTMRemoteMessageServer.openDisplay
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            /// Codecs the client can decode, the one it prefers first: "hevc", "h264".
+            let codecs: [String]
+            /// Largest frame the client wants, in pixels; 0 for no limit.
+            let maxWidth: Int
+            let maxHeight: Int
+            /// Most frames a second the client wants.
+            let frameRate: Int
+        }
+
+        struct Reply: Serializable, Codable {
+            let codec: String
+            let width: Int
+            let height: Int
+        }
+    }
+
+    struct CloseDisplay: Message {
+        static let id = UTMRemoteMessageServer.closeDisplay
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+        }
+
+        struct Reply: Serializable, Codable {}
+    }
+
+    /// Moves the pointer, pressing or releasing buttons on the way.
+    struct SendDisplayPointer: Message {
+        static let id = UTMRemoteMessageServer.sendDisplayPointer
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            /// Grows with every pointer message; each frame names the last one applied before it.
+            let sequence: UInt32
+            /// Position in the frame, from 0 to 1, from the top left.
+            let x: Double
+            let y: Double
+            /// Buttons held: bit 0 left, bit 1 right, bit 2 middle.
+            let buttons: Int
+        }
+
+        struct Reply: Serializable, Codable {}
+    }
+
+    struct SendDisplayScroll: Message {
+        static let id = UTMRemoteMessageServer.sendDisplayScroll
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            /// How far the wheel turns: positive y up, positive x left, like a scroll wheel event.
+            let deltaX: Double
+            let deltaY: Double
+            /// Whether the deltas are lines (a mouse wheel) rather than pixels (a trackpad).
+            let isLines: Bool
+        }
+
+        struct Reply: Serializable, Codable {}
+    }
+
+    struct SendDisplayKey: Message {
+        static let id = UTMRemoteMessageServer.sendDisplayKey
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            /// PC scan code: set 1 make code, 0xE0xx for an extended key, as UTM's keyboards send.
+            let scanCode: Int
+            let isDown: Bool
+        }
+
+        struct Reply: Serializable, Codable {}
+    }
+
+    /// Types text as key presses on a US keyboard layout.
+    struct SendDisplayText: Message {
+        static let id = UTMRemoteMessageServer.sendDisplayText
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            let text: String
+        }
+
+        struct Reply: Serializable, Codable {}
+    }
+
+    /// Changes how a display is streamed, and describes the stream.
+    struct ConfigureDisplay: Message {
+        static let id = UTMRemoteMessageServer.configureDisplay
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            /// Asks for a keyframe, as a decoder that lost track does.
+            let isKeyframeRequested: Bool
+            /// Where frames come from: "automatic", "surface" or "redraw"; nil to keep it.
+            let source: String?
+            /// Target bitrate in bits a second; nil to keep adapting it.
+            let bitrate: Int?
+        }
+
+        struct Reply: Serializable, Codable {
+            /// JSON: the frame source and the stream's statistics.
+            let diagnostics: String
+        }
+    }
 }
 
 extension Serializable where Self == UTMRemoteMessageServer.GetQEMUConfiguration.Reply {
@@ -376,5 +499,144 @@ extension UTMRemoteMessageClient {
         }
 
         struct Reply: Serializable, Codable {}
+    }
+
+    // MARK: - Displays of Apple virtual machines
+
+    /// One encoded frame of an open display. The client's reply acknowledges it: the server keeps
+    /// only a few frames unacknowledged and lowers the bitrate when replies come back late.
+    struct DisplayFrame: Message {
+        static let id = UTMRemoteMessageClient.displayFrame
+
+        /// Frames are large, so they skip Cod for a fixed big-endian layout: layout version (1 byte,
+        /// 1), VM ID (16), frame number (4), capture time in nanoseconds of the server's clock (8),
+        /// the last pointer sequence applied (4), flags (1, bit 0 keyframe), the number of
+        /// parameter sets (1), each set as a 2-byte length and its bytes, then the frame: NAL units,
+        /// each after its 4-byte big-endian length.
+        ///
+        /// Frame numbers count the frames sent, with no gaps. Frames can arrive out of order, so a
+        /// client decodes them by number.
+        struct Request: Serializable {
+            static let layoutVersion: UInt8 = 1
+
+            let id: UUID
+            let frameNumber: UInt32
+            let captureTime: UInt64
+            let pointerSequence: UInt32
+            let isKeyframe: Bool
+            /// For a keyframe: VPS, SPS and PPS for HEVC; SPS and PPS for H.264.
+            let parameterSets: [Data]
+            let data: Data
+
+            func encode() -> Data {
+                var out = Data(capacity: 40 + parameterSets.reduce(0) { $0 + 2 + $1.count } + data.count)
+                out.append(Self.layoutVersion)
+                withUnsafeBytes(of: id.uuid) { out.append(contentsOf: $0) }
+                out.appendBigEndian(frameNumber)
+                out.appendBigEndian(captureTime)
+                out.appendBigEndian(pointerSequence)
+                out.append(isKeyframe ? 1 : 0)
+                out.append(UInt8(parameterSets.count))
+                for set in parameterSets {
+                    out.appendBigEndian(UInt16(set.count))
+                    out.append(set)
+                }
+                out.append(data)
+                return out
+            }
+
+            static func decode(_ data: Data) throws -> Self {
+                var reader = BigEndianReader(data)
+                guard try reader.byte() == layoutVersion else {
+                    throw BigEndianReader.ReaderError.unsupportedLayout
+                }
+                let id = UUID(uuid: try reader.bytes(16).withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) })
+                let frameNumber: UInt32 = try reader.integer()
+                let captureTime: UInt64 = try reader.integer()
+                let pointerSequence: UInt32 = try reader.integer()
+                let isKeyframe = try reader.byte() & 1 != 0
+                var parameterSets: [Data] = []
+                for _ in 0..<Int(try reader.byte()) {
+                    let length: UInt16 = try reader.integer()
+                    parameterSets.append(try reader.bytes(Int(length)))
+                }
+                return .init(id: id, frameNumber: frameNumber, captureTime: captureTime, pointerSequence: pointerSequence, isKeyframe: isKeyframe, parameterSets: parameterSets, data: reader.rest())
+            }
+        }
+
+        typealias Reply = SerializableVoid
+    }
+
+    /// The stream of an open display changed size or codec; a keyframe with its parameter sets comes next.
+    struct DisplayDidChangeFormat: Message {
+        static let id = UTMRemoteMessageClient.displayDidChangeFormat
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            let codec: String
+            let width: Int
+            let height: Int
+        }
+
+        struct Reply: Serializable, Codable {}
+    }
+
+    /// The server stopped streaming a display, for example because its virtual machine stopped.
+    struct DisplayDidClose: Message {
+        static let id = UTMRemoteMessageClient.displayDidClose
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            let reason: String
+        }
+
+        struct Reply: Serializable, Codable {}
+    }
+}
+
+private extension Data {
+    mutating func appendBigEndian<T: FixedWidthInteger>(_ value: T) {
+        Swift.withUnsafeBytes(of: value.bigEndian) { append(contentsOf: $0) }
+    }
+}
+
+/// Reads the fixed layouts of display messages.
+private struct BigEndianReader {
+    enum ReaderError: Error {
+        case truncated
+        case unsupportedLayout
+    }
+
+    private let data: Data
+    private var position: Data.Index
+
+    init(_ data: Data) {
+        self.data = data
+        position = data.startIndex
+    }
+
+    mutating func bytes(_ count: Int) throws -> Data {
+        guard count >= 0, data.endIndex - position >= count else {
+            throw ReaderError.truncated
+        }
+        defer {
+            position += count
+        }
+        return data[position..<position + count]
+    }
+
+    mutating func byte() throws -> UInt8 {
+        try bytes(1).first!
+    }
+
+    mutating func integer<T: FixedWidthInteger>() throws -> T {
+        try bytes(MemoryLayout<T>.size).reduce(0) { $0 << 8 | T($1) }
+    }
+
+    mutating func rest() -> Data {
+        defer {
+            position = data.endIndex
+        }
+        return data[position...]
     }
 }

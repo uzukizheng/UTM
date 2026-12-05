@@ -1462,6 +1462,7 @@ class UTMRemoteData: UTMData {
         }
         let remoteVM = vm as! VMRemoteData
         remoteVM.isTakeoverAllowed = isTakeoverAllowed
+        remoteVM.remoteState = state
         // a VM that is not loaded here, such as an Apple VM, has no SPICE virtual machine to update
         if let wrapped = remoteVM.wrapped as? UTMRemoteSpiceVirtualMachine {
             await wrapped.updateRemoteState(state)

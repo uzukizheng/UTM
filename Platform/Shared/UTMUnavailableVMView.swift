@@ -77,7 +77,10 @@ fileprivate struct UnsupportedVMDetailsView: View {
 
     var body: some View {
         VStack(alignment: .center) {
-            if let remotevm = vm as? VMRemoteData, let reason = remotevm.unavailableReason {
+            if let remotevm = vm as? VMRemoteData, remotevm.backend == .apple {
+                // an Apple VM runs only on the Mac, but its display can be streamed here
+                UTMRemoteAppleVMControlsView(vm: remotevm)
+            } else if let remotevm = vm as? VMRemoteData, let reason = remotevm.unavailableReason {
                 Text(reason)
                     .lineLimit(nil)
             } else {

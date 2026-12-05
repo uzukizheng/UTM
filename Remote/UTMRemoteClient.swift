@@ -356,6 +356,20 @@ extension UTMRemoteClient {
                 return try await _virtualMachineDidTransition(parameters: .decode(data)).encode()
             case .virtualMachineDidError:
                 return try await _virtualMachineDidError(parameters: .decode(data)).encode()
+            case .displayFrame:
+                // decoding happens off this connection, which only waits for the frame to be queued
+                let frame = try M.DisplayFrame.Request.decode(data)
+                UTMRemoteAppleDisplay.display(for: frame.id)?.receive(frame)
+                // the reply, SerializableVoid, is empty: it acknowledges the frame
+                return Data()
+            case .displayDidChangeFormat:
+                let request = try M.DisplayDidChangeFormat.Request.decode(data)
+                UTMRemoteAppleDisplay.display(for: request.id)?.formatDidChange(codec: request.codec, width: request.width, height: request.height)
+                return try M.DisplayDidChangeFormat.Reply().encode()
+            case .displayDidClose:
+                let request = try M.DisplayDidClose.Request.decode(data)
+                UTMRemoteAppleDisplay.display(for: request.id)?.didClose(reason: request.reason)
+                return try M.DisplayDidClose.Reply().encode()
             }
         }
 
@@ -512,6 +526,34 @@ extension UTMRemoteClient {
 
         func changePointerTypeVirtualMachine(id: UUID, toTabletMode tablet: Bool) async throws {
             try await _changePointerTypeVirtualMachine(parameters: .init(id: id, isTabletMode: tablet))
+        }
+
+        func openDisplay(id: UUID, codecs: [String], maxWidth: Int, maxHeight: Int, frameRate: Int) async throws -> M.OpenDisplay.Reply {
+            try await M.OpenDisplay.send(.init(id: id, codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, frameRate: frameRate), to: peer)
+        }
+
+        func closeDisplay(id: UUID) async throws {
+            _ = try await M.CloseDisplay.send(.init(id: id), to: peer)
+        }
+
+        func sendDisplayPointer(id: UUID, sequence: UInt32, x: Double, y: Double, buttons: Int) async throws {
+            _ = try await M.SendDisplayPointer.send(.init(id: id, sequence: sequence, x: x, y: y, buttons: buttons), to: peer)
+        }
+
+        func sendDisplayScroll(id: UUID, deltaX: Double, deltaY: Double, isLines: Bool) async throws {
+            _ = try await M.SendDisplayScroll.send(.init(id: id, deltaX: deltaX, deltaY: deltaY, isLines: isLines), to: peer)
+        }
+
+        func sendDisplayKey(id: UUID, scanCode: Int, isDown: Bool) async throws {
+            _ = try await M.SendDisplayKey.send(.init(id: id, scanCode: scanCode, isDown: isDown), to: peer)
+        }
+
+        func sendDisplayText(id: UUID, text: String) async throws {
+            _ = try await M.SendDisplayText.send(.init(id: id, text: text), to: peer)
+        }
+
+        func configureDisplay(id: UUID, isKeyframeRequested: Bool, source: String? = nil, bitrate: Int? = nil) async throws -> String {
+            try await M.ConfigureDisplay.send(.init(id: id, isKeyframeRequested: isKeyframeRequested, source: source, bitrate: bitrate), to: peer).diagnostics
         }
 
         private func packageUrl(for id: UUID) throws -> URL {

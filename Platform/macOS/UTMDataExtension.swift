@@ -85,6 +85,11 @@ extension UTMData {
     ///   - server: Remote server
     /// - Returns: Port number to SPICE server
     func startRemote(vm: VMData, options: UTMVirtualMachineStartOptions, forClient client: UTMRemoteServer.Remote) async throws -> UTMRemoteMessageServer.StartVirtualMachine.ServerInformation {
+        if vm.wrapped is UTMAppleVirtualMachine {
+            // an Apple VM runs in its own window, which clients stream with OpenDisplay: there is no SPICE server
+            run(vm: vm, options: options.subtracting(.remoteSession))
+            return .init(spicePortInternal: 0, spicePortExternal: nil, spiceHostExternal: nil, spicePublicKey: Data(), spicePassword: "")
+        }
         guard let wrapped = vm.wrapped as? UTMQemuVirtualMachine, type(of: wrapped).capabilities.supportsRemoteSession else {
             throw UTMDataError.unsupportedBackend
         }

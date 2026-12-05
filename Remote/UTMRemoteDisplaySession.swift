@@ -1,0 +1,737 @@
+//
+// Copyright © 2026 UTM contributors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+import Foundation
+import CoreMedia
+import CoreVideo
+import SwiftConnect
+import VideoToolbox
+
+/// Streams the display of one Apple virtual machine to one UTM Remote client, and applies the
+/// client's keyboard and pointer input.
+///
+/// Frames come from the VM's display window at up to the client's frame rate, are encoded in
+/// hardware and sent as `DisplayFrame` messages; the client's reply to a frame acknowledges it.
+/// Only enough frames to cover the base round trip stay unacknowledged, and the bitrate drops when
+/// acknowledgements come back late, so a slow link such as a relay doesn't build up a queue.
+@MainActor
+final class UTMRemoteDisplaySession {
+    typealias Client = UTMRemoteMessageClient
+    typealias Server = UTMRemoteMessageServer
+
+    enum Codec: String {
+        case hevc
+        case h264
+    }
+
+    private static let initialBitrate = 10_000_000.0
+    private static let minBitrate = 500_000.0
+    private static let maxBitrate = 40_000_000.0
+    /// How long the display may give no picture before the session closes.
+    private static let missingPictureTimeout: UInt64 = 5_000_000_000
+    /// A redraw takes the main thread for a while: at most this often.
+    private static let minimumRedrawInterval: UInt64 = 33_000_000
+
+    let vmID: UUID
+    private weak var vm: UTMAppleVirtualMachine?
+    private let peer: Peer<Server>
+    private let onClose: (UTMRemoteDisplaySession) -> Void
+    private let codecs: [Codec]
+    private let maxWidth: Int
+    private let maxHeight: Int
+    private let frameRate: Int
+    private var source: UTMAppleRemoteDisplaySource = .automatic
+    private var encoder: DisplayEncoder?
+    private var transfer: VTPixelTransferSession?
+    private var frameTimer: DispatchSourceTimer?
+    private var bitrateTimer: DispatchSourceTimer?
+    private(set) var isClosed = false
+
+    // pacing
+    private var nextFrameNumber: UInt32 = 0
+    private var encoding = 0
+    private var unacknowledged: [UInt32: UInt64] = [:]
+    private var minRoundTrip = UInt64.max
+    private var recentRoundTrips: [Double] = []
+    private var lastProbe: UInt64 = 0
+    private var isProbing = false
+    private var probeFrame: UInt32?
+    private var isKeyframeRequested = true
+    private var bitrate = initialBitrate
+    private var isBitrateFixed = false
+    private var windowTicks = 0
+    private var windowSkips = 0
+    private var missingPictureSince: UInt64?
+    private var lastRedraw: UInt64?
+
+    // input
+    private var pointerSequence: UInt32 = 0
+    private var pointer = CGPoint(x: 0.5, y: 0.5)
+    private var heldScanCodes: Set<Int> = []
+    private var keyboard: Task<Void, Never>?
+
+    // statistics
+    private var started = now()
+    private var ticks = 0
+    private var framesSent = 0
+    private var keyframesSent = 0
+    private var bytesSent = 0
+    private var skippedForPacing = 0
+    private var ticksWithoutPicture = 0
+    private var droppedByEncoder = 0
+    private var copyFailures = 0
+    private var surfaceFrames = 0
+    private var redrawFrames = 0
+    private var generationChanges = 0
+    private var lastGeneration: UInt64?
+    private var captureTime: UInt64 = 0
+    private var encodeTime: UInt64 = 0
+    private var roundTripTime: UInt64 = 0
+    private var acknowledgements = 0
+
+    private var provider: UTMAppleRemoteDisplayProvider? {
+        vm?.inputDelegate as? UTMAppleRemoteDisplayProvider
+    }
+
+    /// The stream as the client sees it.
+    var format: Server.OpenDisplay.Reply {
+        .init(codec: encoder?.codec.rawValue ?? "", width: encoder?.width ?? 0, height: encoder?.height ?? 0)
+    }
+
+    init(vm: UTMAppleVirtualMachine, id: UUID, request: Server.OpenDisplay.Request, peer: Peer<Server>, onClose: @escaping (UTMRemoteDisplaySession) -> Void) throws {
+        self.vm = vm
+        self.vmID = id
+        self.peer = peer
+        self.onClose = onClose
+        self.codecs = request.codecs.compactMap(Codec.init(rawValue:))
+        self.maxWidth = max(0, request.maxWidth)
+        self.maxHeight = max(0, request.maxHeight)
+        self.frameRate = request.frameRate > 0 ? min(request.frameRate, 120) : 60
+        guard vm.state == .started else {
+            throw UTMRemoteDisplayError.notRunning
+        }
+        guard let provider = provider else {
+            throw UTMRemoteDisplayError.displayNotOpen
+        }
+        guard !codecs.isEmpty else {
+            throw UTMRemoteDisplayError.noSupportedCodec
+        }
+        guard let frame = provider.remoteDisplayFrame(source: source) else {
+            throw UTMRemoteDisplayError.noPicture
+        }
+        let (width, height) = streamSize(of: frame.pixelBuffer)
+        encoder = try makeEncoder(width: width, height: height)
+    }
+
+    func start() {
+        started = Self.now()
+        frameTimer = Self.timer(every: 1.0 / Double(frameRate)) { [weak self] in
+            self?.tick()
+        }
+        bitrateTimer = Self.timer(every: 0.25) { [weak self] in
+            self?.adaptBitrate()
+        }
+        logger.debug("remote display of \(vmID): \(format.codec) \(format.width)x\(format.height) at up to \(frameRate) fps")
+    }
+
+    func close(reason: String, notifyClient: Bool = true) {
+        guard !isClosed else {
+            return
+        }
+        isClosed = true
+        frameTimer?.cancel()
+        bitrateTimer?.cancel()
+        keyboard?.cancel()
+        encoder?.invalidate()
+        encoder = nil
+        releaseInput()
+        onClose(self)
+        logger.debug("remote display of \(vmID) closed: \(reason)")
+        if notifyClient {
+            let peer = peer
+            let request = Client.DisplayDidClose.Request(id: vmID, reason: reason)
+            Task {
+                _ = try? await Client.DisplayDidClose.send(request, to: peer)
+            }
+        }
+    }
+
+    // MARK: - Frames
+
+    private func tick() {
+        guard !isClosed else {
+            return
+        }
+        ticks += 1
+        windowTicks += 1
+        let now = Self.now()
+        guard let vm = vm, vm.state != .stopped, vm.state != .stopping else {
+            close(reason: NSLocalizedString("The virtual machine stopped.", comment: "UTMRemoteDisplaySession"))
+            return
+        }
+        guard vm.state == .started else {
+            // paused, or saving its state: the picture does not change
+            return
+        }
+        if source != .surface, let lastRedraw = lastRedraw, now - lastRedraw < Self.minimumRedrawInterval {
+            return
+        }
+        if !isProbing && now - lastProbe > 3_000_000_000 {
+            // every few seconds, drain the pipeline and send one frame alone: its round trip has no queue in it
+            isProbing = true
+            lastProbe = now
+        }
+        let inFlight = encoding + unacknowledged.count
+        if isProbing ? (inFlight > 0 || probeFrame != nil) : inFlight >= allowedInFlight() {
+            skippedForPacing += 1
+            windowSkips += 1
+            return
+        }
+        guard let provider = provider, let frame = provider.remoteDisplayFrame(source: source) else {
+            ticksWithoutPicture += 1
+            if let since = missingPictureSince {
+                if now - since > Self.missingPictureTimeout {
+                    close(reason: NSLocalizedString("The virtual machine's display is no longer open on the Mac.", comment: "UTMRemoteDisplaySession"))
+                }
+            } else {
+                missingPictureSince = now
+            }
+            return
+        }
+        missingPictureSince = nil
+        if frame.generation != lastGeneration {
+            generationChanges += 1
+            lastGeneration = frame.generation
+        }
+        if frame.source == .surface {
+            surfaceFrames += 1
+            lastRedraw = nil
+        } else {
+            redrawFrames += 1
+            lastRedraw = now
+        }
+        let (width, height) = streamSize(of: frame.pixelBuffer)
+        if encoder?.width != width || encoder?.height != height {
+            do {
+                try reconfigure(width: width, height: height)
+            } catch {
+                close(reason: error.localizedDescription)
+                return
+            }
+        }
+        guard let encoder = encoder, let buffer = copy(frame.pixelBuffer, for: encoder) else {
+            copyFailures += 1
+            return
+        }
+        let captured = Self.now()
+        captureTime += captured - now
+        let isKeyframe = isKeyframeRequested
+        isKeyframeRequested = false
+        let isProbe = isProbing
+        let sequence = pointerSequence
+        encoding += 1
+        encoder.encode(buffer, time: captured, forceKeyframe: isKeyframe) { [weak self] encoded in
+            Task { @MainActor in
+                self?.send(encoded, capturedAt: captured, pointerSequence: sequence, isProbe: isProbe, by: encoder)
+            }
+        }
+    }
+
+    private func send(_ encoded: EncodedFrame?, capturedAt captured: UInt64, pointerSequence sequence: UInt32, isProbe: Bool, by frameEncoder: DisplayEncoder) {
+        encoding = max(0, encoding - 1)
+        guard !isClosed else {
+            return
+        }
+        guard let encoded = encoded, frameEncoder === encoder else {
+            // the rate controller may drop a frame; a frame from a replaced encoder is useless
+            droppedByEncoder += 1
+            return
+        }
+        let number = nextFrameNumber
+        nextFrameNumber &+= 1
+        if isProbe && isProbing {
+            probeFrame = number
+        }
+        let request = Client.DisplayFrame.Request(id: vmID,
+                                                  frameNumber: number,
+                                                  captureTime: captured,
+                                                  pointerSequence: sequence,
+                                                  isKeyframe: encoded.isKeyframe,
+                                                  parameterSets: encoded.parameterSets,
+                                                  data: encoded.data)
+        unacknowledged[number] = Self.now()
+        framesSent += 1
+        bytesSent += encoded.data.count
+        keyframesSent += encoded.isKeyframe ? 1 : 0
+        encodeTime += encoded.encodedAt - captured
+        let peer = peer
+        Task {
+            do {
+                _ = try await Client.DisplayFrame.send(request, to: peer)
+                self.acknowledged(number)
+            } catch {
+                self.close(reason: String.localizedStringWithFormat(NSLocalizedString("The client stopped acknowledging frames: %@", comment: "UTMRemoteDisplaySession"), error.localizedDescription), notifyClient: false)
+            }
+        }
+    }
+
+    private func acknowledged(_ number: UInt32) {
+        guard let sentAt = unacknowledged.removeValue(forKey: number) else {
+            return
+        }
+        let roundTrip = Self.now() - sentAt
+        if probeFrame == number {
+            minRoundTrip = roundTrip
+            probeFrame = nil
+            isProbing = false
+        } else {
+            minRoundTrip = min(minRoundTrip, roundTrip)
+        }
+        recentRoundTrips.append(Double(roundTrip) / 1e6)
+        roundTripTime += roundTrip
+        acknowledgements += 1
+    }
+
+    /// Frames allowed in flight: enough to cover the base round trip at the frame rate, plus one.
+    private func allowedInFlight() -> Int {
+        let interval = 1e9 / Double(frameRate)
+        let base = minRoundTrip == .max ? 0 : Double(minRoundTrip)
+        return max(1, Int((base / interval).rounded(.up))) + 1
+    }
+
+    /// Lowers the bitrate when acknowledgements come back later than the base round trip (a queue
+    /// is building somewhere) or pacing skips many frames; raises it slowly otherwise.
+    private func adaptBitrate() {
+        defer {
+            recentRoundTrips.removeAll(keepingCapacity: true)
+            windowTicks = 0
+            windowSkips = 0
+        }
+        guard !isBitrateFixed, let encoder = encoder, !recentRoundTrips.isEmpty else {
+            return
+        }
+        let interval = 1000 / Double(frameRate)
+        let sorted = recentRoundTrips.sorted()
+        let queueing = sorted[sorted.count / 2] - (minRoundTrip == .max ? 0 : Double(minRoundTrip) / 1e6)
+        let skipRatio = windowTicks > 0 ? Double(windowSkips) / Double(windowTicks) : 0
+        if queueing > interval || skipRatio > 0.2 {
+            bitrate = max(Self.minBitrate, bitrate * 0.8)
+            encoder.setBitrate(Int(bitrate))
+        } else if queueing < interval / 2 && skipRatio < 0.05 && bitrate < Self.maxBitrate {
+            bitrate = min(Self.maxBitrate, bitrate * 1.08)
+            encoder.setBitrate(Int(bitrate))
+        }
+    }
+
+    private func streamSize(of buffer: CVPixelBuffer) -> (Int, Int) {
+        let width = Double(CVPixelBufferGetWidth(buffer))
+        let height = Double(CVPixelBufferGetHeight(buffer))
+        let scale = min(1, maxWidth > 0 ? Double(maxWidth) / width : 1, maxHeight > 0 ? Double(maxHeight) / height : 1)
+        // encoders want even sizes
+        return (max(16, Int(width * scale) & ~1), max(16, Int(height * scale) & ~1))
+    }
+
+    private func makeEncoder(width: Int, height: Int) throws -> DisplayEncoder {
+        var lastError: Error = UTMRemoteDisplayError.noSupportedCodec
+        for codec in codecs {
+            do {
+                return try DisplayEncoder(codec: codec, width: width, height: height, frameRate: frameRate, bitrate: Int(bitrate))
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    /// A new encoder for a new size; the client learns the new format before the keyframe that follows.
+    private func reconfigure(width: Int, height: Int) throws {
+        encoder?.invalidate()
+        encoder = try makeEncoder(width: width, height: height)
+        isKeyframeRequested = true
+        let request = Client.DisplayDidChangeFormat.Request(id: vmID, codec: format.codec, width: width, height: height)
+        let peer = peer
+        Task {
+            _ = try? await Client.DisplayDidChangeFormat.send(request, to: peer)
+        }
+        logger.debug("remote display of \(vmID) is now \(width)x\(height)")
+    }
+
+    /// Copies a frame into one of the encoder's buffers, scaling and converting it: the source
+    /// keeps changing under the encoder otherwise.
+    private func copy(_ source: CVPixelBuffer, for encoder: DisplayEncoder) -> CVPixelBuffer? {
+        var created: CVPixelBuffer?
+        if let pool = encoder.pixelBufferPool {
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &created)
+        }
+        if created == nil {
+            // the encoder has no pool until it is ready: a buffer of the format it prefers will do
+            let attributes: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any]]
+            CVPixelBufferCreate(kCFAllocatorDefault, encoder.width, encoder.height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attributes as CFDictionary, &created)
+        }
+        guard let destination = created else {
+            return nil
+        }
+        if transfer == nil {
+            VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &transfer)
+        }
+        guard let transfer = transfer, VTPixelTransferSessionTransferImage(transfer, from: source, to: destination) == noErr else {
+            return nil
+        }
+        return destination
+    }
+
+    // MARK: - Input
+
+    private func inputProvider() throws -> UTMAppleRemoteDisplayProvider {
+        guard !isClosed else {
+            throw UTMRemoteDisplayError.notOpen
+        }
+        guard let provider = provider else {
+            throw UTMRemoteDisplayError.displayNotOpen
+        }
+        return provider
+    }
+
+    func movePointer(_ request: Server.SendDisplayPointer.Request) throws {
+        let point = CGPoint(x: request.x, y: request.y)
+        guard try inputProvider().sendRemotePointer(at: point, buttons: request.buttons) else {
+            throw UTMRemoteDisplayError.displayNotOpen
+        }
+        pointer = point
+        pointerSequence = request.sequence
+    }
+
+    func scroll(_ request: Server.SendDisplayScroll.Request) throws {
+        guard try inputProvider().sendRemoteScroll(deltaX: request.deltaX, deltaY: request.deltaY, isLines: request.isLines) else {
+            throw UTMRemoteDisplayError.displayNotOpen
+        }
+    }
+
+    /// Presses or releases a key, after any text still being typed.
+    func press(_ request: Server.SendDisplayKey.Request) throws {
+        let provider = try inputProvider()
+        guard let keyCode = AppleKeyCodes.fromScanCode[request.scanCode] else {
+            throw UTMRemoteDisplayError.unknownScanCode(request.scanCode)
+        }
+        if request.isDown {
+            heldScanCodes.insert(request.scanCode)
+        } else {
+            heldScanCodes.remove(request.scanCode)
+        }
+        enqueueKeyboard {
+            _ = provider.sendKey(keyCode, isDown: request.isDown)
+        }
+    }
+
+    /// Types text in the background, so frames keep flowing while it types.
+    func type(_ text: String) throws {
+        let provider = try inputProvider()
+        enqueueKeyboard {
+            let recorded = RecordedKeys()
+            await VMKeyboardMap().mapText(text) { scanCode in
+                recorded.append(Int(scanCode), isDown: false)
+            } keyDown: { scanCode in
+                recorded.append(Int(scanCode), isDown: true)
+            }
+            for (scanCode, isDown) in recorded.keys {
+                guard !Task.isCancelled else {
+                    return
+                }
+                if let keyCode = AppleKeyCodes.fromScanCode[scanCode] {
+                    _ = provider.sendKey(keyCode, isDown: isDown)
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+            }
+        }
+    }
+
+    private func enqueueKeyboard(_ action: @escaping @MainActor () async -> Void) {
+        let previous = keyboard
+        keyboard = Task {
+            await previous?.value
+            guard !Task.isCancelled else {
+                return
+            }
+            await action()
+        }
+    }
+
+    /// Lets go of every key and button this client holds.
+    private func releaseInput() {
+        guard let provider = provider else {
+            heldScanCodes.removeAll()
+            return
+        }
+        for scanCode in heldScanCodes {
+            if let keyCode = AppleKeyCodes.fromScanCode[scanCode] {
+                _ = provider.sendKey(keyCode, isDown: false)
+            }
+        }
+        heldScanCodes.removeAll()
+        _ = provider.sendRemotePointer(at: pointer, buttons: 0)
+    }
+
+    // MARK: - Configuration and diagnostics
+
+    func configure(_ request: Server.ConfigureDisplay.Request) -> String {
+        if request.isKeyframeRequested {
+            isKeyframeRequested = true
+        }
+        if let name = request.source, let source = UTMAppleRemoteDisplaySource(rawValue: name) {
+            self.source = source
+        }
+        if let target = request.bitrate {
+            isBitrateFixed = target > 0
+            if target > 0 {
+                bitrate = Double(target)
+                encoder?.setBitrate(target)
+            }
+        }
+        return diagnostics()
+    }
+
+    func diagnostics() -> String {
+        func ms(_ total: UInt64, _ count: Int) -> Double {
+            count > 0 ? (Double(total) / Double(count) / 1e4).rounded() / 100 : 0
+        }
+        let elapsed = max(Double(Self.now() - started) / 1e9, 0.001)
+        var info: [String: Any] = [
+            "codec": format.codec,
+            "size": [format.width, format.height],
+            "frameRate": frameRate,
+            "source": source.rawValue,
+            "bitrate": Int(bitrate),
+            "isBitrateFixed": isBitrateFixed,
+            "seconds": (elapsed * 10).rounded() / 10,
+            "ticks": ticks,
+            "framesSent": framesSent,
+            "framesPerSecond": (Double(framesSent) / elapsed * 10).rounded() / 10,
+            "keyframesSent": keyframesSent,
+            "megabitsPerSecond": (Double(bytesSent) * 8 / elapsed / 1e4).rounded() / 100,
+            "skippedForPacing": skippedForPacing,
+            "ticksWithoutPicture": ticksWithoutPicture,
+            "droppedByEncoder": droppedByEncoder,
+            "copyFailures": copyFailures,
+            "surfaceFrames": surfaceFrames,
+            "redrawFrames": redrawFrames,
+            "generationChanges": generationChanges,
+            "captureMs": ms(captureTime, surfaceFrames + redrawFrames),
+            "encodeMs": ms(encodeTime, framesSent),
+            "roundTripMs": ms(roundTripTime, acknowledgements),
+            "minRoundTripMs": minRoundTrip == .max ? -1 : (Double(minRoundTrip) / 1e4).rounded() / 100,
+            "unacknowledged": unacknowledged.count,
+            "allowedInFlight": allowedInFlight(),
+        ]
+        info["display"] = provider?.remoteDisplayDiagnostics() ?? "not open"
+        guard let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]) else {
+            return "{}"
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    // MARK: - Helpers
+
+    nonisolated static func now() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    }
+
+    private static func timer(every interval: Double, _ body: @escaping @MainActor () -> Void) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        timer.schedule(deadline: .now(), repeating: interval, leeway: .milliseconds(1))
+        timer.setEventHandler {
+            Task { @MainActor in
+                body()
+            }
+        }
+        timer.resume()
+        return timer
+    }
+}
+
+enum UTMRemoteDisplayError: LocalizedError {
+    case notAppleVirtualMachine
+    case notRunning
+    case displayNotOpen
+    case noPicture
+    case noSupportedCodec
+    case encoderUnavailable(String, OSStatus)
+    case unknownScanCode(Int)
+    case notOpen
+
+    var errorDescription: String? {
+        switch self {
+        case .notAppleVirtualMachine:
+            return NSLocalizedString("Only the display of an Apple virtual machine can be streamed this way.", comment: "UTMRemoteDisplaySession")
+        case .notRunning:
+            return NSLocalizedString("The virtual machine is not running.", comment: "UTMRemoteDisplaySession")
+        case .displayNotOpen:
+            return NSLocalizedString("The virtual machine's display is not open on the Mac.", comment: "UTMRemoteDisplaySession")
+        case .noPicture:
+            return NSLocalizedString("The virtual machine's display has no picture yet.", comment: "UTMRemoteDisplaySession")
+        case .noSupportedCodec:
+            return NSLocalizedString("This Mac cannot encode any of the video formats the client asked for.", comment: "UTMRemoteDisplaySession")
+        case .encoderUnavailable(let codec, let status):
+            return String.localizedStringWithFormat(NSLocalizedString("Cannot create a hardware %@ encoder (error %d).", comment: "UTMRemoteDisplaySession"), codec, status)
+        case .unknownScanCode(let scanCode):
+            return String.localizedStringWithFormat(NSLocalizedString("Unknown scan code 0x%X.", comment: "UTMRemoteDisplaySession"), scanCode)
+        case .notOpen:
+            return NSLocalizedString("The display is not open.", comment: "UTMRemoteDisplaySession")
+        }
+    }
+}
+
+// MARK: - Encoding
+
+/// An encoded frame: NAL units each after a 4-byte big-endian length.
+private struct EncodedFrame {
+    let data: Data
+    let isKeyframe: Bool
+    let parameterSets: [Data]
+    let encodedAt: UInt64
+
+    init?(sample: CMSampleBuffer, codec: UTMRemoteDisplaySession.Codec) {
+        guard let block = CMSampleBufferGetDataBuffer(sample) else {
+            return nil
+        }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+        isKeyframe = !(attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
+        let length = CMBlockBufferGetDataLength(block)
+        var data = Data(count: length)
+        let status = data.withUnsafeMutableBytes { bytes in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: bytes.baseAddress!)
+        }
+        guard status == kCMBlockBufferNoErr else {
+            return nil
+        }
+        self.data = data
+        parameterSets = isKeyframe ? Self.parameterSets(of: sample, codec: codec) : []
+        encodedAt = UTMRemoteDisplaySession.now()
+    }
+
+    private static func parameterSets(of sample: CMSampleBuffer, codec: UTMRemoteDisplaySession.Codec) -> [Data] {
+        guard let format = CMSampleBufferGetFormatDescription(sample) else {
+            return []
+        }
+        func parameterSet(_ index: Int, _ pointer: inout UnsafePointer<UInt8>?, _ size: inout Int, _ count: inout Int) -> OSStatus {
+            if codec == .hevc {
+                return CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, parameterSetIndex: index, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+            } else {
+                return CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+            }
+        }
+        var pointer: UnsafePointer<UInt8>?
+        var size = 0
+        var count = 0
+        guard parameterSet(0, &pointer, &size, &count) == noErr else {
+            return []
+        }
+        var sets: [Data] = []
+        for index in 0..<count {
+            if parameterSet(index, &pointer, &size, &count) == noErr, let pointer = pointer {
+                sets.append(Data(bytes: pointer, count: size))
+            }
+        }
+        return sets
+    }
+}
+
+/// A hardware video encoder set up for interactive use: low-latency rate control, no frame
+/// reordering, and keyframes only when asked for.
+private final class DisplayEncoder {
+    let codec: UTMRemoteDisplaySession.Codec
+    let width: Int
+    let height: Int
+    private let session: VTCompressionSession
+    private var isInvalidated = false
+
+    init(codec: UTMRemoteDisplaySession.Codec, width: Int, height: Int, frameRate: Int, bitrate: Int) throws {
+        self.codec = codec
+        self.width = width
+        self.height = height
+        let codecType = codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        func create(lowLatency: Bool) -> (OSStatus, VTCompressionSession?) {
+            var specification: [CFString: Any] = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true]
+            if lowLatency {
+                specification[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true
+            }
+            var session: VTCompressionSession?
+            let status = VTCompressionSessionCreate(allocator: kCFAllocatorDefault,
+                                                    width: Int32(width),
+                                                    height: Int32(height),
+                                                    codecType: codecType,
+                                                    encoderSpecification: specification as CFDictionary,
+                                                    imageBufferAttributes: nil,
+                                                    compressedDataAllocator: nil,
+                                                    outputCallback: nil,
+                                                    refcon: nil,
+                                                    compressionSessionOut: &session)
+            return (status, session)
+        }
+        var (status, created) = create(lowLatency: true)
+        if status != noErr {
+            (status, created) = create(lowLatency: false)
+        }
+        guard status == noErr, let session = created else {
+            throw UTMRemoteDisplayError.encoderUnavailable(codec.rawValue, status)
+        }
+        self.session = session
+        // some of these are refused in low-latency mode, which manages them itself
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: frameRate))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: Int32.max))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 3600))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        VTCompressionSessionPrepareToEncodeFrames(session)
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    var pixelBufferPool: CVPixelBufferPool? {
+        VTCompressionSessionGetPixelBufferPool(session)
+    }
+
+    func setBitrate(_ bitrate: Int) {
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+    }
+
+    /// Calls `completion` once, on the encoder's thread, with nil when the frame was dropped.
+    func encode(_ buffer: CVPixelBuffer, time: UInt64, forceKeyframe: Bool, completion: @escaping (EncodedFrame?) -> Void) {
+        let timestamp = CMTime(value: CMTimeValue(time / 1000), timescale: 1_000_000)
+        let properties: CFDictionary? = forceKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        let codec = codec
+        var isCompleted = false
+        let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: timestamp, duration: .invalid, frameProperties: properties, infoFlagsOut: nil) { status, _, sample in
+            isCompleted = true
+            completion(status == noErr ? sample.flatMap { EncodedFrame(sample: $0, codec: codec) } : nil)
+        }
+        if status != noErr && !isCompleted {
+            completion(nil)
+        }
+    }
+
+    func invalidate() {
+        guard !isInvalidated else {
+            return
+        }
+        isInvalidated = true
+        VTCompressionSessionInvalidate(session)
+    }
+}
