@@ -568,6 +568,24 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
     }
 }
 
+extension VMRemoteData {
+    /// The state of a virtual machine on the Mac, as words: an Apple virtual machine is not loaded
+    /// here, so this is how the list and its controls show what it is doing.
+    var remoteStateDescription: String {
+        switch remoteState {
+        case .stopped: return NSLocalizedString("Stopped", comment: "UTMRemoteAppleDisplay")
+        case .starting: return NSLocalizedString("Starting", comment: "UTMRemoteAppleDisplay")
+        case .started: return NSLocalizedString("Running", comment: "UTMRemoteAppleDisplay")
+        case .pausing: return NSLocalizedString("Pausing", comment: "UTMRemoteAppleDisplay")
+        case .paused: return NSLocalizedString("Paused", comment: "UTMRemoteAppleDisplay")
+        case .resuming: return NSLocalizedString("Resuming", comment: "UTMRemoteAppleDisplay")
+        case .saving: return NSLocalizedString("Saving", comment: "UTMRemoteAppleDisplay")
+        case .restoring: return NSLocalizedString("Restoring", comment: "UTMRemoteAppleDisplay")
+        case .stopping: return NSLocalizedString("Stopping", comment: "UTMRemoteAppleDisplay")
+        }
+    }
+}
+
 /// Power buttons for an Apple virtual machine on the Mac, and its display once it runs.
 struct UTMRemoteAppleVMControlsView: View {
     @ObservedObject var vm: VMRemoteData
@@ -578,7 +596,7 @@ struct UTMRemoteAppleVMControlsView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            Text(stateDescription)
+            Text(vm.remoteStateDescription)
                 .font(.headline)
             HStack {
                 switch vm.remoteState {
@@ -627,20 +645,6 @@ struct UTMRemoteAppleVMControlsView: View {
         .padding()
         .fullScreenCover(item: $display) { display in
             UTMRemoteAppleDisplayView(display: display)
-        }
-    }
-
-    private var stateDescription: String {
-        switch vm.remoteState {
-        case .stopped: return NSLocalizedString("Stopped", comment: "UTMRemoteAppleDisplay")
-        case .starting: return NSLocalizedString("Starting", comment: "UTMRemoteAppleDisplay")
-        case .started: return NSLocalizedString("Running", comment: "UTMRemoteAppleDisplay")
-        case .pausing: return NSLocalizedString("Pausing", comment: "UTMRemoteAppleDisplay")
-        case .paused: return NSLocalizedString("Paused", comment: "UTMRemoteAppleDisplay")
-        case .resuming: return NSLocalizedString("Resuming", comment: "UTMRemoteAppleDisplay")
-        case .saving: return NSLocalizedString("Saving", comment: "UTMRemoteAppleDisplay")
-        case .restoring: return NSLocalizedString("Restoring", comment: "UTMRemoteAppleDisplay")
-        case .stopping: return NSLocalizedString("Stopping", comment: "UTMRemoteAppleDisplay")
         }
     }
 

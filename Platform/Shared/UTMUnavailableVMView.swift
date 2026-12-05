@@ -22,9 +22,9 @@ struct UTMUnavailableVMView: View {
     
     var body: some View {
         UTMPlaceholderVMView(title: vm.detailsTitleLabel,
-                             subtitle: vm.detailsSubtitleLabel,
+                             subtitle: subtitle,
                              progress: nil,
-                             imageOverlaySystemName: "questionmark.circle.fill",
+                             imageOverlaySystemName: imageOverlaySystemName,
                              popover: {
                              #if WITH_REMOTE
                                  UnsupportedVMDetailsView(vm: vm)
@@ -37,6 +37,39 @@ struct UTMUnavailableVMView: View {
     
     private func remove() {
         data.listRemove(vm: vm)
+    }
+
+    #if WITH_REMOTE
+    /// An Apple virtual machine on the Mac is never loaded here, but its controls and display work:
+    /// it shows its state, not that it is unavailable.
+    private var remoteAppleVM: VMRemoteData? {
+        guard let remoteVM = vm as? VMRemoteData, remoteVM.backend == .apple else {
+            return nil
+        }
+        return remoteVM
+    }
+    #endif
+
+    private var subtitle: String {
+        #if WITH_REMOTE
+        if let remoteVM = remoteAppleVM {
+            return remoteVM.remoteStateDescription
+        }
+        #endif
+        return vm.detailsSubtitleLabel
+    }
+
+    private var imageOverlaySystemName: String {
+        #if WITH_REMOTE
+        if let remoteVM = remoteAppleVM {
+            switch remoteVM.remoteState {
+            case .started: return "play.circle.fill"
+            case .paused: return "pause.circle.fill"
+            default: return "power.circle.fill"
+            }
+        }
+        #endif
+        return "questionmark.circle.fill"
     }
 }
 
