@@ -245,40 +245,31 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     /// Moves the pointer to a point in 0...1 of the frame, from the top left, with these buttons held.
     func movePointer(to point: CGPoint, buttons: Int) {
-        Task {
-            await input.send(.pointer(point, buttons: buttons))
-        }
+        input.send(.pointer(point, buttons: buttons))
     }
 
     func click(at point: CGPoint, button: Int) {
-        Task {
-            await input.send(.pointer(point, buttons: 0))
-            await input.send(.pointer(point, buttons: button))
-            await input.send(.pointer(point, buttons: 0))
-        }
+        input.send(.pointer(point, buttons: 0))
+        input.send(.pointer(point, buttons: button))
+        input.send(.pointer(point, buttons: 0))
     }
 
     func scroll(deltaX: Double, deltaY: Double) {
-        Task {
-            await input.send(.scroll(deltaX: deltaX, deltaY: deltaY))
-        }
+        input.send(.scroll(deltaX: deltaX, deltaY: deltaY))
     }
 
     func key(_ scanCode: Int, isDown: Bool) {
-        Task {
-            await input.send(.key(scanCode, isDown: isDown))
-        }
+        input.send(.key(scanCode, isDown: isDown))
     }
 
     func type(_ text: String) {
-        Task {
-            await input.send(.text(text))
-        }
+        input.send(.text(text))
     }
 }
 
-/// Sends input in order, one message at a time.
-private actor InputSender {
+/// Sends input in the order it is queued, one message at a time: queueing happens at once, under a
+/// lock, so that a key's release can never overtake its press, nor one typed character another.
+private final class InputSender: @unchecked Sendable {
     enum Event {
         case pointer(CGPoint, buttons: Int)
         case scroll(deltaX: Double, deltaY: Double)
@@ -288,6 +279,7 @@ private actor InputSender {
 
     private let id: UUID
     private let server: UTMRemoteClient.Remote
+    private let lock = NSLock()
     private var queued: [Event] = []
     private var isSending = false
     private var sequence: UInt32 = 0
@@ -298,24 +290,38 @@ private actor InputSender {
     }
 
     func send(_ event: Event) {
+        lock.lock()
         // a move replaces a move still waiting with the same buttons
         if case .pointer(_, let buttons) = event, case .pointer(_, let lastButtons) = queued.last, buttons == lastButtons {
             queued[queued.count - 1] = event
         } else {
             queued.append(event)
         }
-        guard !isSending else {
-            return
-        }
+        let isStarting = !isSending
         isSending = true
-        Task {
-            await drain()
+        lock.unlock()
+        if isStarting {
+            Task {
+                await drain()
+            }
         }
     }
 
+    /// The next event to send, or nil when there is none and sending stops.
+    private func next() -> Event? {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        guard !queued.isEmpty else {
+            isSending = false
+            return nil
+        }
+        return queued.removeFirst()
+    }
+
     private func drain() async {
-        while !queued.isEmpty {
-            let event = queued.removeFirst()
+        while let event = next() {
             do {
                 switch event {
                 case .pointer(let point, let buttons):
@@ -332,7 +338,6 @@ private actor InputSender {
                 logger.debug("remote display input failed: \(error.localizedDescription)")
             }
         }
-        isSending = false
     }
 }
 
