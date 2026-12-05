@@ -63,6 +63,12 @@ VMDisplayQemuTerminalWindowController */
 /* UTMDonateView */
 "%d years" = "%d 年";
 
+/* UTMRemoteAppleDisplay */
+"%lld fps" = "%lld 帧/秒";
+
+/* UTMRemoteAppleDisplay */
+"%lld Mbit/s" = "%lld Mbit/s";
+
 /* No comment provided by engineer. */
 "• " = "• ";
 
@@ -189,6 +195,9 @@ VMDisplayQemuTerminalWindowController */
 /* UTMLegacyQemuConfiguration
 UTMQemuConstants */
 "BIOS" = "BIOS";
+
+/* UTMRemoteAppleDisplay */
+"Bitrate" = "码率";
 
 /* No comment provided by engineer. */
 "Block" = "屏蔽";
@@ -467,6 +476,9 @@ UTMQemuConstants */
 /* VMDisplayQemuDisplayController */
 "Display %lld: %@" = "显示 %1$lld：%2$@";
 
+/* UTMRemoteAppleDisplay */
+"Display Options" = "显示选项";
+
 /* VMDisplayWindowController */
 "Displays" = "显示";
 
@@ -713,6 +725,9 @@ UTMQemuConstants */
 
 /* VMKeyboardAccessoryView */
 "Forward Delete" = "向前删除";
+
+/* UTMRemoteAppleDisplay */
+"Frame Rate" = "帧率";
 
 /* No comment provided by engineer. */
 "From “%@”" = "来自“%@”";

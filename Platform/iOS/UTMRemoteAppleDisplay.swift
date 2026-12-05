@@ -30,6 +30,14 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     private static let registryLock = NSLock()
     private static var registry: [UUID: UTMRemoteAppleDisplay] = [:]
+    private static let codecs = ["hevc", "h264"]
+
+    /// Frame rates and bitrates this device can ask for. A bitrate of 0 lets the Mac adapt it to the link.
+    static let frameRates = [30, 60]
+    static let bitrates = [0, 2_000_000, 5_000_000, 10_000_000, 20_000_000]
+    /// Where the choices are kept.
+    static let frameRateKey = "RemoteDisplayFrameRate"
+    static let bitrateKey = "RemoteDisplayBitrate"
 
     /// The open display of a virtual machine, for the messages the Mac sends about it.
     static func display(for id: UUID) -> UTMRemoteAppleDisplay? {
@@ -53,6 +61,10 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     let pointer = CurrentValueSubject<CGPoint, Never>(CGPoint(x: 0.5, y: 0.5))
     @MainActor @Published private(set) var isOpen = false
     @MainActor @Published private(set) var closedReason: String?
+    /// Frames a second this device asked for.
+    @MainActor private(set) var frameRate = 60
+    /// Bits a second this device asked for: 0 lets the Mac adapt it to the link.
+    @MainActor private(set) var bitrate = 0
 
     // decoding, on `queue`
     private let queue = DispatchQueue(label: "UTM Remote Apple Display")
@@ -61,6 +73,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private var expectedFrame: UInt32 = 0
     private var pendingFrames: [UInt32: Frame] = [:]
     private var needsKeyframe = true
+    /// A stream opened again numbers its frames from 0: pictures carry on from its first keyframe.
+    private var isStartingOver = false
+    private var lateFrames = 0
 
     init(id: UUID, name: String, server: UTMRemoteClient.Remote) {
         self.id = id
@@ -72,20 +87,60 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     }
 
     @MainActor
-    func open() async throws {
+    func open(frameRate: Int, bitrate: Int) async throws {
         register()
         do {
-            let reply = try await server.openDisplay(id: id, codecs: ["hevc", "h264"], maxWidth: 0, maxHeight: 0, frameRate: 60)
+            let reply = try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: 0, maxHeight: 0, frameRate: frameRate)
+            self.frameRate = frameRate
+            self.bitrate = bitrate
             queue.sync {
                 codec = reply.codec
             }
             size = CGSize(width: reply.width, height: reply.height)
             isOpen = true
             // the first keyframe can arrive before this reply, when the codec was not known yet
-            requestKeyframe()
+            requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
         } catch {
             unregister()
             throw error
+        }
+    }
+
+    /// Asks for another frame rate. The Mac takes one only when a display opens, so the stream opens again.
+    @MainActor
+    func setFrameRate(_ frameRate: Int) async {
+        guard isOpen, frameRate != self.frameRate else {
+            return
+        }
+        do {
+            let reply = try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: 0, maxHeight: 0, frameRate: frameRate)
+            self.frameRate = frameRate
+            queue.sync {
+                codec = reply.codec
+                isStartingOver = true
+            }
+            size = CGSize(width: reply.width, height: reply.height)
+            // the new stream adapts its bitrate, unless this device fixed one
+            requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
+        } catch {
+            // the Mac closed the old stream before it tried to open this one
+            unregister()
+            isOpen = false
+            closedReason = error.localizedDescription
+        }
+    }
+
+    /// Asks for another bitrate: 0 lets the Mac adapt it to the link again.
+    @MainActor
+    func setBitrate(_ bitrate: Int) {
+        guard isOpen, bitrate != self.bitrate else {
+            return
+        }
+        self.bitrate = bitrate
+        let server = server
+        let id = id
+        Task {
+            _ = try? await server.configureDisplay(id: id, isKeyframeRequested: false, bitrate: bitrate)
         }
     }
 
@@ -150,9 +205,26 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     /// Frames may arrive out of order: they are shown by number.
     private func reorder(_ frame: Frame) {
-        guard frame.frameNumber &- expectedFrame < UInt32.max / 2 else {
-            return // late
+        if isStartingOver {
+            // frames of the stream it replaced can still come: the new one starts at a keyframe
+            guard frame.isKeyframe else {
+                return
+            }
+            isStartingOver = false
+            expectedFrame = frame.frameNumber
+            pendingFrames.removeAll()
         }
+        guard frame.frameNumber &- expectedFrame < UInt32.max / 2 else {
+            // late. Many in a row mean the stream started over: carry on from its next keyframe
+            lateFrames += 1
+            if lateFrames >= 8 {
+                lateFrames = 0
+                isStartingOver = true
+                requestKeyframe()
+            }
+            return
+        }
+        lateFrames = 0
         pendingFrames[frame.frameNumber] = frame
         if pendingFrames.count > 8, pendingFrames[expectedFrame] == nil, let next = pendingFrames.keys.min() {
             // a frame went missing: carry on from the next keyframe
@@ -187,11 +259,11 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         layer.enqueue(sample)
     }
 
-    private func requestKeyframe() {
+    private func requestKeyframe(bitrate: Int? = nil) {
         let server = server
         let id = id
         Task {
-            _ = try? await server.configureDisplay(id: id, isKeyframeRequested: true)
+            _ = try? await server.configureDisplay(id: id, isKeyframeRequested: true, bitrate: bitrate)
         }
     }
 
@@ -363,6 +435,8 @@ struct UTMRemoteAppleDisplayView: View {
     @ObservedObject var display: UTMRemoteAppleDisplay
     @Environment(\.presentationMode) private var presentationMode
     @AppStorage("RemoteKeyboardTheme") private var theme = UTMRemoteKeyboardTheme.silver
+    @AppStorage(UTMRemoteAppleDisplay.frameRateKey) private var frameRate = 60
+    @AppStorage(UTMRemoteAppleDisplay.bitrateKey) private var bitrate = 0
     @State private var isDeckShown = true
     @State private var isFloatingKeyboardShown = false
     @State private var floatingKeyboardOffset = CGSize.zero
@@ -406,6 +480,14 @@ struct UTMRemoteAppleDisplayView: View {
             }
         }
         .background(Color.black.ignoresSafeArea())
+        .onChange(of: frameRate) { newValue in
+            Task {
+                await display.setFrameRate(newValue)
+            }
+        }
+        .onChange(of: bitrate) { newValue in
+            display.setBitrate(newValue)
+        }
         .onDisappear {
             display.close()
         }
@@ -431,14 +513,35 @@ struct UTMRemoteAppleDisplayView: View {
                 Label("Keyboard", systemImage: "keyboard")
             }
             Menu {
-                Picker("Keyboard Color", selection: $theme) {
+                Picker(selection: $frameRate) {
+                    ForEach(UTMRemoteAppleDisplay.frameRates, id: \.self) { frameRate in
+                        Text("\(frameRate) fps").tag(frameRate)
+                    }
+                } label: {
+                    Label("Frame Rate", systemImage: "film")
+                }
+                Picker(selection: $bitrate) {
+                    ForEach(UTMRemoteAppleDisplay.bitrates, id: \.self) { bitrate in
+                        if bitrate > 0 {
+                            Text("\(bitrate / 1_000_000) Mbit/s").tag(bitrate)
+                        } else {
+                            Text("Automatic").tag(bitrate)
+                        }
+                    }
+                } label: {
+                    Label("Bitrate", systemImage: "speedometer")
+                }
+                Picker(selection: $theme) {
                     ForEach(UTMRemoteKeyboardTheme.allCases) { theme in
                         Text(theme.title).tag(theme)
                     }
+                } label: {
+                    Label("Keyboard Color", systemImage: "paintpalette")
                 }
             } label: {
-                Label("Keyboard Color", systemImage: "paintpalette")
+                Label("Display Options", systemImage: "slider.horizontal.3")
             }
+            .pickerStyle(.menu)
             Button {
                 display.close()
                 presentationMode.wrappedValue.dismiss()
@@ -724,6 +827,8 @@ struct UTMRemoteAppleVMControlsView: View {
     @ObservedObject var vm: VMRemoteData
     @EnvironmentObject private var data: UTMData
     @State private var display: UTMRemoteAppleDisplay?
+    @AppStorage(UTMRemoteAppleDisplay.frameRateKey) private var frameRate = 60
+    @AppStorage(UTMRemoteAppleDisplay.bitrateKey) private var bitrate = 0
     @State private var isBusy = false
     @State private var errorMessage: String?
 
@@ -743,7 +848,7 @@ struct UTMRemoteAppleVMControlsView: View {
                     Button("Open Display") {
                         perform { server in
                             let display = UTMRemoteAppleDisplay(id: vm.id, name: vm.detailsTitleLabel, server: server)
-                            try await display.open()
+                            try await display.open(frameRate: frameRate, bitrate: bitrate)
                             self.display = display
                         }
                     }
