@@ -1342,12 +1342,21 @@ private let kReconnectTimeoutSeconds: UInt64 = 5
 
 @MainActor
 class UTMRemoteData: UTMData {
+    /// What the list waits for from the Mac, for a note that says so.
+    enum RemoteActivity {
+        case loadingList
+        case reconnecting
+    }
+
     /// Remote access client
     private(set) var remoteClient: UTMRemoteClient!
 
     /// The Apple virtual machine display that is open, shown in place of everything else: presented
     /// from its controls, which a popover holds, it closed whenever the popover did, as on rotation.
     @Published var appleDisplay: UTMRemoteAppleDisplay?
+
+    /// What the list waits for from the Mac, while it does.
+    @Published private(set) var remoteActivity: RemoteActivity?
 
     override init() {
         super.init()
@@ -1359,8 +1368,15 @@ class UTMRemoteData: UTMData {
     }
 
     override func listRefresh() async {
-        busyWorkAsync {
+        let task = busyWorkAsync {
             try await self.listRefreshFromRemote()
+        }
+        remoteActivity = .loadingList
+        Task {
+            _ = try? await task.value
+            if remoteActivity == .loadingList {
+                remoteActivity = nil
+            }
         }
     }
 
@@ -1379,6 +1395,12 @@ class UTMRemoteData: UTMData {
             timeoutTask.cancel()
             try await listRefreshFromRemote()
             return await remoteClient.server
+        }
+        remoteActivity = .reconnecting
+        defer {
+            if remoteActivity == .reconnecting {
+                remoteActivity = nil
+            }
         }
         // make all active sessions wait on the reconnect
         for session in VMSessionState.allActiveSessions.values {

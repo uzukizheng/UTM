@@ -155,8 +155,7 @@ actor UTMRemoteClient {
                 }
             }
         }
-        // a server found on the local network is reached directly even if it also has a relay
-        let isRelayed = server.endpoint == nil && server.isRelayed
+        let isRelayed = server.isReachedThroughRelay
         let connection: Connection
         if isRelayed {
             connection = try await connectThroughRelay(server, errorHandler: errorHandler)
@@ -268,6 +267,12 @@ extension UTMRemoteClient {
             /// Whether the server can be reached through its relay.
             var isRelayed: Bool {
                 relayAddress?.isEmpty == false && relayToken?.isEmpty == false && !fingerprint.isEmpty
+            }
+
+            /// Whether a connection goes through the relay: a server found on the local network is
+            /// reached directly even if it also has a relay.
+            var isReachedThroughRelay: Bool {
+                endpoint == nil && isRelayed
             }
 
             var isAvailable: Bool {
