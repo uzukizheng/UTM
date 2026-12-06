@@ -1339,6 +1339,8 @@ struct UTMCapabilities: OptionSet, Codable {
 
 #if WITH_REMOTE
 private let kReconnectTimeoutSeconds: UInt64 = 5
+/// How long the Mac has to answer when an Apple virtual machine's display opens again.
+private let kDisplayReopenTimeoutSeconds: Double = 4
 
 @MainActor
 class UTMRemoteData: UTMData {
@@ -1358,9 +1360,19 @@ class UTMRemoteData: UTMData {
     /// What the list waits for from the Mac, while it does.
     @Published private(set) var remoteActivity: RemoteActivity?
 
+    /// The reconnect under way. The connection's failure and a display the Mac does not answer can
+    /// both ask for one, and they share it.
+    private var reconnectTask: Task<UTMRemoteClient.Remote, any Error>?
+
+    private var lifecycleObservers: [NSObjectProtocol] = []
+
+    /// Whether the app went to the background since it was last active: a display's decoder stops there.
+    private var hasBeenInBackground = false
+
     override init() {
         super.init()
         self.remoteClient = UTMRemoteClient(data: self)
+        observeLifecycle()
     }
 
     override func listLoadFromDefaults() {
@@ -1380,26 +1392,48 @@ class UTMRemoteData: UTMData {
         }
     }
 
-    func reconnect(to server: UTMRemoteClient.State.SavedServer) async throws {
-        var reconnectTask: Task<UTMRemoteClient.Remote, any Error>?
+    /// Connects to the Mac again, one attempt at a time: a call while one is under way waits for it.
+    /// An Apple virtual machine's display that is open comes back on the new connection first, as it
+    /// is what is on screen.
+    /// - Parameter isForced: Starts again even while an attempt is under way, as one can get stuck.
+    func reconnect(to server: UTMRemoteClient.State.SavedServer, isForced: Bool = false) async throws {
+        if let reconnectTask = reconnectTask, !isForced {
+            _ = try await reconnectTask.value
+            return
+        }
+        var newTask: Task<UTMRemoteClient.Remote, any Error>?
         let timeoutTask = Task {
             try await Task.sleep(nanoseconds: kReconnectTimeoutSeconds * NSEC_PER_SEC)
-            reconnectTask?.cancel()
+            newTask?.cancel()
         }
-        reconnectTask = busyWorkAsync { [self] in
+        newTask = busyWorkAsync { [self] in
             do {
                 try await remoteClient.connect(server)
             } catch is CancellationError {
                 throw UTMDataError.reconnectFailed
             }
             timeoutTask.cancel()
+            guard let remote = await remoteClient.server else {
+                throw UTMDataError.reconnectFailed
+            }
+            await reopenAppleDisplay(on: remote)
             try await listRefreshFromRemote()
-            return await remoteClient.server
+            return remote
         }
+        let task = newTask!
+        reconnectTask = task
         remoteActivity = .reconnecting
+        if !hasBeenInBackground && UIApplication.shared.applicationState == .active {
+            // the connection failed while in use: the decoder still shows the last picture
+            appleDisplay?.keepPicture()
+        }
+        appleDisplay?.beginRecovery(.reconnecting)
         defer {
-            if remoteActivity == .reconnecting {
-                remoteActivity = nil
+            if reconnectTask == task {
+                reconnectTask = nil
+                if remoteActivity == .reconnecting {
+                    remoteActivity = nil
+                }
             }
         }
         // make all active sessions wait on the reconnect
@@ -1408,14 +1442,96 @@ class UTMRemoteData: UTMData {
             Task {
                 do {
                     try await vm.reconnectServer {
-                        try await reconnectTask!.value
+                        try await task.value
                     }
                 } catch {
                     session.stop()
                 }
             }
         }
-        _ = try await reconnectTask!.value
+        _ = try await task.value
+    }
+
+    /// Connects to the Mac again for the Apple virtual machine's display, whose picture did not come
+    /// back by itself.
+    func reconnectAppleDisplay() {
+        Task {
+            await remoteClient.reconnect(isForced: true)
+        }
+    }
+
+    /// Opens the display that is on screen again, on a new connection to the Mac.
+    private func reopenAppleDisplay(on server: UTMRemoteClient.Remote) async {
+        guard let display = appleDisplay else {
+            return
+        }
+        do {
+            try await display.reopen(on: server, timeout: kDisplayReopenTimeoutSeconds)
+        } catch {
+            // a connection just made that does not answer is not likely to soon
+            display.stall()
+        }
+    }
+
+    /// Brings the display's picture back when the app is active again after the background, where the
+    /// decoder stopped, and the connection may have too. Opening the display again on the same
+    /// connection tells which: the Mac answers at once, or the connection is made again.
+    private func resumeAppleDisplay() {
+        guard let display = appleDisplay, display.isOpen else {
+            return
+        }
+        guard reconnectTask == nil else {
+            // the reconnect under way opens the display again itself
+            display.beginRecovery(.reconnecting)
+            return
+        }
+        display.beginRecovery(.resuming)
+        Task {
+            guard let server = await remoteClient.server else {
+                return
+            }
+            do {
+                try await display.reopen(on: server, timeout: kDisplayReopenTimeoutSeconds)
+            } catch {
+                // no answer: the connection is gone, unless the display closed or a reconnect replaced
+                // the connection meanwhile
+                if appleDisplay === display, await remoteClient.server === server {
+                    await remoteClient.reconnect()
+                }
+            }
+        }
+    }
+
+    /// Follows the app in and out of the foreground for the display. Its picture is kept while still
+    /// on screen, as the notification comes before the app leaves the foreground.
+    private func observeLifecycle() {
+        let center = NotificationCenter.default
+        lifecycleObservers = [
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.appleDisplay?.keepPicture()
+                }
+            },
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.hasBeenInBackground = true
+                }
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self = self else {
+                        return
+                    }
+                    if self.hasBeenInBackground {
+                        self.hasBeenInBackground = false
+                        self.resumeAppleDisplay()
+                    } else {
+                        // the app was only interrupted, as by Control Center
+                        self.appleDisplay?.discardKeptPicture()
+                    }
+                }
+            },
+        ]
     }
 
     private func listRefreshFromRemote() async throws {

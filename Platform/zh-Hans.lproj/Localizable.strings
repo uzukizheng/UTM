@@ -1303,6 +1303,9 @@ VMQemuDisplayMetalWindowController */
 "Reclaim" = "回收";
 
 /* No comment provided by engineer. */
+"Reconnect" = "重新连接";
+
+/* No comment provided by engineer. */
 "Reconnecting to the Mac…" = "正在重新连接到 Mac…";
 
 /* UTMQemuConstants */
@@ -1352,6 +1355,9 @@ VMQemuDisplayMetalWindowController */
 
 /* VMData */
 "Resuming" = "正在恢复";
+
+/* No comment provided by engineer. */
+"Resuming the display…" = "正在恢复画面…";
 
 /* No comment provided by engineer. */
 "Retina Mode" = "Retina 模式";
@@ -1623,6 +1629,9 @@ VMSnapshotsView */
 
 /* UTMAppleDiskImage */
 "The disk image is incomplete because some of its data could not be read." = "磁盘映像不完整，因为某些数据无法读取。";
+
+/* No comment provided by engineer. */
+"The display did not come back." = "画面未能恢复。";
 
 /* UTMDownloadSupportToolsTaskError */
 "The download of the guest support tools was cancelled." = "客户机支持工具的下载已被取消。";

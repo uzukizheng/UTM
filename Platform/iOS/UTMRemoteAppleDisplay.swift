@@ -16,9 +16,11 @@
 
 import AVFoundation
 import Combine
+import CoreImage
 import CoreMedia
 import CoreTelephony
 import Network
+import SwiftConnect
 import SwiftUI
 import UIKit
 
@@ -30,9 +32,25 @@ import UIKit
 final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     typealias Frame = UTMRemoteMessageClient.DisplayFrame.Request
 
+    /// How the picture is coming back, while it is.
+    enum Recovery: Equatable {
+        /// The app is active again after the background, where the decoder stopped.
+        case resuming
+        /// The connection to the Mac failed, and is being made again.
+        case reconnecting
+        /// The picture did not come back in time.
+        case stalled
+    }
+
+    /// The Mac did not answer in time.
+    struct NoAnswer: Error {}
+
     private static let registryLock = NSLock()
     private static var registry: [UUID: UTMRemoteAppleDisplay] = [:]
     private static let codecs = ["hevc", "h264"]
+    /// How long the picture has to come back before the user is offered to connect again.
+    private static let recoveryTimeout: UInt64 = 12 * NSEC_PER_SEC
+    private static let pictureContext = CIContext()
 
     /// Frame rates and bitrates this device can ask for. A bitrate of 0 lets the Mac adapt it to the link.
     static let frameRates = [30, 60]
@@ -53,8 +71,10 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     let id: UUID
     let name: String
     let layer = AVSampleBufferDisplayLayer()
-    private let server: UTMRemoteClient.Remote
-    private let input: InputSender
+    /// Guards the connection and the input that goes on it: a connection made again replaces both.
+    private let connectionLock = NSLock()
+    private var _server: UTMRemoteClient.Remote
+    private var _input: InputSender
     /// How fast the stream comes in and input goes out.
     let traffic = UTMRemoteTrafficMeter()
     private let audioPlayer = UTMRemoteAudioPlayer()
@@ -74,9 +94,18 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// Why the Mac sends no sound, when it was asked to.
     @MainActor @Published private(set) var audioUnavailableReason: String?
     /// Whether the stream comes through the relay rather than straight from the Mac.
-    var isRelayed: Bool {
-        server.isRelayed
-    }
+    @MainActor @Published private(set) var isRelayed = false
+    /// How the picture is coming back, while it is.
+    @MainActor @Published private(set) var recovery: Recovery?
+    /// The picture shown before the app left the foreground, which stands in while the picture comes
+    /// back: the decoder stops in the background, and the layer goes black.
+    @MainActor @Published private(set) var keptPicture: UIImage?
+    /// The decoded frame on screen when the app was about to leave the foreground. It becomes
+    /// `keptPicture` only if the picture has to come back.
+    @MainActor private var keptPixelBuffer: CVPixelBuffer?
+    /// Counts recoveries, so that a timer of an earlier one does not end a later one.
+    @MainActor private var recoveryCount = 0
+    @MainActor private var recoveryTimeoutTask: Task<Void, Never>?
 
     // decoding, on `queue`
     private let queue = DispatchQueue(label: "UTM Remote Apple Display")
@@ -88,12 +117,32 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// A stream opened again numbers its frames from 0: pictures carry on from its first keyframe.
     private var isStartingOver = false
     private var lateFrames = 0
+    /// Set while the picture comes back, until a frame is shown again.
+    private var isAwaitingPicture = false
+
+    /// The connection to the Mac.
+    private var server: UTMRemoteClient.Remote {
+        connectionLock.lock()
+        defer {
+            connectionLock.unlock()
+        }
+        return _server
+    }
+
+    private var input: InputSender {
+        connectionLock.lock()
+        defer {
+            connectionLock.unlock()
+        }
+        return _input
+    }
 
     init(id: UUID, name: String, server: UTMRemoteClient.Remote) {
         self.id = id
         self.name = name
-        self.server = server
-        self.input = InputSender(id: id, server: server, traffic: traffic)
+        self._server = server
+        self._input = InputSender(id: id, server: server, traffic: traffic)
+        self._isRelayed = Published(initialValue: server.isRelayed)
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = UIColor.black.cgColor
     }
@@ -194,6 +243,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             return
         }
         isOpen = false
+        endRecovery()
         traffic.stop()
         audioPlayer.stop()
         unregister()
@@ -201,6 +251,193 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         let id = id
         Task {
             try? await server.closeDisplay(id: id)
+        }
+    }
+
+    // MARK: - Coming back
+
+    /// Opens the stream again on `server`: after the background, so that it starts from a keyframe
+    /// whatever happened to it meanwhile, or on a connection made again. The Mac replaces the stream it
+    /// had and numbers the new one's frames from 0. When the Mac answers that it cannot, as when the
+    /// virtual machine stopped, the display closes with its reason.
+    /// - Throws: When the Mac does not answer within `seconds`, or the connection fails: it is gone.
+    @MainActor
+    func reopen(on server: UTMRemoteClient.Remote, timeout seconds: Double) async throws {
+        guard isOpen else {
+            return
+        }
+        if server !== self.server {
+            replaceConnection(with: server)
+            isRelayed = server.isRelayed
+        }
+        register()
+        expectNewStream()
+        let id = id
+        let frameRate = frameRate
+        let reply: UTMRemoteMessageServer.OpenDisplay.Reply
+        do {
+            reply = try await Self.withDeadline(seconds) {
+                try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: 0, maxHeight: 0, frameRate: frameRate)
+            }
+        } catch PeerError.errorMessage(let message) {
+            didClose(reason: message)
+            return
+        }
+        guard isOpen, server === self.server else {
+            // closed, or opened again on another connection, meanwhile
+            return
+        }
+        setCodec(reply.codec)
+        size = CGSize(width: reply.width, height: reply.height)
+        traffic.start()
+        requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
+        // the new stream has no sound until asked
+        if isAudioEnabled {
+            setAudioEnabled(true)
+        }
+    }
+
+    /// Keeps the frame on screen, before the app leaves the foreground or while the connection fails:
+    /// it stands in for the picture if it has to come back.
+    @MainActor
+    func keepPicture() {
+        guard isOpen, recovery == nil else {
+            return
+        }
+        if #available(iOS 17.4, *) {
+            keptPixelBuffer = layer.sampleBufferRenderer.displayedPixelBuffer()
+        }
+    }
+
+    /// Lets go of the frame kept for a background the app did not go to.
+    @MainActor
+    func discardKeptPicture() {
+        if recovery == nil {
+            keptPixelBuffer = nil
+        }
+    }
+
+    /// Shows the kept frame and a note until a frame is shown again. The decoder starts again from the
+    /// next keyframe, as it can stop in the background and wait for that until reset.
+    @MainActor
+    func beginRecovery(_ recovery: Recovery) {
+        guard isOpen else {
+            return
+        }
+        // converted on the GPU, which an app in the background may not use: it waits for the foreground
+        if keptPicture == nil, let buffer = keptPixelBuffer, UIApplication.shared.applicationState != .background {
+            keptPicture = Self.picture(of: buffer)
+            keptPixelBuffer = nil
+        }
+        self.recovery = recovery
+        recoveryCount += 1
+        let count = recoveryCount
+        restartDecoding()
+        recoveryTimeoutTask?.cancel()
+        recoveryTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.recoveryTimeout)
+            guard let self = self, !Task.isCancelled, self.recoveryCount == count, self.recovery != nil else {
+                return
+            }
+            self.recovery = .stalled
+        }
+    }
+
+    /// Says that the picture is not coming back, for the user to connect again.
+    @MainActor
+    func stall() {
+        guard isOpen, recovery != nil else {
+            return
+        }
+        recoveryTimeoutTask?.cancel()
+        recovery = .stalled
+    }
+
+    /// A frame was queued for the screen again: the kept one goes once it is decoded.
+    @MainActor
+    private func pictureDidComeBack() {
+        guard recovery != nil else {
+            return
+        }
+        let count = recoveryCount
+        recoveryTimeoutTask?.cancel()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let self = self, self.recoveryCount == count else {
+                return
+            }
+            self.endRecovery()
+        }
+    }
+
+    /// The input still waiting on the old connection would never go out: it starts anew on this one.
+    private func replaceConnection(with server: UTMRemoteClient.Remote) {
+        connectionLock.lock()
+        _server = server
+        _input = InputSender(id: id, server: server, traffic: traffic)
+        connectionLock.unlock()
+    }
+
+    // On `queue` without waiting for it: it may be flushing the layer, which the main thread must not wait on.
+
+    /// Decodes again from the next keyframe, and says when a frame is shown.
+    private func restartDecoding() {
+        queue.async {
+            self.layer.flush()
+            self.needsKeyframe = true
+            self.isAwaitingPicture = true
+        }
+    }
+
+    /// The stream opened again numbers its frames from 0: pictures carry on from its first keyframe.
+    private func expectNewStream() {
+        queue.async {
+            self.isStartingOver = true
+            self.needsKeyframe = true
+        }
+    }
+
+    private func setCodec(_ codec: String) {
+        queue.async {
+            self.codec = codec
+        }
+    }
+
+    @MainActor
+    private func endRecovery() {
+        recoveryTimeoutTask?.cancel()
+        recoveryTimeoutTask = nil
+        recovery = nil
+        keptPicture = nil
+        keptPixelBuffer = nil
+    }
+
+    /// A decoded frame as a picture.
+    private static func picture(of pixelBuffer: CVPixelBuffer) -> UIImage? {
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let picture = pictureContext.createCGImage(image, from: image.extent) else {
+            return nil
+        }
+        return UIImage(cgImage: picture)
+    }
+
+    /// The result of `request`, or `NoAnswer` after `seconds`. A request waits for its reply for as long
+    /// as its connection stays open, even when cancelled: past the deadline it is left to finish alone.
+    private static func withDeadline<T>(_ seconds: Double, _ request: @escaping () async throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            let result = FirstResult(continuation)
+            let deadline = Task {
+                try await Task.sleep(nanoseconds: UInt64(seconds * Double(NSEC_PER_SEC)))
+                result.resume(with: .failure(NoAnswer()))
+            }
+            Task {
+                do {
+                    result.resume(with: .success(try await request()))
+                } catch {
+                    result.resume(with: .failure(error))
+                }
+                deadline.cancel()
+            }
         }
     }
 
@@ -254,6 +491,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         audioPlayer.stop()
         Task { @MainActor in
             isOpen = false
+            endRecovery()
             traffic.stop()
             closedReason = reason
         }
@@ -315,6 +553,12 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             return
         }
         layer.enqueue(sample)
+        if isAwaitingPicture {
+            isAwaitingPicture = false
+            Task { @MainActor in
+                pictureDidComeBack()
+            }
+        }
     }
 
     private func requestKeyframe(bitrate: Int? = nil) {
@@ -503,6 +747,24 @@ private final class InputSender: @unchecked Sendable {
     }
 }
 
+/// Resumes a continuation with the first result it is given, and ignores the rest.
+private final class FirstResult<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+
+    init(_ continuation: CheckedContinuation<T, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume(with result: Result<T, Error>) {
+        lock.lock()
+        let continuation = continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(with: result)
+    }
+}
+
 /// How fast the stream comes in and input goes out, over each second while the display is open.
 final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
     /// A message's framing on the connection: its length, ID, flags and reply token.
@@ -578,6 +840,8 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
 /// a tap clicks there, two fingers tap for a right click, a long press drags and two fingers scroll.
 struct UTMRemoteAppleDisplayView: View {
     @ObservedObject var display: UTMRemoteAppleDisplay
+    /// Called when the user asks to connect again, as the picture did not come back by itself.
+    let onReconnect: () -> Void
     /// Called when the user closes the display.
     let onClose: () -> Void
     /// The least room the status strip takes above the picture, where the screen has no safe area there.
@@ -593,8 +857,9 @@ struct UTMRemoteAppleDisplayView: View {
     @StateObject private var keyboard: UTMRemoteMacKeyboardModel
     @StateObject private var deviceStatus = UTMRemoteDeviceStatus()
 
-    init(display: UTMRemoteAppleDisplay, onClose: @escaping () -> Void) {
+    init(display: UTMRemoteAppleDisplay, onReconnect: @escaping () -> Void, onClose: @escaping () -> Void) {
         self.display = display
+        self.onReconnect = onReconnect
         self.onClose = onClose
         _keyboard = StateObject(wrappedValue: UTMRemoteMacKeyboardModel { scanCode, isDown in
             display.key(scanCode, isDown: isDown)
@@ -648,7 +913,7 @@ struct UTMRemoteAppleDisplayView: View {
             VStack(spacing: 0) {
                 ZStack(alignment: .topLeading) {
                     Color.black
-                    DisplayRepresentable(display: display, showsCursor: true)
+                    remoteScreen(showsCursor: true)
                         .frame(width: layout.picture.width, height: layout.picture.height)
                         .padding(.leading, layout.picture.minX)
                         .padding(.top, layout.picture.minY)
@@ -682,7 +947,7 @@ struct UTMRemoteAppleDisplayView: View {
             let stripHeight = isWide ? (screen.size.height - height) / 2 : minimumStrip
             ZStack(alignment: .top) {
                 Color.black
-                DisplayRepresentable(display: display, showsCursor: false)
+                remoteScreen(showsCursor: false)
                     .frame(width: height / aspect, height: height)
                     .padding(.top, stripHeight)
                 if isWide && isFloatingKeyboardShown {
@@ -695,6 +960,31 @@ struct UTMRemoteAppleDisplayView: View {
         }
         // on a wide screen the bottom bar reaches the bottom edge, to match the top one
         .ignoresSafeArea(.container, edges: isWide ? .all : [.top, .horizontal])
+    }
+
+    /// The picture, and while it comes back, the last one shown before, with a note that says why.
+    private func remoteScreen(showsCursor: Bool) -> some View {
+        DisplayRepresentable(display: display, showsCursor: showsCursor)
+            .overlay {
+                if let recovery = display.recovery {
+                    ZStack {
+                        if let picture = display.keptPicture {
+                            Image(uiImage: picture)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .overlay(Color.black.opacity(0.25))
+                                .allowsHitTesting(false)
+                        }
+                        UTMRemoteRecoveryNote(recovery: recovery, onReconnect: onReconnect) {
+                            display.close()
+                            onClose()
+                        }
+                        .padding()
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.25), value: display.recovery)
     }
 
     /// The strip where the status bar was, across the top of the screen, and the display's buttons,
@@ -778,6 +1068,58 @@ struct UTMRemoteAppleDisplayView: View {
             onClose()
         } label: {
             Label("Close", systemImage: "xmark.circle")
+        }
+    }
+}
+
+/// Says why the picture is still, or black, while it comes back, and offers to connect again when it
+/// does not.
+private struct UTMRemoteRecoveryNote: View {
+    let recovery: UTMRemoteAppleDisplay.Recovery
+    let onReconnect: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                if recovery != .stalled {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(.white)
+                }
+                Text(message)
+            }
+            if recovery == .stalled {
+                HStack(spacing: 12) {
+                    Button(action: onReconnect) {
+                        Text("Reconnect")
+                    }
+                    Button(action: onClose) {
+                        Text("Close")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+            }
+        }
+        .font(.callout)
+        .foregroundColor(.white)
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        // touches go on to the picture, except to the buttons
+        .allowsHitTesting(recovery == .stalled)
+    }
+
+    private var message: LocalizedStringKey {
+        switch recovery {
+        case .resuming:
+            return "Resuming the display…"
+        case .reconnecting:
+            return "Reconnecting to the Mac…"
+        case .stalled:
+            return "The display did not come back."
         }
     }
 }

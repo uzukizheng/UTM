@@ -24,9 +24,11 @@ struct RemoteContentView: View {
         Group {
             if remoteClientState.isConnected {
                 if let display = data.appleDisplay {
-                    UTMRemoteAppleDisplayView(display: display) {
+                    UTMRemoteAppleDisplayView(display: display, onReconnect: {
+                        data.reconnectAppleDisplay()
+                    }, onClose: {
                         data.appleDisplay = nil
-                    }
+                    })
                 } else {
                     ContentView()
                         .environmentObject(data as UTMData)
