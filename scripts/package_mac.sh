@@ -17,6 +17,8 @@ if [ $# -lt 3 ]; then
 	echo "  PROFILE_NAME is required if not unsigned, can be the name or UUID"
 	echo "  HELPER_PROFILE_NAME is required if not unsigned, can be the name or UUID"
 	echo "  LAUNCHER_PROFILE_NAME is required if not unsigned, can be the name or UUID"
+	echo "  LOCAL_SIGNING_IDENTITY (environment, unsigned only): sign with this certificate (name or SHA-1) instead of ad-hoc,"
+	echo "          so that a rebuilt app keeps its code identity and the privacy permissions granted to it"
 	exit 1
 fi
 
@@ -36,6 +38,12 @@ HELPER_ENTITLEMENTS="/tmp/helper.$$.entitlements"
 CLI_ENTITLEMENTS="/tmp/cli.$$.entitlements"
 INPUT_COPY="/tmp/UTM.$$.xcarchive"
 PRODUCT_BUNDLE_PREFIX="com.utmapp"
+
+# an ad-hoc signature is identified by the hash of the code, so every rebuild looks like a new app to the system
+SIGNING_IDENTITY="-"
+if [ "$MODE" == "unsigned" ] && [ ! -z "$LOCAL_SIGNING_IDENTITY" ]; then
+	SIGNING_IDENTITY="$LOCAL_SIGNING_IDENTITY"
+fi
 
 cat >"$OPTIONS" <<EOL
 <?xml version="1.0" encoding="UTF-8"?>
@@ -103,16 +111,16 @@ fi
 # so utmctl would be allowed to script an app called "$(PRODUCT_BUNDLE_PREFIX:default=com.utmapp).UTM" and no other
 sed -i '' "s/\$(PRODUCT_BUNDLE_PREFIX:default=com.utmapp)/${PRODUCT_BUNDLE_PREFIX}/g" "$CLI_ENTITLEMENTS"
 
-# ad-hoc sign with the right entitlements
+# sign with the right entitlements (ad-hoc unless a local signing identity is given)
 rm -rf "$INPUT_COPY"
 cp -a "$INPUT" "$INPUT_COPY"
-find "$INPUT_COPY/Products/Applications/UTM.app" -type d -path '*/Frameworks/*.framework' -exec codesign --force --sign - --timestamp=none \{\} \;
+find "$INPUT_COPY/Products/Applications/UTM.app" -type d -path '*/Frameworks/*.framework' -exec codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none \{\} \;
 # nested bundles must be signed before the XPC service that contains them
-codesign --force --sign - --entitlements "$LAUNCHER_ENTITLEMENTS" --timestamp=none --options runtime "$INPUT_COPY/Products/Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMULauncher.app/Contents/MacOS/QEMULauncher"
-codesign --force --sign - --entitlements "$RENDERER_ENTITLEMENTS" --timestamp=none --options runtime "$INPUT_COPY/Products/Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMURenderServer.app/Contents/MacOS/QEMURenderServer"
-codesign --force --sign - --entitlements "$HELPER_ENTITLEMENTS" --timestamp=none --options runtime "$INPUT_COPY/Products/Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMUHelper"
-codesign --force --sign - --entitlements "$CLI_ENTITLEMENTS" --timestamp=none --options runtime "$INPUT_COPY/Products/Applications/UTM.app/Contents/MacOS/utmctl"
-codesign --force --sign - --entitlements "$UTM_ENTITLEMENTS" --timestamp=none --options runtime "$INPUT_COPY/Products/Applications/UTM.app/Contents/MacOS/UTM"
+codesign --force --sign "$SIGNING_IDENTITY" --entitlements "$LAUNCHER_ENTITLEMENTS" --timestamp=none --options runtime "$INPUT_COPY/Products/Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMULauncher.app/Contents/MacOS/QEMULauncher"
+codesign --force --sign "$SIGNING_IDENTITY" --entitlements "$RENDERER_ENTITLEMENTS" --timestamp=none --options runtime "$INPUT_COPY/Products/Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMURenderServer.app/Contents/MacOS/QEMURenderServer"
+codesign --force --sign "$SIGNING_IDENTITY" --entitlements "$HELPER_ENTITLEMENTS" --timestamp=none --options runtime "$INPUT_COPY/Products/Applications/UTM.app/Contents/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMUHelper"
+codesign --force --sign "$SIGNING_IDENTITY" --entitlements "$CLI_ENTITLEMENTS" --timestamp=none --options runtime "$INPUT_COPY/Products/Applications/UTM.app/Contents/MacOS/utmctl"
+codesign --force --sign "$SIGNING_IDENTITY" --entitlements "$UTM_ENTITLEMENTS" --timestamp=none --options runtime "$INPUT_COPY/Products/Applications/UTM.app/Contents/MacOS/UTM"
 
 # re-sign with certificate and profile if requested
 if [ "$MODE" == "unsigned" ]; then
