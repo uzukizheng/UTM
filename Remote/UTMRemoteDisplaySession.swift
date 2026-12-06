@@ -547,7 +547,12 @@ final class UTMRemoteDisplaySession {
             return nil
         }
         do {
-            audio = try UTMRemoteAudioSession(vmID: vmID, peer: peer)
+            // the sound of the machine whose display this is: its own, or else what Virtualization's processes play
+            if let source = try vm?.makeRemoteAudioSource(bitrate: UTMRemoteAudioSession.bitrate) {
+                audio = try UTMRemoteAudioSession(vmID: vmID, peer: peer, source: source)
+            } else {
+                audio = try UTMRemoteAudioSession(vmID: vmID, peer: peer)
+            }
             return nil
         } catch {
             logger.debug("remote sound of \(vmID) is unavailable: \(error.localizedDescription)")

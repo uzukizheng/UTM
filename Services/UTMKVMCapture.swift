@@ -59,6 +59,13 @@ final class UTMKVMCapture: NSObject {
 
     private let videoOutput = AVCaptureVideoDataOutput()
     private let videoQueue = DispatchQueue(label: "UTM KVM video", qos: .userInteractive)
+    private let soundOutput = AVCaptureAudioDataOutput()
+    private let soundQueue = DispatchQueue(label: "UTM KVM sound", qos: .userInteractive)
+    /// Plays the computer's sound on the Mac, if the device has sound.
+    private var soundPreview: AVCaptureAudioPreviewOutput?
+
+    /// Sample rate and channels of the computer's sound, if the device has sound.
+    private(set) var soundFormat: (sampleRate: Double, channels: Int)?
     private let activeFormat: AVCaptureDevice.Format
     private let activeFrameDuration: CMTime
     private var observers: [NSObjectProtocol] = []
@@ -68,6 +75,7 @@ final class UTMKVMCapture: NSObject {
     private static let comparisonTime: UInt64 = 2_000_000_000
 
     /// Guarded by `frameLock`
+    private var _soundHandler: (@Sendable (CMSampleBuffer) -> Void)?
     private var _frameHandler: (@Sendable (CMSampleBuffer) -> Void)?
     private var _lastImageBuffer: CVImageBuffer?
     private var _generation: UInt64 = 0
@@ -90,6 +98,24 @@ final class UTMKVMCapture: NSObject {
             frameLock.lock()
             _frameHandler = newValue
             frameLock.unlock()
+        }
+    }
+
+    /// Called on an arbitrary thread with the computer's sound while set, which the Mac stops playing meanwhile.
+    var soundHandler: (@Sendable (CMSampleBuffer) -> Void)? {
+        get {
+            frameLock.lock()
+            defer {
+                frameLock.unlock()
+            }
+            return _soundHandler
+        }
+
+        set {
+            frameLock.lock()
+            _soundHandler = newValue
+            frameLock.unlock()
+            soundPreview?.volume = newValue == nil ? 1 : 0
         }
     }
 
@@ -157,6 +183,16 @@ final class UTMKVMCapture: NSObject {
             }
             session.addInput(audioInput)
             session.addOutput(audioOutput)
+            soundPreview = audioOutput
+            // also handed out for a remote display, in the device's own format
+            soundOutput.setSampleBufferDelegate(self, queue: soundQueue)
+            if session.canAddOutput(soundOutput) {
+                session.addOutput(soundOutput)
+                if let stream = CMAudioFormatDescriptionGetStreamBasicDescription(audioDevice.activeFormat.formatDescription)?.pointee,
+                   stream.mSampleRate > 0, stream.mChannelsPerFrame > 0 {
+                    soundFormat = (stream.mSampleRate, Int(stream.mChannelsPerFrame))
+                }
+            }
         } catch {
             logger.debug("Cannot open KVM audio input \(audioDevice.localizedName): \(error.localizedDescription)")
         }
@@ -199,6 +235,8 @@ final class UTMKVMCapture: NSObject {
         onDisconnect = nil
         frameHandler = nil
         videoOutput.setSampleBufferDelegate(nil, queue: nil)
+        soundHandler = nil
+        soundOutput.setSampleBufferDelegate(nil, queue: nil)
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -255,8 +293,12 @@ final class UTMKVMCapture: NSObject {
     }
 }
 
-extension UTMKVMCapture: AVCaptureVideoDataOutputSampleBufferDelegate {
+extension UTMKVMCapture: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === soundOutput {
+            soundHandler?(sampleBuffer)
+            return
+        }
         let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
         frameLock.lock()
         let previous = _lastImageBuffer

@@ -14,6 +14,7 @@
 // limitations under the License.
 //
 
+import AVFoundation
 import Carbon.HIToolbox
 import SwiftUI
 import ViewInspector
@@ -855,5 +856,116 @@ final class UTMKVMRemoteDisplayTests: XCTestCase {
             UTMRegistry.shared.remove(entry: qemu.registryEntry)
         }
         XCTAssertFalse(qemu is any UTMRemoteDisplayableVirtualMachine, "a QEMU VM is reached through SPICE")
+    }
+}
+
+/// The sound of a KVM for UTM Remote: the sound of the machine the client shows, and no other.
+final class UTMKVMRemoteAudioTests: XCTestCase {
+    /// A buffer of the device's sound: interleaved 32-bit float, as a capture device may give it.
+    private func soundBuffer(frames: Int, frequency: Double, sampleRate: Double = 48000, channels: Int = 2, start: Int) throws -> CMSampleBuffer {
+        var stream = AudioStreamBasicDescription(mSampleRate: sampleRate,
+                                                 mFormatID: kAudioFormatLinearPCM,
+                                                 mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                                                 mBytesPerPacket: UInt32(4 * channels),
+                                                 mFramesPerPacket: 1,
+                                                 mBytesPerFrame: UInt32(4 * channels),
+                                                 mChannelsPerFrame: UInt32(channels),
+                                                 mBitsPerChannel: 32,
+                                                 mReserved: 0)
+        var format: CMAudioFormatDescription?
+        XCTAssertEqual(CMAudioFormatDescriptionCreate(allocator: nil, asbd: &stream, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &format), noErr)
+        var samples = [Float](repeating: 0, count: frames * channels)
+        for frame in 0..<frames {
+            let value = Float(0.25 * sin(2 * Double.pi * frequency * Double(start + frame) / sampleRate))
+            for channel in 0..<channels {
+                samples[frame * channels + channel] = value
+            }
+        }
+        let length = samples.count * MemoryLayout<Float>.size
+        var block: CMBlockBuffer?
+        XCTAssertEqual(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: length, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: length, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block), noErr)
+        _ = samples.withUnsafeBytes { bytes in
+            CMBlockBufferReplaceDataBytes(with: bytes.baseAddress!, blockBuffer: block!, offsetIntoDestination: 0, dataLength: length)
+        }
+        var sample: CMSampleBuffer?
+        XCTAssertEqual(CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block!, formatDescription: format!, sampleCount: frames, presentationTimeStamp: CMTime(value: CMTimeValue(start), timescale: CMTimeScale(sampleRate)), packetDescriptions: nil, sampleBufferOut: &sample), noErr)
+        return try XCTUnwrap(sample)
+    }
+
+    func testSoundIsEncodedAsAACAndTheMacIsGivenItBack() throws {
+        var handler: (@Sendable (CMSampleBuffer) -> Void)?
+        var handlerChanges: [Bool] = []
+        let audio = try UTMKVMRemoteAudio(sampleRate: 48000, channels: 2, bitrate: 128_000) { newHandler in
+            handler = newHandler
+            handlerChanges.append(newHandler != nil)
+        }
+        XCTAssertEqual(audio.sampleRate, 48000)
+        XCTAssertEqual(audio.channels, 2)
+        var packets: [Data] = []
+        var magicCookie = Data()
+        audio.onPackets = { newPackets, cookie in
+            packets += newPackets
+            magicCookie = cookie
+        }
+        try audio.start()
+        let feed = try XCTUnwrap(handler, "the KVM's sound is taken while sent")
+        for index in 0..<20 {
+            feed(try soundBuffer(frames: 1024, frequency: 440, start: index * 1024))
+        }
+        XCTAssertGreaterThanOrEqual(packets.count, 15, "about one AAC packet per 1024 frames")
+        XCTAssertFalse(magicCookie.isEmpty)
+        // a second of silence: half of it is sent, the rest is not
+        let sent = packets.count
+        for index in 20..<67 {
+            feed(try soundBuffer(frames: 1024, frequency: 0, start: index * 1024))
+        }
+        let skipped = try XCTUnwrap(audio.diagnostics["framesSkippedAsSilent"] as? Int)
+        XCTAssertGreaterThan(skipped, 20_000)
+        XCTAssertLessThan(packets.count - sent, 40)
+        audio.stop()
+        XCTAssertEqual(handlerChanges, [true, false], "stopping gives the Mac the sound back")
+    }
+
+    func testSoundOfAnotherRateIsConvertedForAAC() throws {
+        let audio = try UTMKVMRemoteAudio(sampleRate: 96000, channels: 6, bitrate: 128_000) { _ in }
+        XCTAssertEqual(audio.sampleRate, 48000)
+        XCTAssertEqual(audio.channels, 2)
+        let mono = try UTMKVMRemoteAudio(sampleRate: 44100, channels: 1, bitrate: 128_000) { _ in }
+        XCTAssertEqual(mono.sampleRate, 44100)
+        XCTAssertEqual(mono.channels, 1)
+    }
+
+    @MainActor
+    func testStoppedKVMHasNoSoundToSend() throws {
+        let package = FileManager.default.temporaryDirectory.appendingPathComponent("UTMKVMRemoteAudioTests-\(UUID().uuidString).utm", isDirectory: true)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: package)
+        }
+        let vm = try UTMKVMVirtualMachine(packageUrl: package, configuration: UTMKVMConfiguration())
+        defer {
+            UTMRegistry.shared.remove(entry: vm.registryEntry)
+        }
+        let displayable: any UTMRemoteDisplayableVirtualMachine = vm
+        XCTAssertThrowsError(try displayable.makeRemoteAudioSource(bitrate: 128_000)) { error in
+            guard case UTMKVMVirtualMachineError.soundUnavailable = error else {
+                return XCTFail("\(error)")
+            }
+        }
+    }
+
+    @MainActor
+    func testAppleVMSoundStaysWithVirtualization() throws {
+        let package = FileManager.default.temporaryDirectory.appendingPathComponent("UTMKVMRemoteAudioTests-\(UUID().uuidString).utm", isDirectory: true)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: package)
+        }
+        let vm = try UTMAppleVirtualMachine(packageUrl: package, configuration: UTMAppleConfiguration())
+        defer {
+            UTMRegistry.shared.remove(entry: vm.registryEntry)
+        }
+        let displayable: any UTMRemoteDisplayableVirtualMachine = vm
+        XCTAssertNil(try displayable.makeRemoteAudioSource(bitrate: 128_000), "an Apple VM's sound is recorded from Virtualization's processes")
     }
 }

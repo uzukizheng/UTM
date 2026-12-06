@@ -1532,6 +1532,14 @@ protocol UTMAppleRemoteDisplayProvider: UTMAppleInputProvider {
 protocol UTMRemoteDisplayableVirtualMachine: UTMVirtualMachine {
     /// Gives the display's frames and takes a client's input, or nil while there is no display.
     @MainActor var remoteDisplayProvider: UTMAppleRemoteDisplayProvider? { get }
+    /// The machine's own sound for its remote display, or nil when Virtualization's processes play it.
+    @MainActor func makeRemoteAudioSource(bitrate: Int) throws -> UTMRemoteAudioSource?
+}
+
+extension UTMRemoteDisplayableVirtualMachine {
+    @MainActor func makeRemoteAudioSource(bitrate: Int) throws -> UTMRemoteAudioSource? {
+        nil
+    }
 }
 
 extension UTMAppleVirtualMachine: UTMRemoteDisplayableVirtualMachine {

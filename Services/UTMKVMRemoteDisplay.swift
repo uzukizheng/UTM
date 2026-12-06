@@ -97,4 +97,14 @@ extension UTMKVMVirtualMachine: UTMRemoteDisplayableVirtualMachine {
     @MainActor var remoteDisplayProvider: UTMAppleRemoteDisplayProvider? {
         state == .started ? remoteDisplay : nil
     }
+
+    /// The computer's sound from the KVM's audio input, so that a client hears the machine it shows.
+    @MainActor func makeRemoteAudioSource(bitrate: Int) throws -> UTMRemoteAudioSource? {
+        guard let capture = capture, let format = capture.soundFormat else {
+            throw UTMKVMVirtualMachineError.soundUnavailable
+        }
+        return try UTMKVMRemoteAudio(sampleRate: format.sampleRate, channels: format.channels, bitrate: bitrate) { [weak capture] handler in
+            capture?.soundHandler = handler
+        }
+    }
 }

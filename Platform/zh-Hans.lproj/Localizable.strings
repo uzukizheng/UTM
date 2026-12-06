@@ -153,6 +153,9 @@ VMDisplayQemuTerminalWindowController */
 /* VMDisplayKVMWindowController */
 "Stops showing and controlling the computer, which keeps running." = "停止显示和控制这台电脑，电脑本身会继续运行。";
 
+/* UTMKVMVirtualMachine */
+"The KVM has no sound: its video capture device has no audio input of the same name, or Play sound is off in its settings." = "KVM 没有声音：它的视频采集设备没有同名的音频输入，或设置里关闭了“播放声音”。";
+
 /* UTMKVMSerialPort */
 "The serial port %@ is in use by another app." = "串口 %@ 正被其他应用使用。";
 

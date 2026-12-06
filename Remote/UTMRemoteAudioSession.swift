@@ -39,6 +39,18 @@ enum UTMRemoteAudioError: LocalizedError {
     }
 }
 
+/// Where the sound of a remote display comes from, already encoded as AAC.
+protocol UTMRemoteAudioSource: AnyObject {
+    /// Called on the source's own queue with encoded packets and the encoder's magic cookie.
+    var onPackets: (([Data], Data) -> Void)? { get set }
+    var sampleRate: Double { get }
+    var channels: Int { get }
+    /// What the source has done so far, for the display's diagnostics.
+    var diagnostics: [String: Any] { get }
+    func start() throws
+    func stop()
+}
+
 /// Streams the sound of an open display to its UTM Remote client.
 ///
 /// Virtualization plays a virtual machine's sound on the Mac from its own process, so the sound is
@@ -53,7 +65,7 @@ final class UTMRemoteAudioSession {
     private static let packetsPerMessage = 2
     /// Messages that may wait for their reply before sound is dropped: about half a second.
     private static let maximumUnacknowledged = 12
-    private static let bitrate = 128_000
+    static let bitrate = 128_000
 
     private let vmID: UUID
     private let peer: Peer<UTMRemoteMessageServer>
@@ -65,26 +77,31 @@ final class UTMRemoteAudioSession {
     private var failure: String?
     private var captureDiagnostics: (() -> [String: Any])?
 
-    init(vmID: UUID, peer: Peer<UTMRemoteMessageServer>) throws {
-        self.vmID = vmID
-        self.peer = peer
+    /// Sends the sound Virtualization's processes play, which is where Apple VMs play theirs.
+    convenience init(vmID: UUID, peer: Peer<UTMRemoteMessageServer>) throws {
         guard #available(macOS 14.2, *) else {
             throw UTMRemoteAudioError.unsupportedSystem
         }
-        let capture = try UTMRemoteAudioCapture(bitrate: Self.bitrate)
-        let sampleRate = capture.sampleRate
-        let channels = capture.channels
-        capture.onPackets = { [weak self] packets, magicCookie in
+        try self.init(vmID: vmID, peer: peer, source: try UTMRemoteAudioCapture(bitrate: Self.bitrate))
+    }
+
+    /// Sends the sound of a source.
+    init(vmID: UUID, peer: Peer<UTMRemoteMessageServer>, source: UTMRemoteAudioSource) throws {
+        self.vmID = vmID
+        self.peer = peer
+        let sampleRate = source.sampleRate
+        let channels = source.channels
+        source.onPackets = { [weak self] packets, magicCookie in
             Task { @MainActor in
                 self?.enqueue(packets, sampleRate: sampleRate, channels: channels, magicCookie: magicCookie)
             }
         }
-        try capture.start()
+        try source.start()
         stopCapture = {
-            capture.stop()
+            source.stop()
         }
         captureDiagnostics = {
-            capture.diagnostics
+            source.diagnostics
         }
         logger.debug("remote sound of \(vmID): AAC at \(sampleRate) Hz, \(channels) channels")
     }
@@ -140,7 +157,7 @@ final class UTMRemoteAudioSession {
 /// Records the sound Virtualization's processes play, which is where virtual machines play theirs,
 /// and encodes it as AAC. Several Apple virtual machines running at once are recorded together.
 @available(macOS 14.2, *)
-private final class UTMRemoteAudioCapture {
+private final class UTMRemoteAudioCapture: UTMRemoteAudioSource {
     private static let virtualMachineBundleID = "com.apple.Virtualization.VirtualMachine"
 
     /// Called on the capture's queue with encoded packets and the encoder's magic cookie.

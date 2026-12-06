@@ -351,6 +351,7 @@ enum UTMKVMVirtualMachineError: Error {
     case cameraAccessDenied
     case videoDeviceNotFound(String)
     case serialPortNotFound(String)
+    case soundUnavailable
 }
 
 extension UTMKVMVirtualMachineError: LocalizedError {
@@ -368,6 +369,8 @@ extension UTMKVMVirtualMachineError: LocalizedError {
             return String.localizedStringWithFormat(NSLocalizedString("The video capture device %@ is not connected. Plug in the KVM, or choose its video capture device in the settings.", comment: "UTMKVMVirtualMachine"), name)
         case .serialPortNotFound(let path):
             return String.localizedStringWithFormat(NSLocalizedString("The serial port %@ is not connected. Plug in the KVM, or choose its serial port in the settings.", comment: "UTMKVMVirtualMachine"), path)
+        case .soundUnavailable:
+            return NSLocalizedString("The KVM has no sound: its video capture device has no audio input of the same name, or Play sound is off in its settings.", comment: "UTMKVMVirtualMachine")
         }
     }
 }
