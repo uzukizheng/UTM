@@ -72,6 +72,9 @@ VMDisplayQemuTerminalWindowController */
 /* UTMRemoteAppleDisplay */
 "%lld Mbit/s" = "%lld Mbit/s";
 
+/* UTMRemoteAppleDisplay */
+"Round trip to the Mac" = "到 Mac 的往返时间";
+
 /* UTMRemoteAudioSession */
 "Sound needs macOS 14.2 or later on the Mac." = "声音需要 Mac 运行 macOS 14.2 或更高版本。";
 
@@ -472,6 +475,12 @@ VMDisplayQemuDisplayController */
 
 /* VMDisplayAppleWindowController */
 "Connected to '%@'" = "已连接到“%@”";
+
+/* No comment provided by engineer. */
+"Connecting directly…" = "正在直连…";
+
+/* No comment provided by engineer. */
+"Connecting through the relay…" = "正在经中继连接…";
 
 /* No comment provided by engineer. */
 "Connection" = "连接";
@@ -1059,6 +1068,9 @@ UTMQemuConstants */
 "Linux Settings" = "Linux 设置";
 
 /* No comment provided by engineer. */
+"Loading virtual machines…" = "正在加载虚拟机…";
+
+/* No comment provided by engineer. */
 "Lock drive images when in use" = "在使用时锁定驱动器映像";
 
 /* No comment provided by engineer. */
@@ -1399,6 +1411,12 @@ VMQemuDisplayMetalWindowController */
 /* No comment provided by engineer. */
 "Reclaim" = "回收";
 
+/* No comment provided by engineer. */
+"Reconnect" = "重新连接";
+
+/* No comment provided by engineer. */
+"Reconnecting to the Mac…" = "正在重新连接到 Mac…";
+
 /* UTMQemuConstants */
 "Regular" = "常规";
 
@@ -1446,6 +1464,9 @@ VMQemuDisplayMetalWindowController */
 
 /* VMData */
 "Resuming" = "正在恢复";
+
+/* No comment provided by engineer. */
+"Resuming the display…" = "正在恢复画面…";
 
 /* No comment provided by engineer. */
 "Retina Mode" = "Retina 模式";
@@ -1717,6 +1738,9 @@ VMSnapshotsView */
 
 /* UTMAppleDiskImage */
 "The disk image is incomplete because some of its data could not be read." = "磁盘映像不完整，因为某些数据无法读取。";
+
+/* No comment provided by engineer. */
+"The display did not come back." = "画面未能恢复。";
 
 /* UTMDownloadSupportToolsTaskError */
 "The download of the guest support tools was cancelled." = "客户机支持工具的下载已被取消。";

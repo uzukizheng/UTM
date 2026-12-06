@@ -24,12 +24,17 @@ struct RemoteContentView: View {
         Group {
             if remoteClientState.isConnected {
                 if let display = data.appleDisplay {
-                    UTMRemoteAppleDisplayView(display: display) {
+                    UTMRemoteAppleDisplayView(display: display, onReconnect: {
+                        data.reconnectAppleDisplay()
+                    }, onClose: {
                         data.appleDisplay = nil
-                    }
+                    })
                 } else {
                     ContentView()
                         .environmentObject(data as UTMData)
+                        .overlay(alignment: .bottom) {
+                            RemoteActivityNote(activity: data.remoteActivity)
+                        }
                 }
             } else {
                 UTMRemoteConnectView(remoteClientState: remoteClientState)
@@ -40,6 +45,47 @@ struct RemoteContentView: View {
             if !isConnected {
                 data.appleDisplay = nil
             }
+        }
+    }
+}
+
+/// Says what the list waits for from the Mac, under the spinner that shows it is busy.
+private struct RemoteActivityNote: View {
+    let activity: UTMRemoteData.RemoteActivity?
+    @State private var shownActivity: UTMRemoteData.RemoteActivity?
+
+    var body: some View {
+        Group {
+            if let activity = shownActivity {
+                Text(message(for: activity))
+                    .font(.callout)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 32)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .allowsHitTesting(false)
+        .animation(.easeInOut, value: shownActivity)
+        .task(id: activity) {
+            if activity == .loadingList {
+                // a list that loads at once needs no note
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else {
+                    return
+                }
+            }
+            shownActivity = activity
+        }
+    }
+
+    private func message(for activity: UTMRemoteData.RemoteActivity) -> LocalizedStringKey {
+        switch activity {
+        case .loadingList:
+            return "Loading virtual machines…"
+        case .reconnecting:
+            return "Reconnecting to the Mac…"
         }
     }
 }

@@ -30,6 +30,8 @@ actor UTMRemoteClient {
     private var isWaitingToScanAgain = false
 
     private(set) var server: Remote!
+    /// The server as it was given for the connection in use, password included, to connect to it again.
+    private var connectedServer: State.SavedServer?
 
     nonisolated var fingerprint: [UInt8] {
         keyManager.fingerprint ?? []
@@ -146,17 +148,10 @@ actor UTMRemoteClient {
         try await keyManager.load()
         let errorHandler: Connection.ErrorCallback = { connection, error in
             Task {
-                do {
-                    try await self.local.data.reconnect(to: server)
-                } catch {
-                    // reconnect failed
-                    await self.state.setConnected(false)
-                    await self.state.showErrorAlert(error.localizedDescription)
-                }
+                await self.connectionDidFail(connection.connection)
             }
         }
-        // a server found on the local network is reached directly even if it also has a relay
-        let isRelayed = server.endpoint == nil && server.isRelayed
+        let isRelayed = server.isReachedThroughRelay
         let connection: Connection
         if isRelayed {
             connection = try await connectThroughRelay(server, errorHandler: errorHandler)
@@ -182,7 +177,7 @@ actor UTMRemoteClient {
         }
         try Task.checkCancellation()
         let peer = Peer(connection: connection, localInterface: local)
-        let remote = Remote(peer: peer, host: host, isRelayed: isRelayed)
+        let remote = Remote(peer: peer, connection: connection.connection, host: host, isRelayed: isRelayed)
         let (isAuthenticated, device) = try await remote.handshake(password: server.password)
         if !isAuthenticated {
             if server.password == nil {
@@ -191,7 +186,11 @@ actor UTMRemoteClient {
                 throw ConnectionError.passwordInvalid
             }
         }
+        // a connection made again replaces one that failed, or that stopped answering
+        let previous: Remote? = self.server
         self.server = remote
+        connectedServer = server
+        previous?.close()
         var server = server
         await state.setConnected(true)
         if !server.shouldSavePassword {
@@ -204,6 +203,29 @@ actor UTMRemoteClient {
         server.model = device.model
         await state.save(server: server)
         isSuccessful = true
+    }
+
+    /// Connects to the Mac again, as its connection failed or stopped answering. When that fails too,
+    /// the client is disconnected and says why.
+    /// - Parameter isForced: Starts again even while an attempt is under way, as one can get stuck.
+    func reconnect(isForced: Bool = false) async {
+        guard let server = connectedServer else {
+            return
+        }
+        do {
+            try await local.data.reconnect(to: server, isForced: isForced)
+        } catch {
+            await state.setConnected(false)
+            await state.showErrorAlert(error.localizedDescription)
+        }
+    }
+
+    /// Only a failure of the connection in use matters: one it replaced can still fail later.
+    private func connectionDidFail(_ connection: NWConnection) async {
+        guard let current = server, current.uses(connection) else {
+            return
+        }
+        await reconnect()
     }
 }
 
@@ -268,6 +290,12 @@ extension UTMRemoteClient {
             /// Whether the server can be reached through its relay.
             var isRelayed: Bool {
                 relayAddress?.isEmpty == false && relayToken?.isEmpty == false && !fingerprint.isEmpty
+            }
+
+            /// Whether a connection goes through the relay: a server found on the local network is
+            /// reached directly even if it also has a relay.
+            var isReachedThroughRelay: Bool {
+                endpoint == nil && isRelayed
             }
 
             var isAvailable: Bool {
@@ -487,19 +515,27 @@ extension UTMRemoteClient {
     class Remote {
         typealias M = UTMRemoteMessageServer
         private let peer: Peer<UTMRemoteMessageClient>
+        /// The connection `peer` runs on.
+        private let connection: NWConnection
         let host: String
         /// Connected through a relay, where `host` is the relay and the Mac's other ports are unreachable.
         let isRelayed: Bool
         private(set) var capabilities: UTMCapabilities?
 
-        init(peer: Peer<UTMRemoteMessageClient>, host: String, isRelayed: Bool = false) {
+        init(peer: Peer<UTMRemoteMessageClient>, connection: NWConnection, host: String, isRelayed: Bool = false) {
             self.peer = peer
+            self.connection = connection
             self.host = host
             self.isRelayed = isRelayed
         }
 
         func close() {
             peer.close()
+        }
+
+        /// Whether this runs on `connection`.
+        func uses(_ connection: NWConnection) -> Bool {
+            self.connection === connection
         }
 
         func handshake(password: String?) async throws -> (isAuthenticated: Bool, device: MacDevice) {

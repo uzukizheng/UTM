@@ -266,6 +266,19 @@ private struct ServerConnectView: View {
                 }
             }
         }
+        .overlay(alignment: .bottom) {
+            if isConnecting {
+                Text(server.isReachedThroughRelay ? "Connecting through the relay…" : "Connecting directly…")
+                    .font(.callout)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 32)
+                    .allowsHitTesting(false)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut, value: isConnecting)
         .onAppear {
             // if we have an existing password, assume it should be saved
             if server.password?.isEmpty == false {
