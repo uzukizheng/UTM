@@ -78,6 +78,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// How fast the stream comes in and input goes out.
     let traffic = UTMRemoteTrafficMeter()
     private let audioPlayer = UTMRemoteAudioPlayer()
+    @MainActor private var roundTripTask: Task<Void, Never>?
 
     @MainActor @Published private(set) var size = CGSize.zero
     /// Where the pointer is, from 0 to 1 of the frame from the top left: where this device last put it.
@@ -160,6 +161,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             size = CGSize(width: reply.width, height: reply.height)
             isOpen = true
             traffic.start()
+            startTimingRoundTrips()
             // the first keyframe can arrive before this reply, when the codec was not known yet
             requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
         } catch {
@@ -192,6 +194,33 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             unregister()
             isOpen = false
             closedReason = error.localizedDescription
+        }
+    }
+
+    /// Times a small request to the Mac every two seconds. It goes the whole way, through a relay too,
+    /// and on the connection it waits behind the picture as input does. It follows the connection when
+    /// a new one replaces it.
+    @MainActor
+    private func startTimingRoundTrips() {
+        roundTripTask?.cancel()
+        let traffic = traffic
+        roundTripTask = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                guard let server = self?.server else {
+                    return
+                }
+                let start = DispatchTime.now().uptimeNanoseconds
+                // the lightest request the Mac answers: the virtual machines' IDs
+                if (try? await server.listVirtualMachines()) != nil {
+                    traffic.didMeasureRoundTrip(DispatchTime.now().uptimeNanoseconds - start)
+                    traffic.didSend(UTMRemoteTrafficMeter.framing + 8)
+                    traffic.didReceive(UTMRemoteTrafficMeter.framing + 64)
+                } else {
+                    // no answer: an old round trip would only mislead
+                    traffic.didLoseRoundTrip()
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
         }
     }
 
@@ -245,6 +274,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         isOpen = false
         endRecovery()
         traffic.stop()
+        roundTripTask?.cancel()
         audioPlayer.stop()
         unregister()
         let server = server
@@ -493,6 +523,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             isOpen = false
             endRecovery()
             traffic.stop()
+            roundTripTask?.cancel()
             closedReason = reason
         }
     }
@@ -712,6 +743,7 @@ private final class InputSender: @unchecked Sendable {
     private func drain() async {
         while let event = next() {
             traffic.didSend(Self.size(of: event))
+            let start = DispatchTime.now().uptimeNanoseconds
             do {
                 switch event {
                 case .pointer(let point, let buttons):
@@ -724,6 +756,7 @@ private final class InputSender: @unchecked Sendable {
                 case .text(let text):
                     try await server.sendDisplayText(id: id, text: text)
                 }
+                traffic.didMeasureRoundTrip(DispatchTime.now().uptimeNanoseconds - start)
             } catch {
                 logger.debug("remote display input failed: \(error.localizedDescription)")
             }
@@ -765,7 +798,8 @@ private final class FirstResult<T>: @unchecked Sendable {
     }
 }
 
-/// How fast the stream comes in and input goes out, over each second while the display is open.
+/// How fast the stream comes in and input goes out, over each second while the display is open, and
+/// how long a round trip to the Mac takes.
 final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
     /// A message's framing on the connection: its length, ID, flags and reply token.
     static let framing = 12
@@ -773,10 +807,13 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
     /// Bytes a second, in and out.
     @Published private(set) var received: Double = 0
     @Published private(set) var sent: Double = 0
+    /// The round trip to the Mac in milliseconds: the median of the latest, nil before the first.
+    @Published private(set) var roundTrip: Double?
 
     private let lock = NSLock()
     private var receivedBytes = 0
     private var sentBytes = 0
+    private var roundTrips: [UInt64] = []
     private var timer: Timer?
 
     func didReceive(_ bytes: Int) {
@@ -788,6 +825,21 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
     func didSend(_ bytes: Int) {
         lock.lock()
         sentBytes += bytes
+        lock.unlock()
+    }
+
+    func didLoseRoundTrip() {
+        lock.lock()
+        roundTrips.removeAll()
+        lock.unlock()
+    }
+
+    func didMeasureRoundTrip(_ nanoseconds: UInt64) {
+        lock.lock()
+        roundTrips.append(nanoseconds)
+        if roundTrips.count > 7 {
+            roundTrips.removeFirst(roundTrips.count - 7)
+        }
         lock.unlock()
     }
 
@@ -807,6 +859,10 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
         timer = nil
         received = 0
         sent = 0
+        roundTrip = nil
+        lock.lock()
+        roundTrips.removeAll()
+        lock.unlock()
     }
 
     private func sample() {
@@ -815,9 +871,16 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
         let bytesOut = sentBytes
         receivedBytes = 0
         sentBytes = 0
+        let latest = roundTrips.sorted()
         lock.unlock()
         received = Double(bytesIn)
         sent = Double(bytesOut)
+        roundTrip = latest.isEmpty ? nil : Double(latest[latest.count / 2]) / 1_000_000
+    }
+
+    /// Green for a quick round trip, yellow for a slow one, red for one that lags.
+    static func color(ofRoundTrip milliseconds: Double) -> Color {
+        milliseconds < 50 ? .green : milliseconds < 150 ? .yellow : .red
     }
 
     /// A rate for the status strip, such as 146 KB/s.
@@ -1351,6 +1414,18 @@ private struct UTMRemoteStatusBar: View {
                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                 .lineLimit(1)
                 .padding(.leading, 4)
+            if let roundTrip = traffic.roundTrip {
+                HStack(spacing: 2) {
+                    Image(systemName: "stopwatch")
+                    Text(verbatim: "\(Int(roundTrip.rounded())) ms")
+                }
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundColor(UTMRemoteTrafficMeter.color(ofRoundTrip: roundTrip))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text("Round trip to the Mac"))
+                .accessibilityValue(Text(verbatim: "\(Int(roundTrip.rounded())) ms"))
+                .padding(.leading, 4)
+            }
             Spacer(minLength: 16)
             if let percent = status.batteryPercent {
                 Text(verbatim: "\(percent)%")

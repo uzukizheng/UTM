@@ -69,6 +69,9 @@ VMDisplayQemuTerminalWindowController */
 /* UTMRemoteAppleDisplay */
 "%lld Mbit/s" = "%lld Mbit/s";
 
+/* UTMRemoteAppleDisplay */
+"Round trip to the Mac" = "到 Mac 的往返时间";
+
 /* UTMRemoteAudioSession */
 "Sound needs macOS 14.2 or later on the Mac." = "声音需要 Mac 运行 macOS 14.2 或更高版本。";
 
