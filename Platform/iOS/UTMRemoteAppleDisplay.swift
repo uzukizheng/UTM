@@ -55,6 +55,8 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     let layer = AVSampleBufferDisplayLayer()
     private let server: UTMRemoteClient.Remote
     private let input: InputSender
+    /// How fast the stream comes in and input goes out.
+    let traffic = UTMRemoteTrafficMeter()
 
     @MainActor @Published private(set) var size = CGSize.zero
     /// Where the pointer is, from 0 to 1 of the frame from the top left: where this device last put it.
@@ -87,7 +89,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         self.id = id
         self.name = name
         self.server = server
-        self.input = InputSender(id: id, server: server)
+        self.input = InputSender(id: id, server: server, traffic: traffic)
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = UIColor.black.cgColor
     }
@@ -104,6 +106,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             }
             size = CGSize(width: reply.width, height: reply.height)
             isOpen = true
+            traffic.start()
             // the first keyframe can arrive before this reply, when the codec was not known yet
             requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
         } catch {
@@ -156,6 +159,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             return
         }
         isOpen = false
+        traffic.stop()
         unregister()
         let server = server
         let id = id
@@ -181,6 +185,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     // MARK: - From the Mac
 
     func receive(_ frame: Frame) {
+        // the frame's fixed layout and its framing in; the empty reply that acknowledges it out
+        traffic.didReceive(frame.data.count + frame.parameterSets.reduce(0) { $0 + $1.count + 2 } + 35 + UTMRemoteTrafficMeter.framing)
+        traffic.didSend(UTMRemoteTrafficMeter.framing)
         queue.async {
             self.reorder(frame)
         }
@@ -203,6 +210,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         unregister()
         Task { @MainActor in
             isOpen = false
+            traffic.stop()
             closedReason = reason
         }
     }
@@ -370,14 +378,16 @@ private final class InputSender: @unchecked Sendable {
 
     private let id: UUID
     private let server: UTMRemoteClient.Remote
+    private let traffic: UTMRemoteTrafficMeter
     private let lock = NSLock()
     private var queued: [Event] = []
     private var isSending = false
     private var sequence: UInt32 = 0
 
-    init(id: UUID, server: UTMRemoteClient.Remote) {
+    init(id: UUID, server: UTMRemoteClient.Remote, traffic: UTMRemoteTrafficMeter) {
         self.id = id
         self.server = server
+        self.traffic = traffic
     }
 
     func send(_ event: Event) {
@@ -413,6 +423,7 @@ private final class InputSender: @unchecked Sendable {
 
     private func drain() async {
         while let event = next() {
+            traffic.didSend(Self.size(of: event))
             do {
                 switch event {
                 case .pointer(let point, let buttons):
@@ -428,6 +439,90 @@ private final class InputSender: @unchecked Sendable {
             } catch {
                 logger.debug("remote display input failed: \(error.localizedDescription)")
             }
+        }
+    }
+
+    /// About how many bytes an event takes on the way out: its fields, the display's ID and framing.
+    private static func size(of event: Event) -> Int {
+        let fields: Int
+        switch event {
+        case .pointer:
+            fields = 4 + 8 + 8 + 8
+        case .scroll:
+            fields = 8 + 8 + 1
+        case .key:
+            fields = 8 + 1
+        case .text(let text):
+            fields = 8 + text.utf8.count
+        }
+        return 16 + fields + UTMRemoteTrafficMeter.framing
+    }
+}
+
+/// How fast the stream comes in and input goes out, over each second while the display is open.
+final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
+    /// A message's framing on the connection: its length, ID, flags and reply token.
+    static let framing = 12
+
+    /// Bytes a second, in and out.
+    @Published private(set) var received: Double = 0
+    @Published private(set) var sent: Double = 0
+
+    private let lock = NSLock()
+    private var receivedBytes = 0
+    private var sentBytes = 0
+    private var timer: Timer?
+
+    func didReceive(_ bytes: Int) {
+        lock.lock()
+        receivedBytes += bytes
+        lock.unlock()
+    }
+
+    func didSend(_ bytes: Int) {
+        lock.lock()
+        sentBytes += bytes
+        lock.unlock()
+    }
+
+    @MainActor
+    func start() {
+        guard timer == nil else {
+            return
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.sample()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        received = 0
+        sent = 0
+    }
+
+    private func sample() {
+        lock.lock()
+        let bytesIn = receivedBytes
+        let bytesOut = sentBytes
+        receivedBytes = 0
+        sentBytes = 0
+        lock.unlock()
+        received = Double(bytesIn)
+        sent = Double(bytesOut)
+    }
+
+    /// A rate for the status strip, such as 146 KB/s.
+    static func format(_ bytesPerSecond: Double) -> String {
+        switch bytesPerSecond {
+        case ..<1000:
+            return "\(Int(bytesPerSecond)) B/s"
+        case ..<1_000_000:
+            return "\(Int((bytesPerSecond / 1000).rounded())) KB/s"
+        default:
+            return String(format: "%.1f MB/s", bytesPerSecond / 1_000_000)
         }
     }
 }
@@ -556,7 +651,7 @@ struct UTMRemoteAppleDisplayView: View {
     private func statusBar(width: CGFloat, height: CGFloat, cornerRadius: CGFloat, isWide: Bool) -> some View {
         let inset = UTMRemoteMacBookLayout.cornerInset(radius: cornerRadius, atHeight: height / 2) + 10
         return VStack(alignment: .trailing, spacing: 0) {
-            UTMRemoteStatusBar(status: deviceStatus, isRelayed: display.isRelayed, isExpanded: $isToolbarExpanded)
+            UTMRemoteStatusBar(status: deviceStatus, traffic: display.traffic, isRelayed: display.isRelayed, isExpanded: $isToolbarExpanded)
                 .padding(.horizontal, inset)
                 .frame(width: width, height: height)
             if isToolbarExpanded {
@@ -844,6 +939,7 @@ private final class UTMRemoteDeviceStatus: ObservableObject {
 /// battery on the other, and a button that opens or hides the display's buttons.
 private struct UTMRemoteStatusBar: View {
     @ObservedObject var status: UTMRemoteDeviceStatus
+    @ObservedObject var traffic: UTMRemoteTrafficMeter
     let isRelayed: Bool
     @Binding var isExpanded: Bool
 
@@ -852,6 +948,10 @@ private struct UTMRemoteStatusBar: View {
             link
             Image(systemName: isRelayed ? "cloud" : "link")
                 .accessibilityLabel(isRelayed ? Text("Through the relay") : Text("Direct connection"))
+            Text(verbatim: "↓ \(UTMRemoteTrafficMeter.format(traffic.received))  ↑ \(UTMRemoteTrafficMeter.format(traffic.sent))")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .lineLimit(1)
+                .padding(.leading, 4)
             Spacer(minLength: 16)
             if let percent = status.batteryPercent {
                 Text(verbatim: "\(percent)%")
