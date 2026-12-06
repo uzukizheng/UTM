@@ -84,6 +84,9 @@ VMDisplayQemuTerminalWindowController */
 /* UTMRemoteAudioSession */
 "The virtual machine's sound is in a format UTM cannot send." = "UTM 无法发送这种格式的虚拟机声音。";
 
+/* UTMRemoteAppleDisplay */
+"Touch Screen" = "触摸屏模式";
+
 /* UTMRemoteAudioSession */
 "UTM could not record the virtual machine's sound (error %d). Allow UTM to record system audio in System Settings, Privacy & Security." = "UTM 无法录制虚拟机的声音（错误 %d）。请在“系统设置”的“隐私与安全性”中允许 UTM 录制系统音频。";
 

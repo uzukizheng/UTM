@@ -700,6 +700,10 @@ private final class InputSender: @unchecked Sendable {
     private let traffic: UTMRemoteTrafficMeter
     private let lock = NSLock()
     private var queued: [Event] = []
+    /// The buttons of the latest pointer event, and those held before it. A move may replace a move
+    /// still waiting, but not one that presses or releases a button: the press would move with it.
+    private var buttons = 0
+    private var buttonsBefore = 0
     private var isSending = false
     private var sequence: UInt32 = 0
 
@@ -712,9 +716,13 @@ private final class InputSender: @unchecked Sendable {
     func send(_ event: Event) {
         lock.lock()
         // a move replaces a move still waiting with the same buttons
-        if case .pointer(_, let buttons) = event, case .pointer(_, let lastButtons) = queued.last, buttons == lastButtons {
+        if case .pointer(_, let buttons) = event, case .pointer = queued.last, buttons == self.buttons, buttons == buttonsBefore {
             queued[queued.count - 1] = event
         } else {
+            if case .pointer(_, let buttons) = event {
+                buttonsBefore = self.buttons
+                self.buttons = buttons
+            }
             queued.append(event)
         }
         let isStarting = !isSending
@@ -900,7 +908,9 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
 
 /// The display. On a screen taller than wide, the picture sits above a Mac keyboard and trackpad, as
 /// on a MacBook; on a wider one the picture fills it, and the keyboard floats over it. On the picture,
-/// a tap clicks there, two fingers tap for a right click, a long press drags and two fingers scroll.
+/// a tap clicks there, two fingers tap for a right click and scroll, and, as on a touch screen, a finger
+/// drags and a long press right-clicks; with Touch Screen off, a finger moves the pointer and a long
+/// press drags.
 struct UTMRemoteAppleDisplayView: View {
     @ObservedObject var display: UTMRemoteAppleDisplay
     /// Called when the user asks to connect again, as the picture did not come back by itself.
@@ -913,6 +923,7 @@ struct UTMRemoteAppleDisplayView: View {
     @AppStorage(UTMRemoteAppleDisplay.frameRateKey) private var frameRate = 60
     @AppStorage(UTMRemoteAppleDisplay.bitrateKey) private var bitrate = 0
     @AppStorage("RemoteDisplayAudio") private var isAudioEnabled = true
+    @AppStorage("RemoteDisplayTouchScreen") private var isTouchScreen = true
     @State private var isDeckShown = true
     @State private var isFloatingKeyboardShown = false
     @State private var floatingKeyboardOffset = CGSize.zero
@@ -1027,7 +1038,7 @@ struct UTMRemoteAppleDisplayView: View {
 
     /// The picture, and while it comes back, the last one shown before, with a note that says why.
     private func remoteScreen(showsCursor: Bool) -> some View {
-        DisplayRepresentable(display: display, showsCursor: showsCursor)
+        DisplayRepresentable(display: display, showsCursor: showsCursor, isTouchScreen: isTouchScreen)
             .overlay {
                 if let recovery = display.recovery {
                     ZStack {
@@ -1115,6 +1126,9 @@ struct UTMRemoteAppleDisplayView: View {
                 }
             } label: {
                 Label("Keyboard Color", systemImage: "paintpalette")
+            }
+            Toggle(isOn: $isTouchScreen) {
+                Label("Touch Screen", systemImage: "hand.point.up.left")
             }
             Toggle(isOn: $isAudioEnabled) {
                 Label("Sound", systemImage: "speaker.wave.2")
@@ -1471,6 +1485,7 @@ private struct DisplayRepresentable: UIViewRepresentable {
     let display: UTMRemoteAppleDisplay
     /// Whether to draw the pointer: a trackpad moves it without touching the picture.
     let showsCursor: Bool
+    let isTouchScreen: Bool
 
     func makeUIView(context: Context) -> RemoteAppleDisplayUIView {
         RemoteAppleDisplayUIView(display: display)
@@ -1479,12 +1494,16 @@ private struct DisplayRepresentable: UIViewRepresentable {
     func updateUIView(_ view: RemoteAppleDisplayUIView, context: Context) {
         view.videoSize = display.size
         view.showsCursor = showsCursor
+        view.isTouchScreen = isTouchScreen
     }
 }
 
 private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
     private let display: UTMRemoteAppleDisplay
     private var dragButtons = 0
+    /// As on a touch screen, a finger drags and holding it right-clicks. Otherwise a finger moves the
+    /// pointer, and holding it first makes it drag.
+    var isTouchScreen = true
     var videoSize = CGSize.zero {
         didSet {
             updateCursor()
@@ -1599,6 +1618,12 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
 
     @objc private func pressed(_ recognizer: UILongPressGestureRecognizer) {
         let point = framePoint(recognizer.location(in: self))
+        if isTouchScreen {
+            if recognizer.state == .began {
+                display.click(at: point, button: 2)
+            }
+            return
+        }
         switch recognizer.state {
         case .began:
             dragButtons = 1
@@ -1612,7 +1637,26 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
     }
 
     @objc private func panned(_ recognizer: UIPanGestureRecognizer) {
-        display.movePointer(to: framePoint(recognizer.location(in: self)), buttons: 0)
+        let location = recognizer.location(in: self)
+        guard isTouchScreen else {
+            display.movePointer(to: framePoint(location), buttons: 0)
+            return
+        }
+        switch recognizer.state {
+        case .began:
+            // the drag starts where the finger came down, before it moved far enough to count as one
+            let translation = recognizer.translation(in: self)
+            let start = framePoint(CGPoint(x: location.x - translation.x, y: location.y - translation.y))
+            dragButtons = 1
+            display.movePointer(to: start, buttons: 0)
+            display.movePointer(to: start, buttons: 1)
+            display.movePointer(to: framePoint(location), buttons: 1)
+        case .changed:
+            display.movePointer(to: framePoint(location), buttons: 1)
+        default:
+            dragButtons = 0
+            display.movePointer(to: framePoint(location), buttons: 0)
+        }
     }
 
     @objc private func scrolled(_ recognizer: UIPanGestureRecognizer) {
