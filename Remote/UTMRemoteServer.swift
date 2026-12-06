@@ -930,7 +930,9 @@ extension UTMRemoteServer {
                                                        isShortcut: vm.isShortcut,
                                                        isSuspended: vm.registryEntry?.isSuspended ?? false,
                                                        isTakeoverAllowed: isTakeoverAllowed,
-                                                       backend: vm.wrapped is UTMQemuVirtualMachine ? .qemu : vm.wrapped is UTMAppleVirtualMachine ? .apple : .unknown,
+                                                       // a computer behind a USB KVM is reached as an Apple VM is, through its
+                                                       // streamed display, which clients offer only for that backend
+                                                       backend: vm.wrapped is UTMQemuVirtualMachine ? .qemu : vm.wrapped is any UTMRemoteDisplayableVirtualMachine ? .apple : .unknown,
                                                        state: vm.wrapped?.state ?? .stopped,
                                                        mountedDrives: mountedDrives)
                 }
@@ -1121,7 +1123,7 @@ extension UTMRemoteServer {
 
         @MainActor
         fileprivate func openDisplay(of vm: VMData, request: UTMRemoteMessageServer.OpenDisplay.Request) throws -> UTMRemoteMessageServer.OpenDisplay.Reply {
-            guard let wrapped = vm.wrapped as? UTMAppleVirtualMachine else {
+            guard let wrapped = vm.wrapped as? any UTMRemoteDisplayableVirtualMachine else {
                 throw UTMRemoteDisplayError.notAppleVirtualMachine
             }
             closeDisplay(of: vm.id)

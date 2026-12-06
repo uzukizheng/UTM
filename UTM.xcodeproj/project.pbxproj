@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		2348D621B372C16EC884F52F /* UTMKVMRemoteDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DDAAC0B3EA5733A8FF3BDB1 /* UTMKVMRemoteDisplay.swift */; };
 		75E9440F21111942C236D92D /* UTMKVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 280FAFB17047F83399BF1F5A /* UTMKVMTests.swift */; };
 		B0E00A3CD50BBE0261071F7D /* VMWizardKVMView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDA022925D0BFC97FF97CCA2 /* VMWizardKVMView.swift */; };
 		7A9F1B11A75C8D90F1F9D673 /* VMConfigKVMDevicesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F031449F403CD21F55531C5 /* VMConfigKVMDevicesView.swift */; };
@@ -2325,6 +2326,7 @@
 		CE88A15F2E24B2B400EAA28E /* UTMInputIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMInputIntent.swift; sourceTree = "<group>"; };
 		CE88A1632E24E4C000EAA28E /* VMKeyboardMap.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VMKeyboardMap.h; sourceTree = "<group>"; };
 		CE88A1642E24E4C000EAA28E /* VMKeyboardMap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = VMKeyboardMap.m; sourceTree = "<group>"; };
+		2DDAAC0B3EA5733A8FF3BDB1 /* UTMKVMRemoteDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMRemoteDisplay.swift; sourceTree = "<group>"; };
 		76BF89AED8E24D751E5F62A9 /* UTMKVMVirtualMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMVirtualMachine.swift; sourceTree = "<group>"; };
 		7EA52789B29EDE0F7B3DA05C /* UTMKVMDevice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMDevice.swift; sourceTree = "<group>"; };
 		2C9F28E26F6194AD4D02A7B3 /* UTMKVMCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMCapture.swift; sourceTree = "<group>"; };
@@ -3471,6 +3473,7 @@
 				2C9F28E26F6194AD4D02A7B3 /* UTMKVMCapture.swift */,
 				7EA52789B29EDE0F7B3DA05C /* UTMKVMDevice.swift */,
 				76BF89AED8E24D751E5F62A9 /* UTMKVMVirtualMachine.swift */,
+				2DDAAC0B3EA5733A8FF3BDB1 /* UTMKVMRemoteDisplay.swift */,
 				4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */,
 				841E999728AC817D003C6CB6 /* UTMQemuVirtualMachine.swift */,
 				CEF01DB12B6724A300725A0F /* UTMSpiceVirtualMachine.swift */,
@@ -4881,6 +4884,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				2348D621B372C16EC884F52F /* UTMKVMRemoteDisplay.swift in Sources */,
 				B0E00A3CD50BBE0261071F7D /* VMWizardKVMView.swift in Sources */,
 				7A9F1B11A75C8D90F1F9D673 /* VMConfigKVMDevicesView.swift in Sources */,
 				D2252CFDA6ADBF027740C899 /* VMKVMDisplayView.swift in Sources */,

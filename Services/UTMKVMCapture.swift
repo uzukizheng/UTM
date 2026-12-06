@@ -63,9 +63,17 @@ final class UTMKVMCapture: NSObject {
     private let activeFrameDuration: CMTime
     private var observers: [NSObjectProtocol] = []
 
+    /// After the last picture is asked for a remote display, new frames are compared with the one before
+    /// for this long, to tell a still picture from a changing one.
+    private static let comparisonTime: UInt64 = 2_000_000_000
+
     /// Guarded by `frameLock`
     private var _frameHandler: (@Sendable (CMSampleBuffer) -> Void)?
     private var _lastImageBuffer: CVImageBuffer?
+    private var _generation: UInt64 = 0
+    private var _comparesUntil: UInt64 = 0
+    private var _framesReceived = 0
+    private var _unchangedFrames = 0
     private let frameLock = NSLock()
 
     /// Called on an arbitrary thread with every picture.
@@ -209,6 +217,31 @@ final class UTMKVMCapture: NSObject {
         onDisconnect(error)
     }
 
+    /// The last picture and a number that changes whenever the picture does, for a remote display.
+    func latestPicture() -> (buffer: CVPixelBuffer, generation: UInt64)? {
+        frameLock.lock()
+        defer {
+            frameLock.unlock()
+        }
+        _comparesUntil = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + Self.comparisonTime
+        guard let imageBuffer = _lastImageBuffer else {
+            return nil
+        }
+        return (imageBuffer, _generation)
+    }
+
+    /// What the capture has received, for diagnosing a remote display.
+    func diagnostics() -> [String: Any] {
+        frameLock.lock()
+        defer {
+            frameLock.unlock()
+        }
+        return ["resolution": [resolution.width, resolution.height],
+                "framesReceived": _framesReceived,
+                "unchangedFrames": _unchangedFrames,
+                "generation": _generation]
+    }
+
     /// The last picture, for a screenshot.
     func lastPicture() -> CGImage? {
         frameLock.lock()
@@ -224,11 +257,83 @@ final class UTMKVMCapture: NSObject {
 
 extension UTMKVMCapture: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
         frameLock.lock()
-        _lastImageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
+        let previous = _lastImageBuffer
+        let isComparing = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < _comparesUntil
+        frameLock.unlock()
+        // only this queue replaces the last buffer, so it can be compared without the lock
+        var isUnchanged = false
+        if isComparing, let imageBuffer = imageBuffer, let previous = previous {
+            isUnchanged = Self.isSamePicture(imageBuffer, previous)
+        }
+        frameLock.lock()
+        _lastImageBuffer = imageBuffer
+        _framesReceived += 1
+        if isUnchanged {
+            _unchangedFrames += 1
+        } else {
+            _generation &+= 1
+        }
         let frameHandler = _frameHandler
         frameLock.unlock()
         frameHandler?(sampleBuffer)
+    }
+
+    /// Whether two frames hold the same pixels, leaving out the padding at the end of their rows.
+    static func isSamePicture(_ picture: CVPixelBuffer, _ other: CVPixelBuffer) -> Bool {
+        let format = CVPixelBufferGetPixelFormatType(picture)
+        guard format == CVPixelBufferGetPixelFormatType(other),
+              CVPixelBufferGetWidth(picture) == CVPixelBufferGetWidth(other),
+              CVPixelBufferGetHeight(picture) == CVPixelBufferGetHeight(other),
+              CVPixelBufferGetPlaneCount(picture) == CVPixelBufferGetPlaneCount(other) else {
+            return false
+        }
+        guard CVPixelBufferLockBaseAddress(picture, .readOnly) == kCVReturnSuccess else {
+            return false
+        }
+        defer {
+            CVPixelBufferUnlockBaseAddress(picture, .readOnly)
+        }
+        guard CVPixelBufferLockBaseAddress(other, .readOnly) == kCVReturnSuccess else {
+            return false
+        }
+        defer {
+            CVPixelBufferUnlockBaseAddress(other, .readOnly)
+        }
+        let isPlanar = CVPixelBufferIsPlanar(picture)
+        for plane in 0..<max(CVPixelBufferGetPlaneCount(picture), 1) {
+            let bytes = isPlanar ? CVPixelBufferGetBaseAddressOfPlane(picture, plane) : CVPixelBufferGetBaseAddress(picture)
+            let otherBytes = isPlanar ? CVPixelBufferGetBaseAddressOfPlane(other, plane) : CVPixelBufferGetBaseAddress(other)
+            let bytesPerRow = isPlanar ? CVPixelBufferGetBytesPerRowOfPlane(picture, plane) : CVPixelBufferGetBytesPerRow(picture)
+            let otherBytesPerRow = isPlanar ? CVPixelBufferGetBytesPerRowOfPlane(other, plane) : CVPixelBufferGetBytesPerRow(other)
+            let width = isPlanar ? CVPixelBufferGetWidthOfPlane(picture, plane) : CVPixelBufferGetWidth(picture)
+            let height = isPlanar ? CVPixelBufferGetHeightOfPlane(picture, plane) : CVPixelBufferGetHeight(picture)
+            guard let bytes = bytes, let otherBytes = otherBytes else {
+                return false
+            }
+            let rowLength = min(Self.rowLength(of: format, plane: plane, width: width) ?? bytesPerRow, bytesPerRow, otherBytesPerRow)
+            for row in 0..<height {
+                if memcmp(bytes + row * bytesPerRow, otherBytes + row * otherBytesPerRow, rowLength) != 0 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /// Bytes of the pixels in a row of a plane, or nil for a format this does not know.
+    private static func rowLength(of format: OSType, plane: Int, width: Int) -> Int? {
+        switch format {
+        case kCVPixelFormatType_422YpCbCr8, kCVPixelFormatType_422YpCbCr8_yuvs:
+            return width * 2
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            return plane == 0 ? width : width * 2
+        case kCVPixelFormatType_32BGRA:
+            return width * 4
+        default:
+            return nil
+        }
     }
 }
 

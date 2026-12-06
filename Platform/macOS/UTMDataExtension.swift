@@ -88,8 +88,9 @@ extension UTMData {
     ///   - server: Remote server
     /// - Returns: Port number to SPICE server
     func startRemote(vm: VMData, options: UTMVirtualMachineStartOptions, forClient client: UTMRemoteServer.Remote) async throws -> UTMRemoteMessageServer.StartVirtualMachine.ServerInformation {
-        if vm.wrapped is UTMAppleVirtualMachine {
-            // an Apple VM runs in its own window, which clients stream with OpenDisplay: there is no SPICE server
+        if vm.wrapped is UTMAppleVirtualMachine || vm.wrapped is UTMKVMVirtualMachine {
+            // an Apple VM, or a computer behind a USB KVM, is shown in its own window, which clients stream with
+            // OpenDisplay: there is no SPICE server
             run(vm: vm, options: options.subtracting(.remoteSession))
             return .init(spicePortInternal: 0, spicePortExternal: nil, spiceHostExternal: nil, spicePublicKey: Data(), spicePassword: "")
         }

@@ -58,7 +58,7 @@ final class UTMRemoteDisplaySession {
     private static let stillRefreshInterval: UInt64 = 1_000_000_000
 
     let vmID: UUID
-    private weak var vm: UTMAppleVirtualMachine?
+    private weak var vm: (any UTMRemoteDisplayableVirtualMachine)?
     private let peer: Peer<Server>
     private let onClose: (UTMRemoteDisplaySession) -> Void
     private let codecs: [Codec]
@@ -124,7 +124,7 @@ final class UTMRemoteDisplaySession {
     private var acknowledgements = 0
 
     private var provider: UTMAppleRemoteDisplayProvider? {
-        vm?.inputDelegate as? UTMAppleRemoteDisplayProvider
+        vm?.remoteDisplayProvider
     }
 
     /// The stream as the client sees it.
@@ -132,7 +132,7 @@ final class UTMRemoteDisplaySession {
         .init(codec: encoder?.codec.rawValue ?? "", width: encoder?.width ?? 0, height: encoder?.height ?? 0)
     }
 
-    init(vm: UTMAppleVirtualMachine, id: UUID, request: Server.OpenDisplay.Request, peer: Peer<Server>, onClose: @escaping (UTMRemoteDisplaySession) -> Void) throws {
+    init(vm: any UTMRemoteDisplayableVirtualMachine, id: UUID, request: Server.OpenDisplay.Request, peer: Peer<Server>, onClose: @escaping (UTMRemoteDisplaySession) -> Void) throws {
         self.vm = vm
         self.vmID = id
         self.peer = peer

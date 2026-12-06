@@ -124,6 +124,14 @@ final class UTMKVMVirtualMachine: UTMVirtualMachine {
     /// Set when a stop is asked for while connecting, such as when the window is closed then.
     @MainActor private var isStopRequested: Bool = false
 
+    /// The picture and input of the computer for UTM Remote, kept for as long as the machine is, as it holds
+    /// what a client scrolled less than a step.
+    @MainActor private(set) lazy var remoteDisplay = UTMKVMRemoteDisplay(capture: { [weak self] in
+        self?.capture
+    }, device: { [weak self] in
+        self?.device
+    })
+
     @MainActor required init(packageUrl: URL, configuration: UTMKVMConfiguration, isShortcut: Bool = false) throws {
         self.isScopedAccess = packageUrl.startAccessingSecurityScopedResource()
         self.config = configuration

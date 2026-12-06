@@ -746,3 +746,114 @@ final class VMDisplayKVMWindowControllerTests: XCTestCase {
         XCTAssertEqual(vm.state, .stopped)
     }
 }
+
+/// A KVM's picture and input for UTM Remote.
+@MainActor
+final class UTMKVMRemoteDisplayTests: XCTestCase {
+    private func makeBuffer(_ format: OSType, width: Int = 64, height: Int = 4, fill: UInt8, padding: UInt8) throws -> CVPixelBuffer {
+        var created: CVPixelBuffer?
+        // rows longer than their pixels, as capture buffers often are
+        let attributes: [CFString: Any] = [kCVPixelBufferBytesPerRowAlignmentKey: 256]
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, attributes as CFDictionary, &created), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(created)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer {
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+        }
+        let isPlanar = CVPixelBufferIsPlanar(buffer)
+        for plane in 0..<max(CVPixelBufferGetPlaneCount(buffer), 1) {
+            let base = try XCTUnwrap(isPlanar ? CVPixelBufferGetBaseAddressOfPlane(buffer, plane) : CVPixelBufferGetBaseAddress(buffer))
+            let bytesPerRow = isPlanar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) : CVPixelBufferGetBytesPerRow(buffer)
+            let rows = isPlanar ? CVPixelBufferGetHeightOfPlane(buffer, plane) : height
+            let pixels = isPlanar ? (plane == 0 ? CVPixelBufferGetWidthOfPlane(buffer, plane) : CVPixelBufferGetWidthOfPlane(buffer, plane) * 2) : width * 2
+            XCTAssertGreaterThan(bytesPerRow, pixels, "the rows must have padding")
+            for row in 0..<rows {
+                memset(base + row * bytesPerRow, Int32(fill), pixels)
+                memset(base + row * bytesPerRow + pixels, Int32(padding), bytesPerRow - pixels)
+            }
+        }
+        return buffer
+    }
+
+    private func setByte(_ buffer: CVPixelBuffer, plane: Int, row: Int, column: Int, to value: UInt8) {
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer {
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+        }
+        let isPlanar = CVPixelBufferIsPlanar(buffer)
+        let base = (isPlanar ? CVPixelBufferGetBaseAddressOfPlane(buffer, plane) : CVPixelBufferGetBaseAddress(buffer))!
+        let bytesPerRow = isPlanar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) : CVPixelBufferGetBytesPerRow(buffer)
+        base.storeBytes(of: value, toByteOffset: row * bytesPerRow + column, as: UInt8.self)
+    }
+
+    func testSamePictureIgnoresRowPadding() throws {
+        for format in [kCVPixelFormatType_422YpCbCr8, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange] {
+            let picture = try makeBuffer(format, fill: 0x80, padding: 0x00)
+            let other = try makeBuffer(format, fill: 0x80, padding: 0xff)
+            XCTAssertTrue(UTMKVMCapture.isSamePicture(picture, other), "\(format)")
+            setByte(other, plane: CVPixelBufferIsPlanar(other) ? 1 : 0, row: 1, column: 5, to: 0x81)
+            XCTAssertFalse(UTMKVMCapture.isSamePicture(picture, other), "\(format): one changed byte")
+        }
+    }
+
+    func testPicturesOfAnotherSizeOrFormatDiffer() throws {
+        let picture = try makeBuffer(kCVPixelFormatType_422YpCbCr8, fill: 0x10, padding: 0)
+        XCTAssertFalse(UTMKVMCapture.isSamePicture(picture, try makeBuffer(kCVPixelFormatType_422YpCbCr8, width: 32, fill: 0x10, padding: 0)))
+        XCTAssertFalse(UTMKVMCapture.isSamePicture(picture, try makeBuffer(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, fill: 0x10, padding: 0)))
+    }
+
+    func testInputReachesTheSerialPort() throws {
+        let terminal = try UTMKVMPseudoTerminal()
+        let device = try terminal.makeDevice()
+        let display = UTMKVMRemoteDisplay(capture: { nil }, device: { device })
+        XCTAssertNil(display.remoteDisplayFrame(source: .automatic), "no picture without a capture")
+        XCTAssertTrue(display.sendRemotePointer(at: CGPoint(x: 0.5, y: 0.25), buttons: 0))
+        XCTAssertTrue(display.sendRemotePointer(at: CGPoint(x: 0.5, y: 0.25), buttons: 0b101))
+        XCTAssertTrue(display.sendRemotePointer(at: CGPoint(x: 0.5, y: 0.25), buttons: 0))
+        XCTAssertTrue(display.sendKey(UInt16(kVK_Shift), isDown: true))
+        XCTAssertTrue(display.sendKey(UInt16(kVK_ANSI_A), isDown: true))
+        XCTAssertTrue(display.sendKey(UInt16(kVK_ANSI_A), isDown: false))
+        XCTAssertTrue(display.sendKey(UInt16(kVK_Shift), isDown: false))
+        XCTAssertFalse(display.sendKey(UInt16(kVK_Function), isDown: true), "Fn has no key on the computer")
+        XCTAssertTrue(display.sendRemoteScroll(deltaX: 0, deltaY: -2, isLines: true))
+        XCTAssertTrue(display.sendRemoteScroll(deltaX: 30, deltaY: 6, isLines: false))
+        XCTAssertTrue(display.sendRemoteScroll(deltaX: 0, deltaY: 6, isLines: false))
+        XCTAssertFalse(display.sendMouseClick(at: .zero, button: 0), "a click needs the picture's size")
+        device.close()
+        let packets = terminal.readPackets()
+        let pointers = packets.filter { $0.command == UTMKVMCommand.sendAbsolutePointer.rawValue }.map(\.payload)
+        let keyboards = packets.filter { $0.command == UTMKVMCommand.sendKeyboard.rawValue }.map(\.payload)
+        // moved there, left then middle pressed, left then middle released, then the wheel
+        XCTAssertEqual(pointers.map { $0[1] }, [0x00, 0x01, 0x05, 0x04, 0x00, 0x00, 0x00])
+        XCTAssertEqual(pointers.first.map { UInt16($0[2]) | UInt16($0[3]) << 8 }, 2048)
+        XCTAssertEqual(pointers.first.map { UInt16($0[4]) | UInt16($0[5]) << 8 }, 1024)
+        XCTAssertEqual(pointers.suffix(2).map { Int8(bitPattern: $0[6]) }, [-2, 1], "lines turn the wheel at once; points add up to a step")
+        XCTAssertEqual(keyboards.map { Array($0.prefix(3)) }, [[0x02, 0, 0], [0x02, 0, 0x04], [0x02, 0, 0], [0x00, 0, 0]])
+    }
+
+    func testMachineGivesNoDisplayWhileStopped() throws {
+        let package = FileManager.default.temporaryDirectory.appendingPathComponent("UTMKVMRemoteDisplayTests-\(UUID().uuidString).utm", isDirectory: true)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: package)
+        }
+        let vm = try UTMKVMVirtualMachine(packageUrl: package, configuration: UTMKVMConfiguration())
+        defer {
+            UTMRegistry.shared.remove(entry: vm.registryEntry)
+        }
+        XCTAssertNil(vm.remoteDisplayProvider)
+        // as the server tells which machines to offer as streamed displays
+        let wrapped: any UTMVirtualMachine = vm
+        XCTAssertTrue(wrapped is any UTMRemoteDisplayableVirtualMachine, "UTM Remote streams a KVM the way it streams an Apple VM")
+        let qemuPackage = package.deletingLastPathComponent().appendingPathComponent("UTMKVMRemoteDisplayTests-\(UUID().uuidString).utm", isDirectory: true)
+        try FileManager.default.createDirectory(at: qemuPackage, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: qemuPackage)
+        }
+        let qemu: any UTMVirtualMachine = try UTMQemuVirtualMachine(packageUrl: qemuPackage, configuration: .testFixture(named: "QEMU"))
+        defer {
+            UTMRegistry.shared.remove(entry: qemu.registryEntry)
+        }
+        XCTAssertFalse(qemu is any UTMRemoteDisplayableVirtualMachine, "a QEMU VM is reached through SPICE")
+    }
+}

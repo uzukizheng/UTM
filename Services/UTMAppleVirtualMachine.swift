@@ -1528,6 +1528,18 @@ protocol UTMAppleRemoteDisplayProvider: UTMAppleInputProvider {
     @MainActor func sendRemoteScroll(deltaX: Double, deltaY: Double, isLines: Bool) -> Bool
 }
 
+/// A virtual machine whose display UTM Remote clients stream from the Mac.
+protocol UTMRemoteDisplayableVirtualMachine: UTMVirtualMachine {
+    /// Gives the display's frames and takes a client's input, or nil while there is no display.
+    @MainActor var remoteDisplayProvider: UTMAppleRemoteDisplayProvider? { get }
+}
+
+extension UTMAppleVirtualMachine: UTMRemoteDisplayableVirtualMachine {
+    @MainActor var remoteDisplayProvider: UTMAppleRemoteDisplayProvider? {
+        inputDelegate as? UTMAppleRemoteDisplayProvider
+    }
+}
+
 /// Where the frames of a remote display come from.
 enum UTMAppleRemoteDisplaySource: String, CaseIterable {
     /// The view's own surface when it has one, a redraw otherwise.
