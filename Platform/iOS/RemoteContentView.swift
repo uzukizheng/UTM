@@ -33,7 +33,10 @@ struct RemoteContentView: View {
                     ContentView()
                         .environmentObject(data as UTMData)
                         .overlay(alignment: .bottom) {
-                            RemoteActivityNote(activity: data.remoteActivity)
+                            // outside the list, which is disabled while it waits
+                            RemoteActivityNote(activity: data.remoteActivity, onSwitchServer: {
+                                data.disconnect()
+                            })
                         }
                 }
             } else {
@@ -42,31 +45,39 @@ struct RemoteContentView: View {
             }
         }
         .onChange(of: remoteClientState.isConnected) { isConnected in
-            if !isConnected {
+            if isConnected {
+                // an alert left from the connection before, as when it failed, is old news
+                data.alertItem = nil
+            } else {
                 data.appleDisplay = nil
             }
         }
     }
 }
 
-/// Says what the list waits for from the Mac, under the spinner that shows it is busy.
+/// Says what the list waits for from the Mac, under the spinner that shows it is busy. The list
+/// cannot be used meanwhile, so the note offers to leave for another Mac.
 private struct RemoteActivityNote: View {
     let activity: UTMRemoteData.RemoteActivity?
+    let onSwitchServer: () -> Void
     @State private var shownActivity: UTMRemoteData.RemoteActivity?
 
     var body: some View {
         Group {
             if let activity = shownActivity {
-                Text(message(for: activity))
-                    .font(.callout)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
-                    .padding(.bottom, 32)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                HStack(spacing: 12) {
+                    Text(message(for: activity))
+                    Button("Switch Server", action: onSwitchServer)
+                        .font(.callout.weight(.semibold))
+                }
+                .font(.callout)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.bottom, 32)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .allowsHitTesting(false)
         .animation(.easeInOut, value: shownActivity)
         .task(id: activity) {
             if activity == .loadingList {

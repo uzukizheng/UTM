@@ -36,6 +36,9 @@ fileprivate struct VMPlaceholderViewOld: View {
             HStack {
                 SecondRow()
             }
+            #if WITH_REMOTE
+            SwitchServerButton()
+            #endif
         }
     }
 }
@@ -61,6 +64,12 @@ fileprivate struct VMPlaceholderViewNew: View {
                     }
                     .gridCellColumns(2)
                     .gridCellUnsizedAxes(.horizontal)
+                }
+                #elseif WITH_REMOTE
+                GridRow {
+                    SwitchServerButton()
+                        .gridCellColumns(2)
+                        .gridCellUnsizedAxes(.horizontal)
                 }
                 #endif
             }
@@ -102,13 +111,36 @@ fileprivate struct SecondRow: View {
     }
 }
 
+#if WITH_REMOTE
+/// Leaves the Mac for the list of servers, to pick another.
+fileprivate struct SwitchServerButton: View {
+    @EnvironmentObject private var data: UTMData
+
+    var body: some View {
+        TileButton(Label(String.switchServer, systemImage: "server.rack"), width: nil, height: 44, compact: true) {
+            (data as? UTMRemoteData)?.disconnect()
+        }
+    }
+}
+#endif
+
 fileprivate extension String {
     static let create = NSLocalizedString("Create a New Virtual Machine", comment: "Welcome view")
     static let open = NSLocalizedString("Open Existing Virtual Machine", comment: "Welcome view")
     static let guide = NSLocalizedString("User Guide", comment: "Welcome view")
     static let support = NSLocalizedString("Support", comment: "Welcome view")
     static let server = NSLocalizedString("Server", comment: "Server view")
+    static let switchServer = NSLocalizedString("Switch Server", comment: "Welcome view")
 }
+
+#if WITH_REMOTE
+/// Smaller on UTM Remote, to leave room for switching servers.
+private let kTileSize: CGFloat = 120
+private let kTileIconSize: CGFloat = 32
+#else
+private let kTileSize: CGFloat = 150
+private let kTileIconSize: CGFloat = 48
+#endif
 
 private struct TileButton: View {
     let label: Label<Text, Image>
@@ -117,7 +149,7 @@ private struct TileButton: View {
     let compact: Bool
     let action: () -> Void
     
-    init(_ label: Label<Text, Image>, width: CGFloat? = 150, height: CGFloat? = 150, compact: Bool = false, action: @escaping () -> Void) {
+    init(_ label: Label<Text, Image>, width: CGFloat? = kTileSize, height: CGFloat? = kTileSize, compact: Bool = false, action: @escaping () -> Void) {
         self.label = label
         self.action = action
         self.width = width
@@ -158,7 +190,7 @@ private struct TileLabelStyle: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
         VStack {
             configuration.icon
-                .font(.system(size: 48.0, weight: .medium))
+                .font(.system(size: kTileIconSize, weight: .medium))
                 .padding(.bottom)
             configuration.title
                 .lineLimit(nil)

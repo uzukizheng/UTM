@@ -32,6 +32,9 @@ actor UTMRemoteClient {
     private(set) var server: Remote!
     /// The server as it was given for the connection in use, password included, to connect to it again.
     private var connectedServer: State.SavedServer?
+    /// Counts the times the user left a Mac. An attempt to connect made before must neither take the
+    /// user back there nor report its failure, perhaps on another Mac's list.
+    private var departures = 0
 
     nonisolated var fingerprint: [UInt8] {
         keyManager.fingerprint ?? []
@@ -144,6 +147,7 @@ actor UTMRemoteClient {
     }
 
     func connect(_ server: State.SavedServer) async throws {
+        let departures = self.departures
         var isSuccessful = false
         try await keyManager.load()
         let errorHandler: Connection.ErrorCallback = { connection, error in
@@ -186,6 +190,10 @@ actor UTMRemoteClient {
                 throw ConnectionError.passwordInvalid
             }
         }
+        guard departures == self.departures else {
+            // the user left the Mac while this connected
+            throw CancellationError()
+        }
         // a connection made again replaces one that failed, or that stopped answering
         let previous: Remote? = self.server
         self.server = remote
@@ -212,12 +220,26 @@ actor UTMRemoteClient {
         guard let server = connectedServer else {
             return
         }
+        let departures = self.departures
         do {
             try await local.data.reconnect(to: server, isForced: isForced)
         } catch {
+            guard departures == self.departures else {
+                // the user left the Mac meanwhile, which stopped this
+                return
+            }
             await state.setConnected(false)
             await state.showErrorAlert(error.localizedDescription)
         }
+    }
+
+    /// Leaves the Mac for the list of servers: the connection closes and is not made again. It stays
+    /// as `server`, closed, as requests under way still use it.
+    func disconnect() async {
+        departures += 1
+        connectedServer = nil
+        server?.close()
+        await state.setConnected(false)
     }
 
     /// Only a failure of the connection in use matters: one it replaced can still fail later.

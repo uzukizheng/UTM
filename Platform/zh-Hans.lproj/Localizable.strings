@@ -81,6 +81,9 @@ VMDisplayQemuTerminalWindowController */
 /* UTMRemoteAudioSession */
 "Sound needs macOS 14.2 or later on the Mac." = "声音需要 Mac 运行 macOS 14.2 或更高版本。";
 
+/* RemoteContentView, VMNavigationListView, Welcome view */
+"Switch Server" = "切换服务器";
+
 /* UTMRemoteAudioSession */
 "The virtual machine plays no sound on the Mac: it needs a sound device." = "这台虚拟机在 Mac 上没有声音：它需要声音设备。";
 

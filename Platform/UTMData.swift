@@ -1457,6 +1457,23 @@ class UTMRemoteData: UTMData {
         _ = try await task.value
     }
 
+    /// Leaves the Mac for the list of servers, to pick another. A reconnect under way stops; the
+    /// virtual machines keep running on the Mac.
+    func disconnect() {
+        Task {
+            // first, so that no reconnect starts after this
+            await remoteClient.disconnect()
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            remoteActivity = nil
+            for session in VMSessionState.allActiveSessions.values {
+                session.stop()
+            }
+            // the list is this Mac's: another Mac's comes once connected to it
+            listReplace(with: [])
+        }
+    }
+
     /// Connects to the Mac again for the Apple virtual machine's display, whose picture did not come
     /// back by itself.
     func reconnectAppleDisplay() {

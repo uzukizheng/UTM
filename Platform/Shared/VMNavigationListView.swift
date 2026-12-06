@@ -239,6 +239,7 @@ private struct VMListModifier: ViewModifier {
         }
         #elseif WITH_REMOTE // FIXME: implement remote feature
         view.toolbar {
+            switchServerItem
             editItem
         }
         #elseif os(iOS)
@@ -329,6 +330,20 @@ private struct VMListModifier: ViewModifier {
             EditButton()
         }
     }
+
+    #if WITH_REMOTE
+    /// Leaves the Mac for the list of servers. The welcome view has it too, but where the list takes
+    /// the whole width, that view is not shown.
+    private var switchServerItem: some ToolbarContent {
+        ToolbarItem(placement: .navigationBarLeading) {
+            Button {
+                (data as? UTMRemoteData)?.disconnect()
+            } label: {
+                Label("Switch Server", systemImage: "server.rack")
+            }
+        }
+    }
+    #endif
     #endif
 
     private var newButton: some View {
