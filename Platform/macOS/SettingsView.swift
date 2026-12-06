@@ -502,6 +502,7 @@ struct ServerSettingsView: View {
     private let defaultPort = 21589
 
     @AppStorage("ServerAutostart") var isServerAutostart: Bool = false
+    @AppStorage("ServerPreventSleep") var isServerPreventSleep: Bool = false
     @AppStorage("ServerExternal") var isServerExternal: Bool = false
     @AppStorage("ServerAutoblock") var isServerAutoblock: Bool = false
     @AppStorage("ServerPort") var serverPort: Int = 0
@@ -518,6 +519,10 @@ struct ServerSettingsView: View {
         Form {
             Section(header: Text("Startup")) {
                 Toggle("Automatically start UTM server", isOn: $isServerAutostart)
+            }
+            Section(header: Text("Power")) {
+                Toggle("Prevent automatic sleeping on power adapter", isOn: $isServerPreventSleep)
+                    .help("While the server is running and this Mac is on a power adapter, it does not go to sleep on its own, so clients can still connect. The display still turns off as usual, and closing a laptop's lid still puts it to sleep.")
             }
             Section(header: Text("Network")) {
                 Toggle("Reject unknown connections by default", isOn: $isServerAutoblock)

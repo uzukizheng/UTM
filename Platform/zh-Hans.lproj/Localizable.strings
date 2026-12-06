@@ -75,6 +75,9 @@ VMDisplayQemuTerminalWindowController */
 /* UTMRemoteAppleDisplay */
 "Open Display" = "打开";
 
+/* ServerSettingsView */
+"Prevent automatic sleeping on power adapter" = "接电源适配器时防止自动睡眠";
+
 /* UTMRemoteAppleDisplay */
 "Round trip to the Mac" = "到 Mac 的往返时间";
 
@@ -95,6 +98,9 @@ VMDisplayQemuTerminalWindowController */
 
 /* UTMRemoteAudioSession */
 "UTM could not record the virtual machine's sound (error %d). Allow UTM to record system audio in System Settings, Privacy & Security." = "UTM 无法录制虚拟机的声音（错误 %d）。请在“系统设置”的“隐私与安全性”中允许 UTM 录制系统音频。";
+
+/* ServerSettingsView */
+"While the server is running and this Mac is on a power adapter, it does not go to sleep on its own, so clients can still connect. The display still turns off as usual, and closing a laptop's lid still puts it to sleep." = "服务器运行期间，只要这台 Mac 接着电源适配器，就不会自动进入睡眠，客户端随时都能连上。显示器仍会照常关闭；合上笔记本电脑的盖子仍会进入睡眠。";
 
 /* UTMKVMVirtualMachine */
 "A computer connected through a USB KVM cannot be paused or have its state saved." = "通过 USB KVM 连接的电脑无法暂停，也无法保存状态。";

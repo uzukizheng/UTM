@@ -16,7 +16,10 @@
 
 import Foundation
 import Combine
+import IOKit.ps
+import IOKit.pwr_mgt
 import Network
+import notify
 import SwiftConnect
 import SwiftPortmap
 import UserNotifications
@@ -687,6 +690,8 @@ extension UTMRemoteServer {
         /// Whether UTM is registered with the relay server; nil when relay mode is off.
         @Published private(set) var relayStatus: RelayStatus?
 
+        private let awakeAssertion = AwakeAssertion()
+
         init() {
             var _approvedClients = Set<Client>()
             if let array = UserDefaults.standard.array(forKey: "TrustedClients") {
@@ -722,6 +727,7 @@ extension UTMRemoteServer {
 
         fileprivate func setServerActive(_ isActive: Bool) {
             isServerActive = isActive
+            awakeAssertion.isServerActive = isActive
         }
 
         func requestServerAction(_ action: ServerAction) {
@@ -784,6 +790,79 @@ extension UTMRemoteServer {
 
         fileprivate func setRelayStatus(_ status: RelayStatus?) {
             relayStatus = status
+        }
+    }
+}
+
+extension UTMRemoteServer {
+    /// Keeps this Mac from going to sleep on its own while the server is active and the Mac is on a
+    /// power adapter, if the user asks for it, so that clients can still reach it. On a battery or a
+    /// UPS, the Mac sleeps as usual.
+    @MainActor
+    final class AwakeAssertion {
+        @Setting("ServerPreventSleep") private var isServerPreventSleep: Bool = false
+
+        var isServerActive = false {
+            didSet {
+                update()
+            }
+        }
+
+        private var assertion: IOPMAssertionID?
+        private var settingsObserver: (any NSObjectProtocol)?
+        private var powerSourceToken: Int32 = NOTIFY_TOKEN_INVALID
+
+        init() {
+            // settings can change on any thread, which must not wait for the main thread
+            settingsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: nil) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.update()
+                }
+            }
+            // posted when the Mac is connected to power or disconnected from it
+            notify_register_dispatch(kIOPSNotifyPowerSource, &powerSourceToken, .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.update()
+                }
+            }
+        }
+
+        deinit {
+            if let settingsObserver = settingsObserver {
+                NotificationCenter.default.removeObserver(settingsObserver)
+            }
+            notify_cancel(powerSourceToken)
+            if let assertion = assertion {
+                IOPMAssertionRelease(assertion)
+            }
+        }
+
+        /// Only a power source read as a power adapter counts: one that cannot be read does not.
+        private var isOnPowerAdapter: Bool {
+            guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+                  let source = IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue() else {
+                return false
+            }
+            return source as String == kIOPMACPowerKey
+        }
+
+        private func update() {
+            let isNeeded = isServerActive && isServerPreventSleep && isOnPowerAdapter
+            if isNeeded && assertion == nil {
+                var assertion: IOPMAssertionID = .zero
+                let result = IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleSystemSleep as CFString,
+                                                         IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                                         "UTM Server Running" as CFString,
+                                                         &assertion)
+                if result == kIOReturnSuccess {
+                    self.assertion = assertion
+                } else {
+                    logger.error("Failed to keep this Mac awake for the server: \(result)")
+                }
+            } else if !isNeeded, let assertion = assertion {
+                IOPMAssertionRelease(assertion)
+                self.assertion = nil
+            }
         }
     }
 }
