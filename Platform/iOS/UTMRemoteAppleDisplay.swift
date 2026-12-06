@@ -1077,6 +1077,11 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
         true
     }
 
+    /// iOS's three-finger editing gestures, undo and copy, would take the trackpad's swipes.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration {
+        .none
+    }
+
     func insertText(_ text: String) {
         if text == "\n" {
             display.key(0x1C, isDown: true)
