@@ -66,6 +66,11 @@ struct UTMPlaceholderVMView<Content>: View where Content: View {
                 .opacity(showRemoveButton ? 1 : 0)
 #endif
         }.padding([.top, .bottom], 10)
+        #if !os(macOS)
+        // the whole row opens the details, not only its icon and text
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        #endif
         .onTapGesture(perform: toggleDetailsPopup)
         .popover(isPresented: $showingDetails, content: popover)
         .onDisappear {

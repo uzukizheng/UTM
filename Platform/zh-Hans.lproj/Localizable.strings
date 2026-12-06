@@ -73,6 +73,9 @@ VMDisplayQemuTerminalWindowController */
 "%lld Mbit/s" = "%lld Mbit/s";
 
 /* UTMRemoteAppleDisplay */
+"Open Display" = "打开";
+
+/* UTMRemoteAppleDisplay */
 "Round trip to the Mac" = "到 Mac 的往返时间";
 
 /* UTMRemoteAudioSession */
