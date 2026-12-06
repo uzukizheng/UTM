@@ -72,6 +72,18 @@ VMDisplayQemuTerminalWindowController */
 /* UTMRemoteAppleDisplay */
 "%lld Mbit/s" = "%lld Mbit/s";
 
+/* UTMRemoteAudioSession */
+"Sound needs macOS 14.2 or later on the Mac." = "声音需要 Mac 运行 macOS 14.2 或更高版本。";
+
+/* UTMRemoteAudioSession */
+"The virtual machine plays no sound on the Mac: it needs a sound device." = "这台虚拟机在 Mac 上没有声音：它需要声音设备。";
+
+/* UTMRemoteAudioSession */
+"The virtual machine's sound is in a format UTM cannot send." = "UTM 无法发送这种格式的虚拟机声音。";
+
+/* UTMRemoteAudioSession */
+"UTM could not record the virtual machine's sound (error %d). Allow UTM to record system audio in System Settings, Privacy & Security." = "UTM 无法录制虚拟机的声音（错误 %d）。请在“系统设置”的“隐私与安全性”中允许 UTM 录制系统音频。";
+
 /* UTMKVMVirtualMachine */
 "A computer connected through a USB KVM cannot be paused or have its state saved." = "通过 USB KVM 连接的电脑无法暂停，也无法保存状态。";
 

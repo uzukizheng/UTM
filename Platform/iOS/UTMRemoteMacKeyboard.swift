@@ -411,11 +411,20 @@ struct UTMRemoteTrackpad: UIViewRepresentable {
 }
 
 /// One finger moves the pointer and a tap clicks; two fingers tap for a right click and scroll;
-/// holding a finger still, then moving it, drags.
+/// holding a finger still, then moving it, drags; three or more fingers swipe as on a Mac trackpad.
 final class RemoteTrackpadView: UIView {
     private let display: UTMRemoteAppleDisplay
     private var dragLocation: CGPoint?
+    /// A gesture of three fingers or more: how many, and how far apart at its start and now.
+    private var multiFinger: (fingers: Int, startSpread: CGFloat, spread: CGFloat)?
     private let feedback = UIImpactFeedbackGenerator(style: .medium)
+
+    private static let control = 0x1D
+    private static let upArrow = 0xE048
+    private static let downArrow = 0xE050
+    private static let leftArrow = 0xE04B
+    private static let rightArrow = 0xE04D
+    private static let f11 = 0x57
 
     init(display: UTMRemoteAppleDisplay) {
         self.display = display
@@ -427,6 +436,9 @@ final class RemoteTrackpadView: UIView {
         move.maximumNumberOfTouches = 1
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
         scroll.minimumNumberOfTouches = 2
+        scroll.maximumNumberOfTouches = 2
+        let swipe = UIPanGestureRecognizer(target: self, action: #selector(swiped(_:)))
+        swipe.minimumNumberOfTouches = 3
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
         let rightTap = UITapGestureRecognizer(target: self, action: #selector(rightTapped(_:)))
         rightTap.numberOfTouchesRequired = 2
@@ -434,7 +446,7 @@ final class RemoteTrackpadView: UIView {
         press.minimumPressDuration = 0.4
         press.allowableMovement = 6
         move.require(toFail: press)
-        for recognizer in [move, scroll, tap, rightTap, press] {
+        for recognizer in [move, scroll, swipe, tap, rightTap, press] {
             addGestureRecognizer(recognizer)
         }
     }
@@ -465,6 +477,68 @@ final class RemoteTrackpadView: UIView {
         recognizer.setTranslation(.zero, in: self)
         // as on the picture: the content follows the fingers in a guest with natural scrolling
         display.scroll(deltaX: -Double(translation.x), deltaY: -Double(translation.y))
+    }
+
+    /// Three or more fingers do what they do on a Mac trackpad, through the shortcuts macOS has for
+    /// the same: up shows Mission Control and down the app's windows, left and right move between
+    /// spaces, and spreading four or five fingers shows the desktop.
+    @objc private func swiped(_ recognizer: UIPanGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            let spread = spread(of: recognizer)
+            multiFinger = (recognizer.numberOfTouches, spread, spread)
+        case .changed:
+            guard var gesture = multiFinger else {
+                return
+            }
+            let fingers = recognizer.numberOfTouches
+            if fingers > gesture.fingers {
+                // a finger that lands late moves the spread: measure from here
+                gesture = (fingers, spread(of: recognizer), spread(of: recognizer))
+            } else if fingers == gesture.fingers {
+                gesture.spread = spread(of: recognizer)
+            }
+            multiFinger = gesture
+        case .ended:
+            guard let gesture = multiFinger else {
+                return
+            }
+            multiFinger = nil
+            let translation = recognizer.translation(in: self)
+            if gesture.fingers >= 4 && gesture.startSpread > 0 && gesture.spread / gesture.startSpread > 1.35 {
+                pressShortcut([Self.f11])
+            } else if max(abs(translation.x), abs(translation.y)) > 50 {
+                if abs(translation.y) > abs(translation.x) {
+                    pressShortcut([Self.control, translation.y < 0 ? Self.upArrow : Self.downArrow])
+                } else {
+                    // the spaces follow the fingers: a swipe to the left brings the next one
+                    pressShortcut([Self.control, translation.x < 0 ? Self.rightArrow : Self.leftArrow])
+                }
+            }
+        default:
+            multiFinger = nil
+        }
+    }
+
+    /// How far the fingers are from their middle, on average.
+    private func spread(of recognizer: UIGestureRecognizer) -> CGFloat {
+        let count = recognizer.numberOfTouches
+        guard count > 1 else {
+            return 0
+        }
+        let points = (0..<count).map { recognizer.location(ofTouch: $0, in: self) }
+        let center = CGPoint(x: points.map(\.x).reduce(0, +) / CGFloat(count), y: points.map(\.y).reduce(0, +) / CGFloat(count))
+        return points.map { hypot($0.x - center.x, $0.y - center.y) }.reduce(0, +) / CGFloat(count)
+    }
+
+    private func pressShortcut(_ scanCodes: [Int]) {
+        feedback.impactOccurred()
+        for scanCode in scanCodes {
+            display.key(scanCode, isDown: true)
+        }
+        for scanCode in scanCodes.reversed() {
+            display.key(scanCode, isDown: false)
+        }
     }
 
     @objc private func tapped(_ recognizer: UITapGestureRecognizer) {

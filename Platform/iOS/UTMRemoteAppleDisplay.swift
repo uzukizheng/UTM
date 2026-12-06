@@ -55,6 +55,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     let layer = AVSampleBufferDisplayLayer()
     private let server: UTMRemoteClient.Remote
     private let input: InputSender
+    /// How fast the stream comes in and input goes out.
+    let traffic = UTMRemoteTrafficMeter()
+    private let audioPlayer = UTMRemoteAudioPlayer()
 
     @MainActor @Published private(set) var size = CGSize.zero
     /// Where the pointer is, from 0 to 1 of the frame from the top left: where this device last put it.
@@ -67,6 +70,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     @MainActor private(set) var frameRate = 60
     /// Bits a second this device asked for: 0 lets the Mac adapt it to the link.
     @MainActor private(set) var bitrate = 0
+    @MainActor private(set) var isAudioEnabled = false
+    /// Why the Mac sends no sound, when it was asked to.
+    @MainActor @Published private(set) var audioUnavailableReason: String?
     /// Whether the stream comes through the relay rather than straight from the Mac.
     var isRelayed: Bool {
         server.isRelayed
@@ -87,7 +93,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         self.id = id
         self.name = name
         self.server = server
-        self.input = InputSender(id: id, server: server)
+        self.input = InputSender(id: id, server: server, traffic: traffic)
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = UIColor.black.cgColor
     }
@@ -104,6 +110,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             }
             size = CGSize(width: reply.width, height: reply.height)
             isOpen = true
+            traffic.start()
             // the first keyframe can arrive before this reply, when the codec was not known yet
             requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
         } catch {
@@ -126,13 +133,44 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 isStartingOver = true
             }
             size = CGSize(width: reply.width, height: reply.height)
-            // the new stream adapts its bitrate, unless this device fixed one
+            // the new stream adapts its bitrate, unless this device fixed one, and has no sound yet
             requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
+            if isAudioEnabled {
+                setAudioEnabled(true)
+            }
         } catch {
             // the Mac closed the old stream before it tried to open this one
             unregister()
             isOpen = false
             closedReason = error.localizedDescription
+        }
+    }
+
+    /// Turns the sound on or off. The Mac sends sound only to a client that asks for it.
+    @MainActor
+    func setAudioEnabled(_ isEnabled: Bool) {
+        isAudioEnabled = isEnabled
+        audioUnavailableReason = nil
+        if isEnabled {
+            audioPlayer.enable()
+        } else {
+            audioPlayer.stop()
+        }
+        guard isOpen else {
+            return
+        }
+        let server = server
+        let id = id
+        Task { @MainActor in
+            let reason: String?
+            do {
+                reason = try await server.configureDisplayAudio(id: id, isEnabled: isEnabled)
+            } catch {
+                reason = isEnabled ? error.localizedDescription : nil
+            }
+            if isAudioEnabled == isEnabled {
+                audioUnavailableReason = reason
+            }
         }
     }
 
@@ -156,6 +194,8 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             return
         }
         isOpen = false
+        traffic.stop()
+        audioPlayer.stop()
         unregister()
         let server = server
         let id = id
@@ -180,7 +220,17 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     // MARK: - From the Mac
 
+    func receiveAudio(_ audio: UTMRemoteMessageClient.DisplayAudio.Request) {
+        // the packets, their framing and the rest of the message in; the empty reply out
+        traffic.didReceive(audio.packets.reduce(0) { $0 + $1.count + 8 } + audio.magicCookie.count + 48 + UTMRemoteTrafficMeter.framing)
+        traffic.didSend(UTMRemoteTrafficMeter.framing)
+        audioPlayer.play(packets: audio.packets, sequence: audio.sequence, sampleRate: audio.sampleRate, channels: audio.channels, magicCookie: audio.magicCookie)
+    }
+
     func receive(_ frame: Frame) {
+        // the frame's fixed layout and its framing in; the empty reply that acknowledges it out
+        traffic.didReceive(frame.data.count + frame.parameterSets.reduce(0) { $0 + $1.count + 2 } + 35 + UTMRemoteTrafficMeter.framing)
+        traffic.didSend(UTMRemoteTrafficMeter.framing)
         queue.async {
             self.reorder(frame)
         }
@@ -201,8 +251,10 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     func didClose(reason: String) {
         unregister()
+        audioPlayer.stop()
         Task { @MainActor in
             isOpen = false
+            traffic.stop()
             closedReason = reason
         }
     }
@@ -370,14 +422,16 @@ private final class InputSender: @unchecked Sendable {
 
     private let id: UUID
     private let server: UTMRemoteClient.Remote
+    private let traffic: UTMRemoteTrafficMeter
     private let lock = NSLock()
     private var queued: [Event] = []
     private var isSending = false
     private var sequence: UInt32 = 0
 
-    init(id: UUID, server: UTMRemoteClient.Remote) {
+    init(id: UUID, server: UTMRemoteClient.Remote, traffic: UTMRemoteTrafficMeter) {
         self.id = id
         self.server = server
+        self.traffic = traffic
     }
 
     func send(_ event: Event) {
@@ -413,6 +467,7 @@ private final class InputSender: @unchecked Sendable {
 
     private func drain() async {
         while let event = next() {
+            traffic.didSend(Self.size(of: event))
             do {
                 switch event {
                 case .pointer(let point, let buttons):
@@ -428,6 +483,90 @@ private final class InputSender: @unchecked Sendable {
             } catch {
                 logger.debug("remote display input failed: \(error.localizedDescription)")
             }
+        }
+    }
+
+    /// About how many bytes an event takes on the way out: its fields, the display's ID and framing.
+    private static func size(of event: Event) -> Int {
+        let fields: Int
+        switch event {
+        case .pointer:
+            fields = 4 + 8 + 8 + 8
+        case .scroll:
+            fields = 8 + 8 + 1
+        case .key:
+            fields = 8 + 1
+        case .text(let text):
+            fields = 8 + text.utf8.count
+        }
+        return 16 + fields + UTMRemoteTrafficMeter.framing
+    }
+}
+
+/// How fast the stream comes in and input goes out, over each second while the display is open.
+final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
+    /// A message's framing on the connection: its length, ID, flags and reply token.
+    static let framing = 12
+
+    /// Bytes a second, in and out.
+    @Published private(set) var received: Double = 0
+    @Published private(set) var sent: Double = 0
+
+    private let lock = NSLock()
+    private var receivedBytes = 0
+    private var sentBytes = 0
+    private var timer: Timer?
+
+    func didReceive(_ bytes: Int) {
+        lock.lock()
+        receivedBytes += bytes
+        lock.unlock()
+    }
+
+    func didSend(_ bytes: Int) {
+        lock.lock()
+        sentBytes += bytes
+        lock.unlock()
+    }
+
+    @MainActor
+    func start() {
+        guard timer == nil else {
+            return
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.sample()
+        }
+    }
+
+    @MainActor
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        received = 0
+        sent = 0
+    }
+
+    private func sample() {
+        lock.lock()
+        let bytesIn = receivedBytes
+        let bytesOut = sentBytes
+        receivedBytes = 0
+        sentBytes = 0
+        lock.unlock()
+        received = Double(bytesIn)
+        sent = Double(bytesOut)
+    }
+
+    /// A rate for the status strip, such as 146 KB/s.
+    static func format(_ bytesPerSecond: Double) -> String {
+        switch bytesPerSecond {
+        case ..<1000:
+            return "\(Int(bytesPerSecond)) B/s"
+        case ..<1_000_000:
+            return "\(Int((bytesPerSecond / 1000).rounded())) KB/s"
+        default:
+            return String(format: "%.1f MB/s", bytesPerSecond / 1_000_000)
         }
     }
 }
@@ -446,6 +585,7 @@ struct UTMRemoteAppleDisplayView: View {
     @AppStorage("RemoteKeyboardTheme") private var theme = UTMRemoteKeyboardTheme.silver
     @AppStorage(UTMRemoteAppleDisplay.frameRateKey) private var frameRate = 60
     @AppStorage(UTMRemoteAppleDisplay.bitrateKey) private var bitrate = 0
+    @AppStorage("RemoteDisplayAudio") private var isAudioEnabled = true
     @State private var isDeckShown = true
     @State private var isFloatingKeyboardShown = false
     @State private var floatingKeyboardOffset = CGSize.zero
@@ -487,6 +627,12 @@ struct UTMRemoteAppleDisplayView: View {
         }
         .onChange(of: bitrate) { newValue in
             display.setBitrate(newValue)
+        }
+        .onChange(of: isAudioEnabled) { newValue in
+            display.setAudioEnabled(newValue)
+        }
+        .onAppear {
+            display.setAudioEnabled(isAudioEnabled)
         }
         .onDisappear {
             display.close()
@@ -556,7 +702,7 @@ struct UTMRemoteAppleDisplayView: View {
     private func statusBar(width: CGFloat, height: CGFloat, cornerRadius: CGFloat, isWide: Bool) -> some View {
         let inset = UTMRemoteMacBookLayout.cornerInset(radius: cornerRadius, atHeight: height / 2) + 10
         return VStack(alignment: .trailing, spacing: 0) {
-            UTMRemoteStatusBar(status: deviceStatus, isRelayed: display.isRelayed, isExpanded: $isToolbarExpanded)
+            UTMRemoteStatusBar(status: deviceStatus, traffic: display.traffic, isRelayed: display.isRelayed, isExpanded: $isToolbarExpanded)
                 .padding(.horizontal, inset)
                 .frame(width: width, height: height)
             if isToolbarExpanded {
@@ -616,6 +762,12 @@ struct UTMRemoteAppleDisplayView: View {
                 }
             } label: {
                 Label("Keyboard Color", systemImage: "paintpalette")
+            }
+            Toggle(isOn: $isAudioEnabled) {
+                Label("Sound", systemImage: "speaker.wave.2")
+            }
+            if let reason = display.audioUnavailableReason {
+                Text(reason)
             }
         } label: {
             Label("Display Options", systemImage: "slider.horizontal.3")
@@ -844,6 +996,7 @@ private final class UTMRemoteDeviceStatus: ObservableObject {
 /// battery on the other, and a button that opens or hides the display's buttons.
 private struct UTMRemoteStatusBar: View {
     @ObservedObject var status: UTMRemoteDeviceStatus
+    @ObservedObject var traffic: UTMRemoteTrafficMeter
     let isRelayed: Bool
     @Binding var isExpanded: Bool
 
@@ -852,6 +1005,10 @@ private struct UTMRemoteStatusBar: View {
             link
             Image(systemName: isRelayed ? "cloud" : "link")
                 .accessibilityLabel(isRelayed ? Text("Through the relay") : Text("Direct connection"))
+            Text(verbatim: "↓ \(UTMRemoteTrafficMeter.format(traffic.received))  ↑ \(UTMRemoteTrafficMeter.format(traffic.sent))")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .lineLimit(1)
+                .padding(.leading, 4)
             Spacer(minLength: 16)
             if let percent = status.batteryPercent {
                 Text(verbatim: "\(percent)%")
@@ -1075,6 +1232,11 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
 
     var hasText: Bool {
         true
+    }
+
+    /// iOS's three-finger editing gestures, undo and copy, would take the trackpad's swipes.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration {
+        .none
     }
 
     func insertText(_ text: String) {
