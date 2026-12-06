@@ -72,7 +72,12 @@ class UTMScriptingConfigImpl {
         } else if let appleConfig = config as? UTMAppleConfiguration {
             return serializeAppleConfiguration(appleConfig)
         } else {
-            fatalError()
+            // a computer behind a USB KVM has no hardware to describe
+            return [
+                "name": config.information.name,
+                "icon": config.information.iconURL?.deletingPathExtension().lastPathComponent ?? "",
+                "notes": config.information.notes ?? "",
+            ]
         }
     }
     
@@ -82,7 +87,7 @@ class UTMScriptingConfigImpl {
         } else if let _ = config as? UTMAppleConfiguration {
             try updateAppleConfiguration(from: record)
         } else {
-            fatalError()
+            throw UTMScriptingVirtualMachineImpl.ScriptingError.operationNotSupported
         }
     }
     

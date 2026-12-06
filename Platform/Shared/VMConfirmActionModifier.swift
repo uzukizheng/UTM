@@ -109,6 +109,14 @@ struct VMConfirmActionModifier: ViewModifier {
                     })
                 }
             case .confirmStopVM(let vm):
+                #if os(macOS)
+                if vm.wrapped is UTMKVMVirtualMachine {
+                    return Alert(title: Text("Do you want to disconnect from this computer? It keeps running."), primaryButton: .cancel(), secondaryButton: .default(Text("Disconnect")) {
+                        data.stop(vm: vm)
+                        onConfirm(action)
+                    })
+                }
+                #endif
                 return Alert(title: Text("Do you want to force stop this VM and lose all unsaved data?"), primaryButton: .cancel(), secondaryButton: .destructive(Text("Stop")) {
                     data.stop(vm: vm)
                     onConfirm(action)

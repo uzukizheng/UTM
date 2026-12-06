@@ -44,6 +44,7 @@ enum UTMBackend: String, CaseIterable, Codable {
     case unknown = "Unknown"
     case apple = "Apple"
     case qemu = "QEMU"
+    case kvm = "KVM"
 }
 
 enum UTMConfigurationError: Error {
@@ -130,6 +131,13 @@ extension UTMConfiguration {
             // Apple configuration
             #if os(macOS)
             return try decoder.decode(UTMAppleConfiguration.self, from: configData)
+            #else
+            throw UTMConfigurationError.invalidBackend
+            #endif
+        } else if stub.backend == .kvm {
+            // physical computer through a USB KVM
+            #if os(macOS)
+            return try decoder.decode(UTMKVMConfiguration.self, from: configData)
             #else
             throw UTMConfigurationError.invalidBackend
             #endif

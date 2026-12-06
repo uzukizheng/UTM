@@ -42,6 +42,9 @@ struct VMWizardStartView: View {
         VMWizardContent("Start") {
             Section {
                 let virtButton = Button {
+                    #if os(macOS)
+                    wizardState.useKVM = false
+                    #endif
                     wizardState.useVirtualization = true
                     wizardState.next()
                 } label: {
@@ -64,6 +67,9 @@ struct VMWizardStartView: View {
                 virtButton
 
                 Button {
+                    #if os(macOS)
+                    wizardState.useKVM = false
+                    #endif
                     wizardState.useVirtualization = false
                     wizardState.next()
                 } label: {
@@ -94,6 +100,30 @@ struct VMWizardStartView: View {
                     Text("This build does not emulation.")
                 }
             }
+            #if os(macOS)
+            Section {
+                Button {
+                    wizardState.useKVM = true
+                    wizardState.next()
+                } label: {
+                    HStack {
+                        Image(systemName: "desktopcomputer")
+                            .font(.title)
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("USB KVM")
+                                .font(.title)
+                            Text("Show and control another computer through a USB KVM such as NanoKVM-USB.")
+                                .font(.caption)
+                        }
+                        Spacer()
+                    }
+                    .padding()
+                }
+                .buttonStyle(.inList)
+            } header: {
+                Text("Physical Computer")
+            }
+            #endif
             Section {
                 Button {
                     NotificationCenter.default.post(name: NSNotification.OpenVirtualMachine, object: nil)

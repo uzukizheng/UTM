@@ -4,6 +4,9 @@
 /* Privacy - Microphone Usage Description */
 "NSMicrophoneUsageDescription" = "任何虚拟机都需要权限才能通过麦克风录音。";
 
+/* Privacy - Camera Usage Description */
+"NSCameraUsageDescription" = "需要权限才能通过 USB KVM 显示另一台电脑的屏幕。";
+
 /* No comment provided by engineer. */
 "UTM virtual machine" = "UTM 虚拟机";
 

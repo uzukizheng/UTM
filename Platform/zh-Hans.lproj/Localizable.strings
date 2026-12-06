@@ -1,3 +1,6 @@
+/* VMConfigKVMDevicesView */
+"%@ (not connected)" = "%@ (未连接)";
+
 /* No comment provided by engineer. */
 "-option value" = "-option value";
 
@@ -68,6 +71,106 @@ VMDisplayQemuTerminalWindowController */
 
 /* UTMRemoteAppleDisplay */
 "%lld Mbit/s" = "%lld Mbit/s";
+
+/* UTMKVMVirtualMachine */
+"A computer connected through a USB KVM cannot be paused or have its state saved." = "通过 USB KVM 连接的电脑无法暂停，也无法保存状态。";
+
+/* No comment provided by engineer. */
+"Baud Rate" = "波特率";
+
+/* UTMKVMSerialPort */
+"Cannot open the serial port %@: %@" = "无法打开串口 %1$@：%2$@";
+
+/* UTMKVMSerialPort */
+"Cannot send to the serial port %@: %@" = "无法向串口 %1$@ 发送数据：%2$@";
+
+/* UTMKVMSerialPort */
+"Cannot set up the serial port %@: %@" = "无法设置串口 %1$@：%2$@";
+
+/* UTMKVMVirtualMachine */
+"Choose the serial port of the KVM in the settings." = "请在设置中选择 KVM 的串口。";
+
+/* UTMKVMVirtualMachine */
+"Choose the video capture device of the KVM in the settings." = "请在设置中选择 KVM 的视频采集设备。";
+
+/* VMKVMDisplayView */
+"Computer Screen" = "电脑屏幕";
+
+/* No comment provided by engineer. */
+"Do you want to disconnect from this computer? It keeps running." = "要断开与这台电脑的连接吗？电脑本身会继续运行。";
+
+/* No comment provided by engineer. */
+"Keyboard and Mouse" = "键盘和鼠标";
+
+/* VMDisplayKVMWindowController */
+"Keyboard and mouse are not connected to the computer" = "键盘和鼠标未连接到电脑";
+
+/* No comment provided by engineer. */
+"NanoKVM-USB uses a baud rate of 57600." = "NanoKVM-USB 的波特率为 57600。";
+
+/* No comment provided by engineer. */
+"Physical Computer" = "实体电脑";
+
+/* No comment provided by engineer. */
+"Play sound" = "播放声音";
+
+/* No comment provided by engineer. */
+"Plays the sound of the computer when the video capture device has an audio input with the same name." = "视频采集设备带有同名的音频输入时，播放电脑的声音。";
+
+/* VMWizardState */
+"Please select the serial port of the KVM." = "请选择 KVM 的串口。";
+
+/* VMWizardState */
+"Please select the video capture device of the KVM." = "请选择 KVM 的视频采集设备。";
+
+/* No comment provided by engineer. */
+"Plug the KVM's host port into this Mac, and its other port and HDMI into the computer to control. Then pick the KVM's video capture device and serial port." = "将 KVM 的主控端口接到这台 Mac，另一个 USB 端口和 HDMI 接到要控制的电脑，然后选择 KVM 的视频采集设备和串口。";
+
+/* No comment provided by engineer. */
+"Refresh" = "刷新";
+
+/* No comment provided by engineer. */
+"Screen" = "屏幕";
+
+/* No comment provided by engineer. */
+"Serial Port" = "串口";
+
+/* No comment provided by engineer. */
+"Show and control another computer through a USB KVM such as NanoKVM-USB." = "通过 NanoKVM-USB 等 USB KVM 显示并控制另一台电脑。";
+
+/* VMDisplayKVMWindowController */
+"Stops showing and controlling the computer, which keeps running." = "停止显示和控制这台电脑，电脑本身会继续运行。";
+
+/* UTMKVMSerialPort */
+"The serial port %@ is in use by another app." = "串口 %@ 正被其他应用使用。";
+
+/* UTMKVMVirtualMachine */
+"The serial port %@ is not connected. Plug in the KVM, or choose its serial port in the settings." = "串口 %@ 未连接。请接上 KVM，或在设置中重新选择它的串口。";
+
+/* UTMKVMSerialPort */
+"The serial port %@ was disconnected." = "串口 %@ 已断开连接。";
+
+/* UTMKVMCapture */
+"The video capture device %@ cannot be started. It may be in use by another app." = "无法启动视频采集设备 %@，它可能正被其他应用使用。";
+
+/* UTMKVMCapture */
+"The video capture device %@ has no picture format that can be used." = "视频采集设备 %@ 没有可用的画面格式。";
+
+/* UTMKVMVirtualMachine */
+"The video capture device %@ is not connected. Plug in the KVM, or choose its video capture device in the settings." = "视频采集设备 %@ 未连接。请接上 KVM，或在设置中重新选择它的视频采集设备。";
+
+/* UTMKVMCapture */
+"The video capture device %@ was disconnected." = "视频采集设备 %@ 已断开连接。";
+
+/* VMData
+VMWizardSummaryView */
+"USB KVM" = "USB KVM";
+
+/* UTMKVMVirtualMachine */
+"UTM needs access to the camera to show the picture from the KVM. Allow UTM in System Settings > Privacy & Security > Camera." = "UTM 需要摄像头权限才能显示 KVM 的画面。请在“系统设置”>“隐私与安全性”>“摄像头”中允许 UTM。";
+
+/* No comment provided by engineer. */
+"Video Capture" = "视频采集";
 
 /* No comment provided by engineer. */
 "• " = "• ";

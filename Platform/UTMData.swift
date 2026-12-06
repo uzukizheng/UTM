@@ -615,6 +615,11 @@ enum AlertItem: Identifiable {
             copy.drives = []
             _ = try await create(config: copy)
         }
+        if let copy = copy as? UTMKVMConfiguration {
+            copy.information.name = self.newDefaultVMName(base: copy.information.name)
+            copy.information.uuid = UUID()
+            _ = try await create(config: copy)
+        }
         #endif
         showSettingsForCurrentVM()
     }

@@ -70,6 +70,9 @@ struct VMWizardView: View {
             case .summary:
                 VMWizardSummaryView(wizardState: wizardState)
                     .transition(wizardState.slide)
+            case .kvm:
+                VMWizardKVMView(wizardState: wizardState)
+                    .transition(wizardState.slide)
             }
         }
         .padding(.top)
@@ -122,6 +125,8 @@ struct VMWizardView: View {
                                 }
                             } else if let appleConfig = config as? UTMAppleConfiguration {
                                 _ = try await data.create(config: appleConfig)
+                            } else if let kvmConfig = config as? UTMKVMConfiguration {
+                                _ = try await data.create(config: kvmConfig)
                             }
                             if await wizardState.isOpenSettingsAfterCreation {
                                 await data.showSettingsForCurrentVM()

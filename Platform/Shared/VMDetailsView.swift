@@ -98,6 +98,10 @@ struct VMDetailsView: View {
                     VMSettingsView(vm: vm, config: appleConfig)
                         .environmentObject(data)
                 }
+                if let kvmConfig = vm.config as? UTMKVMConfiguration {
+                    VMSettingsView(vm: vm, config: kvmConfig)
+                        .environmentObject(data)
+                }
                 #endif
             }
             .taskOnAppear(id: vm.id) {
@@ -399,6 +403,28 @@ struct Details: View {
         return "\(forward.protocol.rawValue) \(hostAddr):\(forward.hostPort) : \(guestAddr):\(forward.guestPort)"
     }
     
+    /// Rows of a virtual machine's hardware.
+    @ViewBuilder private var systemRows: some View {
+        HStack {
+            plainLabel("Architecture", systemImage: "cpu")
+            Spacer()
+            Text(vm.detailsSystemArchitectureLabel)
+                .foregroundColor(.secondary)
+        }
+        HStack {
+            plainLabel("Machine", systemImage: "desktopcomputer")
+            Spacer()
+            Text(vm.detailsSystemTargetLabel)
+                .foregroundColor(.secondary)
+        }
+        HStack {
+            plainLabel("Memory", systemImage: "memorychip")
+            Spacer()
+            Text(vm.detailsSystemMemoryLabel)
+                .foregroundColor(.secondary)
+        }
+    }
+
     var body: some View {
         VStack {
             if vm.isShortcut {
@@ -415,24 +441,30 @@ struct Details: View {
                 Text(vm.stateLabel)
                     .foregroundColor(.secondary)
             }
-            HStack {
-                plainLabel("Architecture", systemImage: "cpu")
-                Spacer()
-                Text(vm.detailsSystemArchitectureLabel)
-                    .foregroundColor(.secondary)
+            #if os(macOS)
+            if let kvmConfig = vm.config as? UTMKVMConfiguration {
+                HStack {
+                    plainLabel("Machine", systemImage: "desktopcomputer")
+                    Spacer()
+                    Text(vm.detailsSystemTargetLabel)
+                        .foregroundColor(.secondary)
+                }
+                HStack {
+                    plainLabel("Video Capture", systemImage: "video")
+                    Spacer()
+                    OptionalSelectableText(kvmConfig.device.videoDeviceName)
+                }
+                HStack {
+                    plainLabel("Serial Port", systemImage: "cable.connector")
+                    Spacer()
+                    OptionalSelectableText(kvmConfig.device.serialPortPath)
+                }
+            } else {
+                systemRows
             }
-            HStack {
-                plainLabel("Machine", systemImage: "desktopcomputer")
-                Spacer()
-                Text(vm.detailsSystemTargetLabel)
-                    .foregroundColor(.secondary)
-            }
-            HStack {
-                plainLabel("Memory", systemImage: "memorychip")
-                Spacer()
-                Text(vm.detailsSystemMemoryLabel)
-                    .foregroundColor(.secondary)
-            }
+            #else
+            systemRows
+            #endif
             HStack {
                 plainLabel("Size", systemImage: "internaldrive")
                 Spacer()

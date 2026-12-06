@@ -7,6 +7,18 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		75E9440F21111942C236D92D /* UTMKVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 280FAFB17047F83399BF1F5A /* UTMKVMTests.swift */; };
+		B0E00A3CD50BBE0261071F7D /* VMWizardKVMView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDA022925D0BFC97FF97CCA2 /* VMWizardKVMView.swift */; };
+		7A9F1B11A75C8D90F1F9D673 /* VMConfigKVMDevicesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F031449F403CD21F55531C5 /* VMConfigKVMDevicesView.swift */; };
+		D2252CFDA6ADBF027740C899 /* VMKVMDisplayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82E850FF4AD745D904F04618 /* VMKVMDisplayView.swift */; };
+		53CC26A23E8E5721A38CD44E /* VMDisplayKVMWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCE02A8E0F87BCC70214F002 /* VMDisplayKVMWindowController.swift */; };
+		DC2E450DD9647F1E7245B7A0 /* UTMKVMConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC85A832FD49E974DCCD4BD2 /* UTMKVMConfiguration.swift */; };
+		A68A3C2463AD15F101EF321F /* UTMKVMKeyMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FE1867F854C25F9B2A02EA4 /* UTMKVMKeyMap.swift */; };
+		587A95ED95DB7C0C6157B0C5 /* UTMKVMProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAFC2C9D439EA907A5BA2C7B /* UTMKVMProtocol.swift */; };
+		7B00144E0F848C1182D82F04 /* UTMKVMSerialPort.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D72A938D485EC2291E3BB31 /* UTMKVMSerialPort.swift */; };
+		06FB6EA2CF2A55DE98BCDBB2 /* UTMKVMCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C9F28E26F6194AD4D02A7B3 /* UTMKVMCapture.swift */; };
+		5C20745878536D24A74C84B5 /* UTMKVMDevice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EA52789B29EDE0F7B3DA05C /* UTMKVMDevice.swift */; };
+		960737C7313B6EE9F57115E8 /* UTMKVMVirtualMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76BF89AED8E24D751E5F62A9 /* UTMKVMVirtualMachine.swift */; };
 		D34F3AF775C8982B4CC46BF1 /* UTMRemoteMacKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = E494767116818F8D90AD97F1 /* UTMRemoteMacKeyboard.swift */; };
 		FB85E647A4D0E30ED7423A80 /* UTMRemoteAppleDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F3230BA8388FD990917BA88 /* UTMRemoteAppleDisplay.swift */; };
 		917D06132CA0EB1AC3BB8708 /* VMDisplayAppleDisplayWindowController+RemoteDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 761539373EEC51A5192AA9AA /* VMDisplayAppleDisplayWindowController+RemoteDisplay.swift */; };
@@ -2027,6 +2039,7 @@
 		847BF9A92A49C783000BD9AA /* VMData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMData.swift; sourceTree = "<group>"; };
 		84818C0B2898A07A009EDB67 /* AVFAudio.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFAudio.framework; path = System/Library/Frameworks/AVFAudio.framework; sourceTree = SDKROOT; };
 		848308D4278A1F2200E3E474 /* Virtualization.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Virtualization.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX12.1.sdk/System/Library/Frameworks/Virtualization.framework; sourceTree = DEVELOPER_DIR; };
+		FC85A832FD49E974DCCD4BD2 /* UTMKVMConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMConfiguration.swift; sourceTree = "<group>"; };
 		848A98AF286A0F74006F0550 /* UTMAppleConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMAppleConfiguration.swift; sourceTree = "<group>"; };
 		848A98B1286A0FDE006F0550 /* UTMAppleConfigurationSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMAppleConfigurationSystem.swift; sourceTree = "<group>"; };
 		848A98B3286A1215006F0550 /* UTMAppleConfigurationVirtualization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMAppleConfigurationVirtualization.swift; sourceTree = "<group>"; };
@@ -2078,6 +2091,7 @@
 		84C5068528CA5702007CE8FF /* Hypervisor.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Hypervisor.framework; path = "$(SYSROOT_DIR)/Frameworks/Hypervisor.framework"; sourceTree = "<group>"; };
 		84C584DE268E95B3000FCABF /* UTMLegacyAppleConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMLegacyAppleConfiguration.swift; sourceTree = "<group>"; };
 		84C584E2268F8AE7000FCABF /* VMQEMUSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMQEMUSettingsView.swift; sourceTree = "<group>"; };
+		0F031449F403CD21F55531C5 /* VMConfigKVMDevicesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMConfigKVMDevicesView.swift; sourceTree = "<group>"; };
 		84C584E4268F8C65000FCABF /* VMAppleSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMAppleSettingsView.swift; sourceTree = "<group>"; };
 		84C584EA268FA6D1000FCABF /* VMConfigAppleSystemView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMConfigAppleSystemView.swift; sourceTree = "<group>"; };
 		84C60FB62681A41B00B58C00 /* VMToolbarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMToolbarView.swift; sourceTree = "<group>"; };
@@ -2093,6 +2107,8 @@
 		84E3A8F9293DB4D40024A740 /* utmctl-unsigned.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "utmctl-unsigned.entitlements"; sourceTree = "<group>"; };
 		84E3A91A2946D2590024A740 /* UTMMenuBarExtraScene.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMMenuBarExtraScene.swift; sourceTree = "<group>"; };
 		84E6F6FC289319AE00080EEF /* VMToolbarDisplayMenuView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMToolbarDisplayMenuView.swift; sourceTree = "<group>"; };
+		CCE02A8E0F87BCC70214F002 /* VMDisplayKVMWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMDisplayKVMWindowController.swift; sourceTree = "<group>"; };
+		82E850FF4AD745D904F04618 /* VMKVMDisplayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMKVMDisplayView.swift; sourceTree = "<group>"; };
 		84F746B8276FF40900A20C87 /* VMDisplayAppleWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMDisplayAppleWindowController.swift; sourceTree = "<group>"; };
 		84F746BA276FF70700A20C87 /* VMDisplayQemuDisplayController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMDisplayQemuDisplayController.swift; sourceTree = "<group>"; };
 		84F909FE289488F90008DBE2 /* MenuLabel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuLabel.swift; sourceTree = "<group>"; };
@@ -2309,6 +2325,12 @@
 		CE88A15F2E24B2B400EAA28E /* UTMInputIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMInputIntent.swift; sourceTree = "<group>"; };
 		CE88A1632E24E4C000EAA28E /* VMKeyboardMap.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VMKeyboardMap.h; sourceTree = "<group>"; };
 		CE88A1642E24E4C000EAA28E /* VMKeyboardMap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = VMKeyboardMap.m; sourceTree = "<group>"; };
+		76BF89AED8E24D751E5F62A9 /* UTMKVMVirtualMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMVirtualMachine.swift; sourceTree = "<group>"; };
+		7EA52789B29EDE0F7B3DA05C /* UTMKVMDevice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMDevice.swift; sourceTree = "<group>"; };
+		2C9F28E26F6194AD4D02A7B3 /* UTMKVMCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMCapture.swift; sourceTree = "<group>"; };
+		5D72A938D485EC2291E3BB31 /* UTMKVMSerialPort.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMSerialPort.swift; sourceTree = "<group>"; };
+		BAFC2C9D439EA907A5BA2C7B /* UTMKVMProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMProtocol.swift; sourceTree = "<group>"; };
+		8FE1867F854C25F9B2A02EA4 /* UTMKVMKeyMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMKeyMap.swift; sourceTree = "<group>"; };
 		CE928C2926ABE6690099F293 /* UTMAppleVirtualMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMAppleVirtualMachine.swift; sourceTree = "<group>"; };
 		CE928C3026ACCDEA0099F293 /* VMAppleRemovableDrivesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMAppleRemovableDrivesView.swift; sourceTree = "<group>"; };
 		CE9375A024BBDDD10074066F /* VMConfigDriveDetailsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMConfigDriveDetailsView.swift; sourceTree = "<group>"; };
@@ -2419,6 +2441,7 @@
 		CEEF26A62CEDAEEA003F7B8C /* UTMDownloadMacSupportToolsTask.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMDownloadMacSupportToolsTask.swift; sourceTree = "<group>"; };
 		CEF01DB12B6724A300725A0F /* UTMSpiceVirtualMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMSpiceVirtualMachine.swift; sourceTree = "<group>"; };
 		CEF01DB62B674BF000725A0F /* UTMPipeInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMPipeInterface.swift; sourceTree = "<group>"; };
+		CDA022925D0BFC97FF97CCA2 /* VMWizardKVMView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMWizardKVMView.swift; sourceTree = "<group>"; };
 		CEF0300526A25A6900667B63 /* VMWizardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMWizardView.swift; sourceTree = "<group>"; };
 		CEF0304C26A2AFBE00667B63 /* BigButtonStyle.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = BigButtonStyle.swift; sourceTree = "<group>"; };
 		CEF0304D26A2AFBE00667B63 /* Spinner.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Spinner.swift; sourceTree = "<group>"; };
@@ -2534,6 +2557,7 @@
 		A7895C10E5D44B2F8C1A0002 /* AppleVMCloneTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleVMCloneTests.swift; sourceTree = "<group>"; };
 		F002E4D45F164405A2B13860 /* AppleVMRegistryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleVMRegistryTests.swift; sourceTree = "<group>"; };
 		D8B0B35E5C33432BB8AE296C /* AppleVMInstallErrorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleVMInstallErrorTests.swift; sourceTree = "<group>"; };
+		280FAFB17047F83399BF1F5A /* UTMKVMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMKVMTests.swift; sourceTree = "<group>"; };
 		3E9A6C2D8B4F4A17A5D0E6B9 /* UTMPasteboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMPasteboardTests.swift; sourceTree = "<group>"; };
 		6D2A9C4E1B8F4E7A9C3D5B21 /* VMMetalViewKeyboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMMetalViewKeyboardTests.swift; sourceTree = "<group>"; };
 		6E3B9F2A1C4D4E7B8A5F0D21 /* VMDisplayAppleScreenshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMDisplayAppleScreenshotTests.swift; sourceTree = "<group>"; };
@@ -3058,6 +3082,8 @@
 				CE5A7E102E9F4A1100C0FFEE /* VMDisplayWindow.swift */,
 				CE612AC524D3B50700FA6300 /* VMDisplayWindowController.swift */,
 				84F746B8276FF40900A20C87 /* VMDisplayAppleWindowController.swift */,
+				82E850FF4AD745D904F04618 /* VMKVMDisplayView.swift */,
+				CCE02A8E0F87BCC70214F002 /* VMDisplayKVMWindowController.swift */,
 				845F170A289CB07200944904 /* VMDisplayAppleDisplayWindowController.swift */,
 				761539373EEC51A5192AA9AA /* VMDisplayAppleDisplayWindowController+RemoteDisplay.swift */,
 				845F1708289CA15C00944904 /* VMDisplayAppleTerminalWindowController.swift */,
@@ -3238,12 +3264,14 @@
 				84A381A9268CB30C0048EE4D /* VMDrivesSettingsView.swift */,
 				CE928C3026ACCDEA0099F293 /* VMAppleRemovableDrivesView.swift */,
 				84C584E4268F8C65000FCABF /* VMAppleSettingsView.swift */,
+				0F031449F403CD21F55531C5 /* VMConfigKVMDevicesView.swift */,
 				CE7B3A102EA1B00000C0FFEE /* MultilineTextField.swift */,
 				845F1706289B5E2600944904 /* VMAppleSettingsAddDeviceMenuView.swift */,
 				846F8D572E3850620037162B /* VMKeyboardShortcutsView.swift */,
 				84C584E2268F8AE7000FCABF /* VMQEMUSettingsView.swift */,
 				CE2D953D24AD4F980059923A /* VMSettingsView.swift */,
 				CEF0300526A25A6900667B63 /* VMWizardView.swift */,
+				CDA022925D0BFC97FF97CCA2 /* VMWizardKVMView.swift */,
 				84BB99392899E8D500DF28B2 /* VMHeadlessSessionState.swift */,
 				CEFE96762B69A7CC000F00C9 /* VMRemoteSessionState.swift */,
 				53A0BDD426D79FE40010EDC5 /* SavePanel.swift */,
@@ -3311,6 +3339,7 @@
 				848D99BB28636AC90055C215 /* UTMConfigurationDrive.swift */,
 				03FA9C712B9BBDB000C53A5A /* UTMConfigurationHostNetwork.swift */,
 				848A98AF286A0F74006F0550 /* UTMAppleConfiguration.swift */,
+				FC85A832FD49E974DCCD4BD2 /* UTMKVMConfiguration.swift */,
 				848A98BF286A20E3006F0550 /* UTMAppleConfigurationBoot.swift */,
 				848A98B1286A0FDE006F0550 /* UTMAppleConfigurationSystem.swift */,
 				848A98BB286A1930006F0550 /* UTMAppleConfigurationSharedDirectory.swift */,
@@ -3436,6 +3465,12 @@
 				0CBB52BFA0D55FDEC6497878 /* UTMAppleSnapshotBackend.swift */,
 				CE020BB524B14F8400B44AB6 /* UTMVirtualMachine.swift */,
 				CE928C2926ABE6690099F293 /* UTMAppleVirtualMachine.swift */,
+				8FE1867F854C25F9B2A02EA4 /* UTMKVMKeyMap.swift */,
+				BAFC2C9D439EA907A5BA2C7B /* UTMKVMProtocol.swift */,
+				5D72A938D485EC2291E3BB31 /* UTMKVMSerialPort.swift */,
+				2C9F28E26F6194AD4D02A7B3 /* UTMKVMCapture.swift */,
+				7EA52789B29EDE0F7B3DA05C /* UTMKVMDevice.swift */,
+				76BF89AED8E24D751E5F62A9 /* UTMKVMVirtualMachine.swift */,
 				4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */,
 				841E999728AC817D003C6CB6 /* UTMQemuVirtualMachine.swift */,
 				CEF01DB12B6724A300725A0F /* UTMSpiceVirtualMachine.swift */,
@@ -3693,6 +3728,7 @@
 				A7895C10E5D44B2F8C1A0002 /* AppleVMCloneTests.swift */,
 				F002E4D45F164405A2B13860 /* AppleVMRegistryTests.swift */,
 				3E9A6C2D8B4F4A17A5D0E6B9 /* UTMPasteboardTests.swift */,
+				280FAFB17047F83399BF1F5A /* UTMKVMTests.swift */,
 				9A4D1E7C3B6F4D58A2C8F0E1 /* UTMAppleConfigurationAudioTests.swift */,
 				4F0B34177E894AFB81641614 /* VMLifecycleTests.swift */,
 				6D2A9C4E1B8F4E7A9C3D5B21 /* VMMetalViewKeyboardTests.swift */,
@@ -4571,6 +4607,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				75E9440F21111942C236D92D /* UTMKVMTests.swift in Sources */,
 				A7895C10E5D44B2F8C1A0001 /* AppleVMCloneTests.swift in Sources */,
 				0A176EF06DEA4763B25BE32F /* AppleVMRegistryTests.swift in Sources */,
 				A424F286AA854F7688955447 /* AppleVMInstallErrorTests.swift in Sources */,
@@ -4844,6 +4881,17 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B0E00A3CD50BBE0261071F7D /* VMWizardKVMView.swift in Sources */,
+				7A9F1B11A75C8D90F1F9D673 /* VMConfigKVMDevicesView.swift in Sources */,
+				D2252CFDA6ADBF027740C899 /* VMKVMDisplayView.swift in Sources */,
+				53CC26A23E8E5721A38CD44E /* VMDisplayKVMWindowController.swift in Sources */,
+				DC2E450DD9647F1E7245B7A0 /* UTMKVMConfiguration.swift in Sources */,
+				A68A3C2463AD15F101EF321F /* UTMKVMKeyMap.swift in Sources */,
+				587A95ED95DB7C0C6157B0C5 /* UTMKVMProtocol.swift in Sources */,
+				7B00144E0F848C1182D82F04 /* UTMKVMSerialPort.swift in Sources */,
+				06FB6EA2CF2A55DE98BCDBB2 /* UTMKVMCapture.swift in Sources */,
+				5C20745878536D24A74C84B5 /* UTMKVMDevice.swift in Sources */,
+				960737C7313B6EE9F57115E8 /* UTMKVMVirtualMachine.swift in Sources */,
 				917D06132CA0EB1AC3BB8708 /* VMDisplayAppleDisplayWindowController+RemoteDisplay.swift in Sources */,
 				4D447CD9CA7B970C295BA159 /* UTMRemoteDisplaySession.swift in Sources */,
 				947DDF020475E2433DDC2A21 /* VMConfigQEMUCommandLineView.swift in Sources */,

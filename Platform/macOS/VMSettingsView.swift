@@ -30,6 +30,8 @@ struct VMSettingsView<Config: UTMConfiguration>: View {
                     VMQEMUSettingsView(config: config as! UTMQemuConfiguration)
                 } else if config is UTMAppleConfiguration {
                     VMAppleSettingsView(config: config as! UTMAppleConfiguration)
+                } else if config is UTMKVMConfiguration {
+                    VMKVMSettingsView(config: config as! UTMKVMConfiguration)
                 }
             }.listStyle(.sidebar)
             Text("")

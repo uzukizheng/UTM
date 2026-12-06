@@ -50,14 +50,19 @@ struct VMWizardSummaryView: View {
                 Form {
                     info
                     Divider()
-                    system
-                        .disabled(true)
-                    Divider()
-                    boot
-                        .disabled(true)
-                    Divider()
-                    sharing
-                        .disabled(true)
+                    if wizardState.useKVM {
+                        kvm
+                            .disabled(true)
+                    } else {
+                        system
+                            .disabled(true)
+                        Divider()
+                        boot
+                            .disabled(true)
+                        Divider()
+                        sharing
+                            .disabled(true)
+                    }
                 }
                 .padding([.top, .trailing])
             }
@@ -88,6 +93,11 @@ struct VMWizardSummaryView: View {
         .navigationTitle(Text("Summary"))
         #endif
         .onAppear {
+            #if os(macOS)
+            if wizardState.name == nil && wizardState.useKVM {
+                wizardState.name = data.newDefaultVMName(base: wizardState.kvmDevice.videoDeviceName ?? NSLocalizedString("USB KVM", comment: "VMWizardSummaryView"))
+            }
+            #endif
             if wizardState.name == nil {
                 let os = wizardState.operatingSystem
                 if os == .Other {
@@ -156,6 +166,16 @@ struct VMWizardSummaryView: View {
         }
     }
     
+    #if os(macOS)
+    var kvm: some View {
+        Group {
+            TextField("Engine", text: .constant(NSLocalizedString("USB KVM", comment: "VMWizardSummaryView")))
+            TextField("Video Capture", text: .constant(wizardState.kvmDevice.videoDeviceName ?? ""))
+            TextField("Serial Port", text: .constant(wizardState.kvmDevice.serialPortPath ?? ""))
+        }
+    }
+    #endif
+
     var sharing: some View {
         Group {
             Toggle("Share Directory", isOn: .constant(wizardState.sharingDirectoryURL != nil))

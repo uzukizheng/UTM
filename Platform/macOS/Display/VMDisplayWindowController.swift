@@ -550,7 +550,7 @@ extension VMDisplayWindowController: NSToolbarItemValidation {
 
 // MARK: - Stop menu
 extension VMDisplayWindowController {
-    private func updateStopButtonMenu(_ menu: NSMenu) {
+    @objc dynamic func updateStopButtonMenu(_ menu: NSMenu) {
         menu.autoenablesItems = false
         let item1 = NSMenuItem()
         item1.title = NSLocalizedString("Request power down", comment: "VMDisplayWindowController")

@@ -38,6 +38,9 @@ extension UTMData {
                     }
                 }
             }
+            if let kvm = vm.wrapped as? UTMKVMVirtualMachine {
+                window = VMDisplayKVMWindowController(vm: kvm, onClose: close)
+            }
             if let qvm = vm.wrapped as? UTMQemuVirtualMachine {
                 if !qvm.config.displays.isEmpty {
                     window = VMDisplayQemuMetalWindowController(vm: qvm, onClose: close)

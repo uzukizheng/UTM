@@ -36,6 +36,9 @@ enum VMWizardPage: Int, Identifiable {
     case drives
     case sharing
     case summary
+    #if os(macOS)
+    case kvm
+    #endif
 }
 
 enum VMWizardOS: Identifiable, CaseIterable {
@@ -187,6 +190,11 @@ struct AlertMessage: Identifiable {
     @Published var isOpenSettingsAfterCreation: Bool = false
     @Published var useNvmeAsDiskInterface = false
     @Published var machineProperties: String?
+    #if os(macOS)
+    /// Set when the new VM is a physical computer behind a USB KVM.
+    @Published var useKVM: Bool = false
+    @Published var kvmDevice = UTMKVMConfigurationDevice()
+    #endif
 
     /// SwiftUI BUG: on macOS 12, when VoiceOver is enabled and isBusy changes the disable state of a button being clicked, 
     var isNeverDisabledWorkaround: Bool {
@@ -240,6 +248,23 @@ struct AlertMessage: Identifiable {
         switch currentPage {
         case .start:
             nextPage = .operatingSystem
+            #if os(macOS)
+            if useKVM {
+                nextPage = .kvm
+            }
+            #endif
+        #if os(macOS)
+        case .kvm:
+            guard kvmDevice.videoDeviceID != nil else {
+                alertMessage = AlertMessage(NSLocalizedString("Please select the video capture device of the KVM.", comment: "VMWizardState"))
+                return
+            }
+            guard kvmDevice.serialPortPath != nil else {
+                alertMessage = AlertMessage(NSLocalizedString("Please select the serial port of the KVM.", comment: "VMWizardState"))
+                return
+            }
+            nextPage = .summary
+        #endif
         case .operatingSystem:
             nextPage = .hardware
         case .hardware:
@@ -600,6 +625,14 @@ struct AlertMessage: Identifiable {
         guard name != nil else {
             throw VMWizardError.nameEmpty
         }
+        #if os(macOS)
+        if useKVM {
+            let config = UTMKVMConfiguration()
+            config.information.name = name!
+            config.device = kvmDevice
+            return config
+        }
+        #endif
         if useVirtualization && useAppleVirtualization {
             #if os(macOS)
             return try generateAppleConfig()

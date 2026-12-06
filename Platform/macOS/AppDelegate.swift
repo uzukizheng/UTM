@@ -44,7 +44,8 @@ enum UTMQuitPolicy: Int {
         guard let vmList = data?.vmWindows.keys else {
             return []
         }
-        return vmList.filter({ $0.wrapped?.state == .started || ($0.wrapped?.state == .paused && !$0.hasSuspendState) })
+        // a computer behind a KVM keeps running without UTM, so there is nothing to save or shut down
+        return vmList.filter({ !($0.wrapped is UTMKVMVirtualMachine) && ($0.wrapped?.state == .started || ($0.wrapped?.state == .paused && !$0.hasSuspendState)) })
     }
     
     @MainActor
@@ -93,7 +94,7 @@ enum UTMQuitPolicy: Int {
                 handleTerminateAfterSaving(candidates: runningList, sender: sender)
             }
             return .terminateLater
-        } else if vmList.allSatisfy({ !$0.isLoaded || $0.wrapped?.state == .stopped }) { // All VMs are stopped or suspended
+        } else if vmList.allSatisfy({ !$0.isLoaded || $0.wrapped?.state == .stopped || $0.wrapped is UTMKVMVirtualMachine }) { // All VMs are stopped or suspended
             return .terminateNow
         } else { // There could be some VMs in other states (starting, pausing, etc.)
             return .terminateCancel
@@ -295,6 +296,11 @@ enum UTMQuitPolicy: Int {
     }
     
     func applicationWillTerminate(_ notification: Notification) {
+        /// Let go of any key or button still held on a computer behind a KVM
+        let kvmList = data?.vmWindows.keys.compactMap({ $0.wrapped as? UTMKVMVirtualMachine }) ?? []
+        for kvm in kvmList {
+            kvm.releaseInput()
+        }
         /// Synchronize registry
         UTMRegistry.shared.sync()
         /// Give the host its Caps Lock back if a VM still has input captured

@@ -146,6 +146,9 @@ import SwiftUI
         if let appleConfig = config as? UTMAppleConfiguration {
             wrapped = try UTMAppleVirtualMachine(newForConfiguration: appleConfig, destinationUrl: destinationUrl)
         }
+        if let kvmConfig = config as? UTMKVMConfiguration {
+            wrapped = try UTMKVMVirtualMachine(newForConfiguration: kvmConfig, destinationUrl: destinationUrl)
+        }
         #endif
         subscribeToChildren()
     }
@@ -178,6 +181,9 @@ import SwiftUI
         #if os(macOS)
         if let appleConfig = config as? UTMAppleConfiguration {
             loaded = try UTMAppleVirtualMachine(packageUrl: url, configuration: appleConfig, isShortcut: isShortcut(url))
+        }
+        if let kvmConfig = config as? UTMKVMConfiguration {
+            loaded = try UTMKVMVirtualMachine(packageUrl: url, configuration: kvmConfig, isShortcut: isShortcut(url))
         }
         #endif
         guard let vm = loaded else {
@@ -234,6 +240,11 @@ import SwiftUI
         #if os(macOS)
         if let appleConfig = wrapped?.config as? UTMAppleConfiguration {
             s.append(appleConfig.objectWillChange.sink { [weak self] _ in
+                self?.objectWillChange.send()
+            })
+        }
+        if let kvmConfig = wrapped?.config as? UTMKVMConfiguration {
+            s.append(kvmConfig.objectWillChange.sink { [weak self] _ in
                 self?.objectWillChange.send()
             })
         }
@@ -369,6 +380,9 @@ extension VMData {
         #if os(macOS)
         if let appleConfig = config as? UTMAppleConfiguration {
             return appleConfig.system.boot.operatingSystem.rawValue
+        }
+        if config is UTMKVMConfiguration {
+            return NSLocalizedString("USB KVM", comment: "VMData")
         }
         #endif
         return unavailable
