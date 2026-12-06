@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		7CC91A2CC73E530435A7D11E /* UTMRemoteAudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BE5835E9C4F27E9A7D49297 /* UTMRemoteAudioPlayer.swift */; };
+		8ED1AD545668ABBC90FD310F /* UTMRemoteAudioSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20F37B2FD71407FF3698C4B /* UTMRemoteAudioSession.swift */; };
 		D34F3AF775C8982B4CC46BF1 /* UTMRemoteMacKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = E494767116818F8D90AD97F1 /* UTMRemoteMacKeyboard.swift */; };
 		FB85E647A4D0E30ED7423A80 /* UTMRemoteAppleDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F3230BA8388FD990917BA88 /* UTMRemoteAppleDisplay.swift */; };
 		917D06132CA0EB1AC3BB8708 /* VMDisplayAppleDisplayWindowController+RemoteDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 761539373EEC51A5192AA9AA /* VMDisplayAppleDisplayWindowController+RemoteDisplay.swift */; };
@@ -2316,6 +2318,7 @@
 		CE9A352D26533A51005077CF /* JailbreakInterposer.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = JailbreakInterposer.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		CE9A353026533A52005077CF /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		CE9A353F26533AE6005077CF /* JailbreakInterposer.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = JailbreakInterposer.c; sourceTree = "<group>"; };
+		A20F37B2FD71407FF3698C4B /* UTMRemoteAudioSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteAudioSession.swift; sourceTree = "<group>"; };
 		D10F686A135038BB44EB1FFE /* UTMRemoteDisplaySession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteDisplaySession.swift; sourceTree = "<group>"; };
 		CE9B153E2B11A63E003A32DD /* UTMRemoteServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteServer.swift; sourceTree = "<group>"; };
 		CE9B15402B11A74E003A32DD /* UTMRemoteKeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteKeyManager.swift; sourceTree = "<group>"; };
@@ -2405,6 +2408,7 @@
 		CEE0421024418F2E0001680F /* UTMLegacyQemuConfiguration+Miscellaneous.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "UTMLegacyQemuConfiguration+Miscellaneous.h"; sourceTree = "<group>"; };
 		CEE0421124418F2E0001680F /* UTMLegacyQemuConfiguration+Miscellaneous.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "UTMLegacyQemuConfiguration+Miscellaneous.m"; sourceTree = "<group>"; };
 		CEE06B262B2FC89400A811AE /* UTMServerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMServerView.swift; sourceTree = "<group>"; };
+		6BE5835E9C4F27E9A7D49297 /* UTMRemoteAudioPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteAudioPlayer.swift; sourceTree = "<group>"; };
 		E494767116818F8D90AD97F1 /* UTMRemoteMacKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteMacKeyboard.swift; sourceTree = "<group>"; };
 		4F3230BA8388FD990917BA88 /* UTMRemoteAppleDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteAppleDisplay.swift; sourceTree = "<group>"; };
 		CEE06B282B30013500A811AE /* UTMRemoteConnectView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMRemoteConnectView.swift; sourceTree = "<group>"; };
@@ -3275,6 +3279,7 @@
 				CEE06B282B30013500A811AE /* UTMRemoteConnectView.swift */,
 				4F3230BA8388FD990917BA88 /* UTMRemoteAppleDisplay.swift */,
 				E494767116818F8D90AD97F1 /* UTMRemoteMacKeyboard.swift */,
+				6BE5835E9C4F27E9A7D49297 /* UTMRemoteAudioPlayer.swift */,
 				84CE3DB02904C7A100FF068B /* UTMSettingsView.swift */,
 				CE2D954D24AD4F980059923A /* VMConfigNetworkPortForwardView.swift */,
 				84CF5DD2288DCE6400D01721 /* VMDisplayHostedView.swift */,
@@ -3523,6 +3528,7 @@
 				CE70E8D42B648FBE007FA787 /* UTMRemoteSpiceVirtualMachine.swift */,
 				CE9B153E2B11A63E003A32DD /* UTMRemoteServer.swift */,
 				D10F686A135038BB44EB1FFE /* UTMRemoteDisplaySession.swift */,
+				A20F37B2FD71407FF3698C4B /* UTMRemoteAudioSession.swift */,
 				CE9B15452B12A87E003A32DD /* GenerateKey.h */,
 				CE9B15462B12A87E003A32DD /* GenerateKey.c */,
 				CECF02562B706ADD00409FC0 /* UTMRemoteConnectInterface.h */,
@@ -4844,6 +4850,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				8ED1AD545668ABBC90FD310F /* UTMRemoteAudioSession.swift in Sources */,
 				917D06132CA0EB1AC3BB8708 /* VMDisplayAppleDisplayWindowController+RemoteDisplay.swift in Sources */,
 				4D447CD9CA7B970C295BA159 /* UTMRemoteDisplaySession.swift in Sources */,
 				947DDF020475E2433DDC2A21 /* VMConfigQEMUCommandLineView.swift in Sources */,
@@ -5280,6 +5287,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				7CC91A2CC73E530435A7D11E /* UTMRemoteAudioPlayer.swift in Sources */,
 				D34F3AF775C8982B4CC46BF1 /* UTMRemoteMacKeyboard.swift in Sources */,
 				FB85E647A4D0E30ED7423A80 /* UTMRemoteAppleDisplay.swift in Sources */,
 				5324DE20FD9339463499B17C /* VMConfigQEMUCommandLineView.swift in Sources */,

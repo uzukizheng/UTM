@@ -45,6 +45,7 @@ enum UTMRemoteMessageServer: UInt8, MessageID {
     case sendDisplayKey
     case sendDisplayText
     case configureDisplay
+    case configureDisplayAudio
 }
 
 
@@ -59,6 +60,7 @@ enum UTMRemoteMessageClient: UInt8, MessageID {
     case displayFrame
     case displayDidChangeFormat
     case displayDidClose
+    case displayAudio
 }
 
 extension UTMRemoteMessageServer {
@@ -414,6 +416,22 @@ extension UTMRemoteMessageServer {
             let diagnostics: String
         }
     }
+
+    /// Turns the sound of an open display on or off. A display starts without sound, so a client
+    /// that never asks for it never gets a message it does not know.
+    struct ConfigureDisplayAudio: Message {
+        static let id = UTMRemoteMessageServer.configureDisplayAudio
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            let isEnabled: Bool
+        }
+
+        struct Reply: Serializable, Codable {
+            /// Why there is no sound, such as the Mac not letting UTM record it; nil when it plays.
+            let unavailableReason: String?
+        }
+    }
 }
 
 extension Serializable where Self == UTMRemoteMessageServer.GetQEMUConfiguration.Reply {
@@ -591,6 +609,26 @@ extension UTMRemoteMessageClient {
         }
 
         struct Reply: Serializable, Codable {}
+    }
+
+    /// A stretch of an open display's sound, once the client asked for it. The client's reply
+    /// acknowledges it: the server drops sound rather than let a queue build up.
+    struct DisplayAudio: Message {
+        static let id = UTMRemoteMessageClient.displayAudio
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            /// Counts the messages sent, with no gaps.
+            let sequence: UInt32
+            let sampleRate: Double
+            let channels: Int
+            /// The encoder's magic cookie, which the decoder needs.
+            let magicCookie: Data
+            /// AAC packets of 1024 frames each, in order.
+            let packets: [Data]
+        }
+
+        typealias Reply = SerializableVoid
     }
 }
 

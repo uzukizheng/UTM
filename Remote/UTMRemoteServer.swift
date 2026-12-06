@@ -862,6 +862,8 @@ extension UTMRemoteServer {
                 return try await _sendDisplayText(parameters: .decode(data)).encode()
             case .configureDisplay:
                 return try await _configureDisplay(parameters: .decode(data)).encode()
+            case .configureDisplayAudio:
+                return try await _configureDisplayAudio(parameters: .decode(data)).encode()
             }
         }
 
@@ -1092,6 +1094,10 @@ extension UTMRemoteServer {
 
         private func _configureDisplay(parameters: M.ConfigureDisplay.Request) async throws -> M.ConfigureDisplay.Reply {
             .init(diagnostics: try await client.displaySession(of: parameters.id).configure(parameters))
+        }
+
+        private func _configureDisplayAudio(parameters: M.ConfigureDisplayAudio.Request) async throws -> M.ConfigureDisplayAudio.Reply {
+            .init(unavailableReason: try await client.displaySession(of: parameters.id).setAudio(isEnabled: parameters.isEnabled))
         }
     }
 }

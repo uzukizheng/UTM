@@ -57,6 +57,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private let input: InputSender
     /// How fast the stream comes in and input goes out.
     let traffic = UTMRemoteTrafficMeter()
+    private let audioPlayer = UTMRemoteAudioPlayer()
 
     @MainActor @Published private(set) var size = CGSize.zero
     /// Where the pointer is, from 0 to 1 of the frame from the top left: where this device last put it.
@@ -69,6 +70,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     @MainActor private(set) var frameRate = 60
     /// Bits a second this device asked for: 0 lets the Mac adapt it to the link.
     @MainActor private(set) var bitrate = 0
+    @MainActor private(set) var isAudioEnabled = false
+    /// Why the Mac sends no sound, when it was asked to.
+    @MainActor @Published private(set) var audioUnavailableReason: String?
     /// Whether the stream comes through the relay rather than straight from the Mac.
     var isRelayed: Bool {
         server.isRelayed
@@ -129,13 +133,44 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 isStartingOver = true
             }
             size = CGSize(width: reply.width, height: reply.height)
-            // the new stream adapts its bitrate, unless this device fixed one
+            // the new stream adapts its bitrate, unless this device fixed one, and has no sound yet
             requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
+            if isAudioEnabled {
+                setAudioEnabled(true)
+            }
         } catch {
             // the Mac closed the old stream before it tried to open this one
             unregister()
             isOpen = false
             closedReason = error.localizedDescription
+        }
+    }
+
+    /// Turns the sound on or off. The Mac sends sound only to a client that asks for it.
+    @MainActor
+    func setAudioEnabled(_ isEnabled: Bool) {
+        isAudioEnabled = isEnabled
+        audioUnavailableReason = nil
+        if isEnabled {
+            audioPlayer.enable()
+        } else {
+            audioPlayer.stop()
+        }
+        guard isOpen else {
+            return
+        }
+        let server = server
+        let id = id
+        Task { @MainActor in
+            let reason: String?
+            do {
+                reason = try await server.configureDisplayAudio(id: id, isEnabled: isEnabled)
+            } catch {
+                reason = isEnabled ? error.localizedDescription : nil
+            }
+            if isAudioEnabled == isEnabled {
+                audioUnavailableReason = reason
+            }
         }
     }
 
@@ -160,6 +195,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
         isOpen = false
         traffic.stop()
+        audioPlayer.stop()
         unregister()
         let server = server
         let id = id
@@ -183,6 +219,13 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     }
 
     // MARK: - From the Mac
+
+    func receiveAudio(_ audio: UTMRemoteMessageClient.DisplayAudio.Request) {
+        // the packets, their framing and the rest of the message in; the empty reply out
+        traffic.didReceive(audio.packets.reduce(0) { $0 + $1.count + 8 } + audio.magicCookie.count + 48 + UTMRemoteTrafficMeter.framing)
+        traffic.didSend(UTMRemoteTrafficMeter.framing)
+        audioPlayer.play(packets: audio.packets, sequence: audio.sequence, sampleRate: audio.sampleRate, channels: audio.channels, magicCookie: audio.magicCookie)
+    }
 
     func receive(_ frame: Frame) {
         // the frame's fixed layout and its framing in; the empty reply that acknowledges it out
@@ -208,6 +251,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     func didClose(reason: String) {
         unregister()
+        audioPlayer.stop()
         Task { @MainActor in
             isOpen = false
             traffic.stop()
@@ -541,6 +585,7 @@ struct UTMRemoteAppleDisplayView: View {
     @AppStorage("RemoteKeyboardTheme") private var theme = UTMRemoteKeyboardTheme.silver
     @AppStorage(UTMRemoteAppleDisplay.frameRateKey) private var frameRate = 60
     @AppStorage(UTMRemoteAppleDisplay.bitrateKey) private var bitrate = 0
+    @AppStorage("RemoteDisplayAudio") private var isAudioEnabled = true
     @State private var isDeckShown = true
     @State private var isFloatingKeyboardShown = false
     @State private var floatingKeyboardOffset = CGSize.zero
@@ -582,6 +627,12 @@ struct UTMRemoteAppleDisplayView: View {
         }
         .onChange(of: bitrate) { newValue in
             display.setBitrate(newValue)
+        }
+        .onChange(of: isAudioEnabled) { newValue in
+            display.setAudioEnabled(newValue)
+        }
+        .onAppear {
+            display.setAudioEnabled(isAudioEnabled)
         }
         .onDisappear {
             display.close()
@@ -711,6 +762,12 @@ struct UTMRemoteAppleDisplayView: View {
                 }
             } label: {
                 Label("Keyboard Color", systemImage: "paintpalette")
+            }
+            Toggle(isOn: $isAudioEnabled) {
+                Label("Sound", systemImage: "speaker.wave.2")
+            }
+            if let reason = display.audioUnavailableReason {
+                Text(reason)
             }
         } label: {
             Label("Display Options", systemImage: "slider.horizontal.3")

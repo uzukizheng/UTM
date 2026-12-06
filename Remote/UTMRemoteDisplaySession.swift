@@ -69,6 +69,7 @@ final class UTMRemoteDisplaySession {
     private var encoder: DisplayEncoder?
     private var transfer: VTPixelTransferSession?
     private var frameTimer: DispatchSourceTimer?
+    private var audio: UTMRemoteAudioSession?
     private var bitrateTimer: DispatchSourceTimer?
     private(set) var isClosed = false
 
@@ -178,6 +179,8 @@ final class UTMRemoteDisplaySession {
         keyboard?.cancel()
         encoder?.invalidate()
         encoder = nil
+        audio?.stop()
+        audio = nil
         releaseInput()
         onClose(self)
         logger.debug("remote display of \(vmID) closed: \(reason)")
@@ -531,6 +534,27 @@ final class UTMRemoteDisplaySession {
         _ = provider.sendRemotePointer(at: pointer, buttons: 0)
     }
 
+    // MARK: - Sound
+
+    /// Starts or stops sending the virtual machine's sound; why there is none, if so.
+    func setAudio(isEnabled: Bool) -> String? {
+        guard isEnabled else {
+            audio?.stop()
+            audio = nil
+            return nil
+        }
+        guard audio == nil, !isClosed else {
+            return nil
+        }
+        do {
+            audio = try UTMRemoteAudioSession(vmID: vmID, peer: peer)
+            return nil
+        } catch {
+            logger.debug("remote sound of \(vmID) is unavailable: \(error.localizedDescription)")
+            return error.localizedDescription
+        }
+    }
+
     // MARK: - Configuration and diagnostics
 
     func configure(_ request: Server.ConfigureDisplay.Request) -> String {
@@ -584,6 +608,11 @@ final class UTMRemoteDisplaySession {
             "allowedInFlight": allowedInFlight(),
         ]
         info["display"] = provider?.remoteDisplayDiagnostics() ?? "not open"
+        if let audio = audio {
+            info["audio"] = audio.diagnostics
+        } else {
+            info["audio"] = "off"
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]) else {
             return "{}"
         }

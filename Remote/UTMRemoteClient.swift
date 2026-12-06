@@ -444,6 +444,11 @@ extension UTMRemoteClient {
                 let request = try M.DisplayDidClose.Request.decode(data)
                 UTMRemoteAppleDisplay.display(for: request.id)?.didClose(reason: request.reason)
                 return try M.DisplayDidClose.Reply().encode()
+            case .displayAudio:
+                let request = try M.DisplayAudio.Request.decode(data)
+                UTMRemoteAppleDisplay.display(for: request.id)?.receiveAudio(request)
+                // the reply, SerializableVoid, is empty: it acknowledges the sound
+                return Data()
             }
         }
 
@@ -628,6 +633,11 @@ extension UTMRemoteClient {
 
         func configureDisplay(id: UUID, isKeyframeRequested: Bool, source: String? = nil, bitrate: Int? = nil) async throws -> String {
             try await M.ConfigureDisplay.send(.init(id: id, isKeyframeRequested: isKeyframeRequested, source: source, bitrate: bitrate), to: peer).diagnostics
+        }
+
+        /// Turns a display's sound on or off; why there is none, if so.
+        func configureDisplayAudio(id: UUID, isEnabled: Bool) async throws -> String? {
+            try await M.ConfigureDisplayAudio.send(.init(id: id, isEnabled: isEnabled), to: peer).unavailableReason
         }
 
         private func packageUrl(for id: UUID) throws -> URL {
