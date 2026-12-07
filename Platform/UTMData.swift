@@ -24,7 +24,7 @@ import UIKit
 #if canImport(AltKit) && WITH_JIT
 import AltKit
 #endif
-#if WITH_SERVER || os(macOS)
+#if WITH_SERVER || WITH_REMOTE || os(macOS)
 import Combine
 #endif
 import SwiftCopyfile
@@ -1393,9 +1393,8 @@ struct UTMCapabilities: OptionSet, Codable {
 private let kReconnectTimeoutSeconds: UInt64 = 15
 /// How long the Mac has to list its virtual machines on a connection made again.
 private let kReconnectListTimeoutSeconds: Double = 30
-#if os(macOS)
-/// How many times the Mac is tried, a while apart, before its virtual machines' windows close: after this Mac sleeps,
-/// its network takes a while to come back.
+/// How many times the Mac is tried, a while apart, before the connection is given up: after this device sleeps, its
+/// network takes a while to come back.
 private let kReconnectAttempts = 8
 /// How often the Mac is asked whether it still answers, and how long it has to.
 private let kHeartbeatIntervalSeconds: Double = 10
@@ -1403,9 +1402,6 @@ private let kHeartbeatTimeoutSeconds: Double = 10
 /// How long an open display may go without a frame: the Mac sends one at least every second while the virtual machine
 /// runs.
 private let kDisplayStallSeconds: Double = 6
-#else
-private let kReconnectAttempts = 1
-#endif
 /// How long the Mac has to answer when an Apple virtual machine's display opens again.
 private let kDisplayReopenTimeoutSeconds: Double = 4
 
@@ -1438,13 +1434,18 @@ class UTMRemoteData: UTMData {
     /// both ask for one, and they share it.
     private var reconnectTask: Task<UTMRemoteClient.Remote, any Error>?
 
-    #if os(macOS)
+    /// The pause before the next attempt of the reconnect under way, which a forced reconnect cuts short.
+    private var reconnectDelay: Task<Void, Never>?
+
     /// Checks the connection while there is one.
     private var watchTask: Task<Void, Never>?
     private var connectionObserver: AnyCancellable?
-    private var wakeObserver: NSObjectProtocol?
-    /// Set when this Mac wakes, for the connection and the displays to be checked at once.
+    /// Set when this device wakes, or the app is back from the background, for the connection and the displays to be
+    /// checked at once.
     private var isWakeCheckDue = false
+
+    #if os(macOS)
+    private var wakeObserver: NSObjectProtocol?
     #else
     private var lifecycleObservers: [NSObjectProtocol] = []
 
@@ -1468,9 +1469,8 @@ class UTMRemoteData: UTMData {
     override init() {
         super.init()
         self.remoteClient = UTMRemoteClient(data: self)
-        #if os(macOS)
         watchConnections()
-        #else
+        #if !os(macOS)
         observeLifecycle()
         #endif
     }
@@ -1494,10 +1494,13 @@ class UTMRemoteData: UTMData {
 
     /// Connects to the Mac again, one attempt at a time: a call while one is under way waits for it.
     /// An Apple virtual machine's display that is open comes back on the new connection first, as it
-    /// is what is on screen. A Mac is tried a few times, a while apart, before this gives up.
-    /// - Parameter isForced: Starts again even while an attempt is under way, as one can get stuck.
+    /// is what is on screen. The Mac is tried a few times, a while apart, before this gives up.
+    /// - Parameter isForced: Tries again at once, when the reconnect under way waits for its next attempt.
     func reconnect(to server: UTMRemoteClient.State.SavedServer, isForced: Bool = false) async throws {
-        if let reconnectTask = reconnectTask, !isForced {
+        if let reconnectTask = reconnectTask {
+            if isForced {
+                reconnectDelay?.cancel()
+            }
             _ = try await reconnectTask.value
             return
         }
@@ -1511,13 +1514,12 @@ class UTMRemoteData: UTMData {
                         throw error
                     }
                     logger.debug("Connecting to UTM Server again failed (attempt \(attempt)): \(error.localizedDescription)")
-                    do {
-                        try await Task.sleep(nanoseconds: UInt64(min(15, 1 << (attempt - 1))) * NSEC_PER_SEC)
-                    } catch {
+                    await pauseBeforeReconnecting(seconds: UInt64(min(15, 1 << (attempt - 1))))
+                    guard !Task.isCancelled else {
                         throw UTMDataError.reconnectFailed
                     }
                     attempt += 1
-                    // the windows keep saying so, rather than that their pictures did not come back
+                    // the displays keep saying so, rather than that their pictures did not come back
                     await beginAppleDisplaysRecovery(.reconnecting)
                 }
             }
@@ -1611,6 +1613,22 @@ class UTMRemoteData: UTMData {
         }
     }
 
+    /// Waits before the next attempt to connect again, unless a forced reconnect cuts the pause short.
+    private func pauseBeforeReconnecting(seconds: UInt64) async {
+        let delay = Task {
+            _ = try? await Task.sleep(nanoseconds: seconds * NSEC_PER_SEC)
+        }
+        reconnectDelay = delay
+        await withTaskCancellationHandler {
+            await delay.value
+        } onCancel: {
+            delay.cancel()
+        }
+        if reconnectDelay == delay {
+            reconnectDelay = nil
+        }
+    }
+
     /// Says on the displays that are open that their pictures are coming back.
     private func beginAppleDisplaysRecovery(_ recovery: UTMRemoteAppleDisplay.Recovery) {
         for display in appleDisplays {
@@ -1656,9 +1674,10 @@ class UTMRemoteData: UTMData {
         listReplace(with: [])
         alertItem = .message(error.localizedDescription)
     }
+    #endif
 
-    /// Checks the connection to the Mac while there is one. Its other end can go away without a word, as when this Mac
-    /// sleeps on battery, more so through a proxy: the requests on it then wait for good, and the windows stay black.
+    /// Checks the connection to the Mac while there is one. Its other end can go away without a word, as when this
+    /// device sleeps, more so through a proxy: the requests on it then wait for good, and the displays stay black.
     private func watchConnections() {
         connectionObserver = remoteClient.state.$isConnected.removeDuplicates().sink { [weak self] isConnected in
             guard let self = self else {
@@ -1669,26 +1688,29 @@ class UTMRemoteData: UTMData {
                 await self?.watchConnection()
             } : nil
         }
+        #if os(macOS)
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.isWakeCheckDue = true
             }
         }
+        #endif
     }
 
-    /// Asks the Mac every few seconds whether it still answers, and opens again the displays whose frames stopped. Just
-    /// after this Mac wakes, it does both at once for every display.
+    /// Asks the Mac every few seconds whether it still answers, while the app is in use, and opens again the displays
+    /// whose frames stopped. Just after this device wakes, it asks at once, and opens again the displays whose pictures
+    /// are not on their way back already.
     private func watchConnection() async {
         var lastAnswer = Date()
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 2 * NSEC_PER_SEC)
             // a reconnect under way opens the displays again itself
-            guard !Task.isCancelled, reconnectTask == nil, let server = await remoteClient.server, !server.isClosed else {
+            guard !Task.isCancelled, isInUse, reconnectTask == nil, let server = await remoteClient.server, !server.isClosed else {
                 continue
             }
             let isAfterWake = isWakeCheckDue
             isWakeCheckDue = false
-            let displays = stalledAppleDisplays(includingAll: isAfterWake)
+            let displays = stalledAppleDisplays(afterWake: isAfterWake)
             let isDisplayStalled = isAfterWake || !displays.isEmpty
             guard isDisplayStalled || Date().timeIntervalSince(lastAnswer) >= kHeartbeatIntervalSeconds else {
                 continue
@@ -1699,27 +1721,43 @@ class UTMRemoteData: UTMData {
         }
     }
 
-    /// The displays open in windows whose virtual machines run, and whose frames stopped coming, or all of them.
-    private func stalledAppleDisplays(includingAll: Bool) -> [UTMRemoteAppleDisplay] {
-        vmWindows.values.compactMap { window in
-            guard let controller = window as? VMDisplayRemoteWindowController, let display = controller.remoteDisplay, display.isOpen, controller.vm.state == .started else {
-                return nil
+    /// Whether the app is in use: in the background, UTM Remote does not ask the Mac.
+    private var isInUse: Bool {
+        #if os(macOS)
+        true
+        #else
+        UIApplication.shared.applicationState == .active
+        #endif
+    }
+
+    /// The displays open on virtual machines that run, whose frames stopped coming, or all of them just after this device
+    /// woke. A picture on its way back is left to come; one that did not come in time is asked for again on a Mac, which
+    /// has no button for it.
+    private func stalledAppleDisplays(afterWake: Bool) -> [UTMRemoteAppleDisplay] {
+        appleDisplays.filter { display in
+            guard display.isOpen, isRunning(display.id) else {
+                return false
             }
-            if includingAll {
-                return display
-            }
-            // a picture on its way back is left to come, unless it did not in time
-            guard display.recovery == nil || display.recovery == .stalled else {
-                return nil
-            }
-            return display.secondsSinceLastFrame > kDisplayStallSeconds ? display : nil
+            #if os(macOS)
+            let isComingBack = display.recovery != nil && display.recovery != .stalled
+            #else
+            let isComingBack = display.recovery != nil
+            #endif
+            return !isComingBack && (afterWake || display.secondsSinceLastFrame > kDisplayStallSeconds)
         }
+    }
+
+    /// Whether the Mac says the virtual machine runs: only then does its display get frames.
+    private func isRunning(_ id: UUID) -> Bool {
+        (virtualMachines.first(where: { $0.id == id }) as? VMRemoteData)?.remoteState == .started
     }
 
     /// Whether the Mac answers on `server` in time; `displays` are then opened again on it. A connection the Mac does not
     /// answer on is closed, which ends the requests waiting on it, and made again.
     private func check(_ server: UTMRemoteClient.Remote, timeout: Double, reopening displays: [UTMRemoteAppleDisplay]) async -> Bool {
         for display in displays {
+            // the last frame stands in, where the device shows it
+            display.keepPicture()
             display.beginRecovery(.resuming)
         }
         do {
@@ -1743,7 +1781,6 @@ class UTMRemoteData: UTMData {
             return false
         }
     }
-    #endif
 
     /// Connects to the Mac again for the Apple virtual machine's display, whose picture did not come
     /// back by itself.
@@ -1789,6 +1826,7 @@ class UTMRemoteData: UTMData {
                 // no answer: the connection is gone, unless the display closed or a reconnect replaced
                 // the connection meanwhile
                 if appleDisplay === display, await remoteClient.server === server {
+                    server.close()
                     await remoteClient.reconnect()
                 }
             }
@@ -1817,6 +1855,8 @@ class UTMRemoteData: UTMData {
                     }
                     if self.hasBeenInBackground {
                         self.hasBeenInBackground = false
+                        // the connection is checked even when no display is open
+                        self.isWakeCheckDue = true
                         self.resumeAppleDisplay()
                     } else {
                         // the app was only interrupted, as by Control Center

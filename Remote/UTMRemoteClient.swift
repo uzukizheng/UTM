@@ -229,7 +229,7 @@ actor UTMRemoteClient {
 
     /// Connects to the Mac again, as its connection failed or stopped answering. When that fails too,
     /// the client is disconnected and says why.
-    /// - Parameter isForced: Starts again even while an attempt is under way, as one can get stuck.
+    /// - Parameter isForced: Tries again at once, when the reconnect under way waits for its next attempt.
     func reconnect(isForced: Bool = false) async {
         guard let server = connectedServer else {
             return
