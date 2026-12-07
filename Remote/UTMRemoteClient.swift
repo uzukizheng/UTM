@@ -253,7 +253,7 @@ actor UTMRemoteClient {
     }
 
     /// Leaves the Mac for the list of servers: the connection closes and is not made again. It stays
-    /// as `server`, closed, as requests under way still use it.
+    /// as `server`, closed, where requests fail at once.
     func disconnect() async {
         departures += 1
         connectedServer = nil
@@ -614,6 +614,13 @@ extension UTMRemoteClient {
         /// Connected through a relay, where `host` is the relay and the Mac's other ports are unreachable.
         let isRelayed: Bool
         private(set) var capabilities: UTMCapabilities?
+        /// Requests waiting for their replies, which end when the connection is closed here.
+        private let requests = PendingRequests()
+
+        /// Whether the connection was closed here.
+        var isClosed: Bool {
+            requests.isClosed
+        }
 
         init(peer: Peer<UTMRemoteMessageClient>, connection: NWConnection, host: String, isRelayed: Bool = false) {
             self.peer = peer
@@ -623,7 +630,18 @@ extension UTMRemoteClient {
         }
 
         func close() {
+            requests.close()
             peer.close()
+        }
+
+        /// Sends a request and waits for its reply, until the connection is closed here or the calling task is
+        /// cancelled: SwiftConnect waits for as long as the connection reports no error, which one whose other end went
+        /// away without a word, as when this Mac slept, may never do.
+        private func send<Kind: Message>(_ kind: Kind.Type, _ parameters: Kind.Request) async throws -> Kind.Reply {
+            let peer = peer
+            return try await requests.wait {
+                try await kind.send(parameters, to: peer)
+            }
         }
 
         /// Whether this runs on `connection`.
@@ -737,36 +755,36 @@ extension UTMRemoteClient {
         }
 
         func openDisplay(id: UUID, codecs: [String], maxWidth: Int, maxHeight: Int, frameRate: Int) async throws -> M.OpenDisplay.Reply {
-            try await M.OpenDisplay.send(.init(id: id, codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, frameRate: frameRate), to: peer)
+            try await send(M.OpenDisplay.self, .init(id: id, codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, frameRate: frameRate))
         }
 
         func closeDisplay(id: UUID) async throws {
-            _ = try await M.CloseDisplay.send(.init(id: id), to: peer)
+            _ = try await send(M.CloseDisplay.self, .init(id: id))
         }
 
         func sendDisplayPointer(id: UUID, sequence: UInt32, x: Double, y: Double, buttons: Int) async throws {
-            _ = try await M.SendDisplayPointer.send(.init(id: id, sequence: sequence, x: x, y: y, buttons: buttons), to: peer)
+            _ = try await send(M.SendDisplayPointer.self, .init(id: id, sequence: sequence, x: x, y: y, buttons: buttons))
         }
 
         func sendDisplayScroll(id: UUID, deltaX: Double, deltaY: Double, isLines: Bool) async throws {
-            _ = try await M.SendDisplayScroll.send(.init(id: id, deltaX: deltaX, deltaY: deltaY, isLines: isLines), to: peer)
+            _ = try await send(M.SendDisplayScroll.self, .init(id: id, deltaX: deltaX, deltaY: deltaY, isLines: isLines))
         }
 
         func sendDisplayKey(id: UUID, scanCode: Int, isDown: Bool) async throws {
-            _ = try await M.SendDisplayKey.send(.init(id: id, scanCode: scanCode, isDown: isDown), to: peer)
+            _ = try await send(M.SendDisplayKey.self, .init(id: id, scanCode: scanCode, isDown: isDown))
         }
 
         func sendDisplayText(id: UUID, text: String) async throws {
-            _ = try await M.SendDisplayText.send(.init(id: id, text: text), to: peer)
+            _ = try await send(M.SendDisplayText.self, .init(id: id, text: text))
         }
 
         func configureDisplay(id: UUID, isKeyframeRequested: Bool, source: String? = nil, bitrate: Int? = nil) async throws -> String {
-            try await M.ConfigureDisplay.send(.init(id: id, isKeyframeRequested: isKeyframeRequested, source: source, bitrate: bitrate), to: peer).diagnostics
+            try await send(M.ConfigureDisplay.self, .init(id: id, isKeyframeRequested: isKeyframeRequested, source: source, bitrate: bitrate)).diagnostics
         }
 
         /// Turns a display's sound on or off; why there is none, if so.
         func configureDisplayAudio(id: UUID, isEnabled: Bool) async throws -> String? {
-            try await M.ConfigureDisplayAudio.send(.init(id: id, isEnabled: isEnabled), to: peer).unavailableReason
+            try await send(M.ConfigureDisplayAudio.self, .init(id: id, isEnabled: isEnabled)).unavailableReason
         }
 
         private func packageUrl(for id: UUID) throws -> URL {
@@ -780,91 +798,91 @@ extension UTMRemoteClient {
         }
 
         private func _handshake(parameters: M.ServerHandshake.Request) async throws -> M.ServerHandshake.Reply {
-            try await M.ServerHandshake.send(parameters, to: peer)
+            try await send(M.ServerHandshake.self, parameters)
         }
 
         private func _listVirtualMachines(parameters: M.ListVirtualMachines.Request) async throws -> M.ListVirtualMachines.Reply {
-            try await M.ListVirtualMachines.send(parameters, to: peer)
+            try await send(M.ListVirtualMachines.self, parameters)
         }
 
         @discardableResult
         private func _reorderVirtualMachines(parameters: M.ReorderVirtualMachines.Request) async throws -> M.ReorderVirtualMachines.Reply {
-            try await M.ReorderVirtualMachines.send(parameters, to: peer)
+            try await send(M.ReorderVirtualMachines.self, parameters)
         }
 
         private func _getVirtualMachineInformation(parameters: M.GetVirtualMachineInformation.Request) async throws -> M.GetVirtualMachineInformation.Reply {
-            try await M.GetVirtualMachineInformation.send(parameters, to: peer)
+            try await send(M.GetVirtualMachineInformation.self, parameters)
         }
 
         private func _getQEMUConfiguration(parameters: M.GetQEMUConfiguration.Request) async throws -> M.GetQEMUConfiguration.Reply {
-            try await M.GetQEMUConfiguration.send(parameters, to: peer)
+            try await send(M.GetQEMUConfiguration.self, parameters)
         }
 
         private func _getPackageSize(parameters: M.GetPackageSize.Request) async throws -> M.GetPackageSize.Reply {
-            try await M.GetPackageSize.send(parameters, to: peer)
+            try await send(M.GetPackageSize.self, parameters)
         }
 
         private func _getPackageFile(parameters: M.GetPackageFile.Request) async throws -> M.GetPackageFile.Reply {
-            try await M.GetPackageFile.send(parameters, to: peer)
+            try await send(M.GetPackageFile.self, parameters)
         }
 
         @discardableResult
         private func _sendPackageFile(parameters: M.SendPackageFile.Request) async throws -> M.SendPackageFile.Reply {
-            try await M.SendPackageFile.send(parameters, to: peer)
+            try await send(M.SendPackageFile.self, parameters)
         }
 
         @discardableResult
         private func _deletePackageFile(parameters: M.DeletePackageFile.Request) async throws -> M.DeletePackageFile.Reply {
-            try await M.DeletePackageFile.send(parameters, to: peer)
+            try await send(M.DeletePackageFile.self, parameters)
         }
 
         @discardableResult
         private func _mountGuestToolsOnVirtualMachine(parameters: M.MountGuestToolsOnVirtualMachine.Request) async throws -> M.MountGuestToolsOnVirtualMachine.Reply {
-            try await M.MountGuestToolsOnVirtualMachine.send(parameters, to: peer)
+            try await send(M.MountGuestToolsOnVirtualMachine.self, parameters)
         }
 
         private func _startVirtualMachine(parameters: M.StartVirtualMachine.Request) async throws -> M.StartVirtualMachine.Reply {
-            try await M.StartVirtualMachine.send(parameters, to: peer)
+            try await send(M.StartVirtualMachine.self, parameters)
         }
 
         @discardableResult
         private func _stopVirtualMachine(parameters: M.StopVirtualMachine.Request) async throws -> M.StopVirtualMachine.Reply {
-            try await M.StopVirtualMachine.send(parameters, to: peer)
+            try await send(M.StopVirtualMachine.self, parameters)
         }
 
         @discardableResult
         private func _restartVirtualMachine(parameters: M.RestartVirtualMachine.Request) async throws -> M.RestartVirtualMachine.Reply {
-            try await M.RestartVirtualMachine.send(parameters, to: peer)
+            try await send(M.RestartVirtualMachine.self, parameters)
         }
 
         @discardableResult
         private func _pauseVirtualMachine(parameters: M.PauseVirtualMachine.Request) async throws -> M.PauseVirtualMachine.Reply {
-            try await M.PauseVirtualMachine.send(parameters, to: peer)
+            try await send(M.PauseVirtualMachine.self, parameters)
         }
 
         @discardableResult
         private func _resumeVirtualMachine(parameters: M.ResumeVirtualMachine.Request) async throws -> M.ResumeVirtualMachine.Reply {
-            try await M.ResumeVirtualMachine.send(parameters, to: peer)
+            try await send(M.ResumeVirtualMachine.self, parameters)
         }
 
         @discardableResult
         private func _saveSnapshotVirtualMachine(parameters: M.SaveSnapshotVirtualMachine.Request) async throws -> M.SaveSnapshotVirtualMachine.Reply {
-            try await M.SaveSnapshotVirtualMachine.send(parameters, to: peer)
+            try await send(M.SaveSnapshotVirtualMachine.self, parameters)
         }
 
         @discardableResult
         private func _deleteSnapshotVirtualMachine(parameters: M.DeleteSnapshotVirtualMachine.Request) async throws -> M.DeleteSnapshotVirtualMachine.Reply {
-            try await M.DeleteSnapshotVirtualMachine.send(parameters, to: peer)
+            try await send(M.DeleteSnapshotVirtualMachine.self, parameters)
         }
 
         @discardableResult
         private func _restoreSnapshotVirtualMachine(parameters: M.RestoreSnapshotVirtualMachine.Request) async throws -> M.RestoreSnapshotVirtualMachine.Reply {
-            try await M.RestoreSnapshotVirtualMachine.send(parameters, to: peer)
+            try await send(M.RestoreSnapshotVirtualMachine.self, parameters)
         }
 
         @discardableResult
         private func _changePointerTypeVirtualMachine(parameters: M.ChangePointerTypeVirtualMachine.Request) async throws -> M.ChangePointerTypeVirtualMachine.Reply {
-            try await M.ChangePointerTypeVirtualMachine.send(parameters, to: peer)
+            try await send(M.ChangePointerTypeVirtualMachine.self, parameters)
         }
     }
 }
@@ -901,12 +919,151 @@ extension UTMRemoteClient {
 
     enum ClientError: LocalizedError {
         case versionMismatch
+        case connectionClosed
 
         var errorDescription: String? {
             switch self {
             case .versionMismatch:
                 return NSLocalizedString("The server interface version does not match the client.", comment: "UTMRemoteClient")
+            case .connectionClosed:
+                return NSLocalizedString("The connection to the Mac was closed.", comment: "UTMRemoteClient")
             }
+        }
+    }
+
+    /// The Mac did not answer in time.
+    struct NoAnswer: Error {}
+
+    /// The result of `request`, or `NoAnswer` when `seconds` pass first, or `CancellationError` when the calling task
+    /// is cancelled first. A request waits for its reply for as long as its connection stays open: it is left to
+    /// finish alone.
+    static func withDeadline<T>(_ seconds: Double, _ request: @escaping () async throws -> T) async throws -> T {
+        let result = FirstResult<T>()
+        Task {
+            do {
+                result.resume(with: .success(try await request()))
+            } catch {
+                result.resume(with: .failure(error))
+            }
+        }
+        let deadline = Task {
+            try await Task.sleep(nanoseconds: UInt64(seconds * Double(NSEC_PER_SEC)))
+            result.resume(with: .failure(NoAnswer()))
+        }
+        defer {
+            deadline.cancel()
+        }
+        return try await result.value
+    }
+}
+
+/// The requests on a connection that wait for their replies, which end when the connection is closed here.
+private final class PendingRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closed = false
+    private var nextID = 0
+    private var waiting: [Int: (Error) -> Void] = [:]
+
+    var isClosed: Bool {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return closed
+    }
+
+    /// The reply to `request`, unless the connection is closed or the calling task is cancelled first.
+    func wait<T>(for request: @escaping () async throws -> T) async throws -> T {
+        let result = FirstResult<T>()
+        guard let id = add({ result.resume(with: .failure($0)) }) else {
+            throw UTMRemoteClient.ClientError.connectionClosed
+        }
+        defer {
+            remove(id)
+        }
+        Task {
+            do {
+                result.resume(with: .success(try await request()))
+            } catch {
+                result.resume(with: .failure(error))
+            }
+        }
+        return try await result.value
+    }
+
+    /// Ends the requests still waiting, and fails those made after.
+    func close() {
+        lock.lock()
+        closed = true
+        let waiting = Array(self.waiting.values)
+        self.waiting.removeAll()
+        lock.unlock()
+        for fail in waiting {
+            fail(UTMRemoteClient.ClientError.connectionClosed)
+        }
+    }
+
+    private func add(_ fail: @escaping (Error) -> Void) -> Int? {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        guard !closed else {
+            return nil
+        }
+        let id = nextID
+        nextID += 1
+        waiting[id] = fail
+        return id
+    }
+
+    private func remove(_ id: Int) {
+        lock.lock()
+        waiting.removeValue(forKey: id)
+        lock.unlock()
+    }
+}
+
+/// The first of results that race, such as a reply and a deadline; the rest are ignored.
+private final class FirstResult<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<T, Error>?
+    private var continuation: CheckedContinuation<T, Error>?
+
+    /// The first result, or `CancellationError` when the calling task is cancelled first. One task waits for it.
+    var value: T {
+        get async throws {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    wait(with: continuation)
+                }
+            } onCancel: {
+                resume(with: .failure(CancellationError()))
+            }
+        }
+    }
+
+    func resume(with result: Result<T, Error>) {
+        lock.lock()
+        guard self.result == nil else {
+            lock.unlock()
+            return
+        }
+        self.result = result
+        let continuation = continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(with: result)
+    }
+
+    private func wait(with continuation: CheckedContinuation<T, Error>) {
+        lock.lock()
+        if let result = result {
+            lock.unlock()
+            continuation.resume(with: result)
+        } else {
+            self.continuation = continuation
+            lock.unlock()
         }
     }
 }

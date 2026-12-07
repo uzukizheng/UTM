@@ -44,9 +44,6 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         case stalled
     }
 
-    /// The Mac did not answer in time.
-    struct NoAnswer: Error {}
-
     private static let registryLock = NSLock()
     private static var registry: [UUID: UTMRemoteAppleDisplay] = [:]
     private static let codecs = ["hevc", "h264"]
@@ -123,6 +120,11 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// Set while the picture comes back, until a frame is shown again.
     private var isAwaitingPicture = false
 
+    /// When the latest frame arrived, or the stream was asked for: the Mac sends a frame at least once a second while
+    /// the virtual machine runs. On a clock that keeps counting while the device sleeps.
+    private let frameTimeLock = NSLock()
+    private var lastFrameTime: UInt64 = 0
+
     /// The connection to the Mac.
     private var server: UTMRemoteClient.Remote {
         connectionLock.lock()
@@ -150,11 +152,18 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
     }
 
+    /// Opens the stream, on `server` when given: a connection made again since the display was created replaces the
+    /// one it was created with.
     @MainActor
-    func open(frameRate: Int, bitrate: Int) async throws {
+    func open(on server: UTMRemoteClient.Remote? = nil, frameRate: Int, bitrate: Int) async throws {
+        if let server = server, server !== self.server {
+            replaceConnection(with: server)
+            isRelayed = server.isRelayed
+        }
         register()
+        resetFrameTimer()
         do {
-            let reply = try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: 0, maxHeight: 0, frameRate: frameRate)
+            let reply = try await self.server.openDisplay(id: id, codecs: Self.codecs, maxWidth: 0, maxHeight: 0, frameRate: frameRate)
             self.frameRate = frameRate
             self.bitrate = bitrate
             queue.sync {
@@ -178,6 +187,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         guard isOpen, frameRate != self.frameRate else {
             return
         }
+        resetFrameTimer()
         do {
             let reply = try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: 0, maxHeight: 0, frameRate: frameRate)
             self.frameRate = frameRate
@@ -224,6 +234,22 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }
+    }
+
+    /// Seconds since the latest frame arrived, or since the stream was asked for.
+    var secondsSinceLastFrame: Double {
+        frameTimeLock.lock()
+        let lastFrameTime = lastFrameTime
+        frameTimeLock.unlock()
+        return Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) &- lastFrameTime) / 1e9
+    }
+
+    /// A frame arrived, or the stream was asked for: frames are due from now on.
+    private func resetFrameTimer() {
+        let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        frameTimeLock.lock()
+        lastFrameTime = now
+        frameTimeLock.unlock()
     }
 
     /// Turns the sound on or off. The Mac sends sound only to a client that asks for it.
@@ -303,12 +329,13 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             isRelayed = server.isRelayed
         }
         register()
+        resetFrameTimer()
         expectNewStream()
         let id = id
         let frameRate = frameRate
         let reply: UTMRemoteMessageServer.OpenDisplay.Reply
         do {
-            reply = try await Self.withDeadline(seconds) {
+            reply = try await UTMRemoteClient.withDeadline(seconds) {
                 try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: 0, maxHeight: 0, frameRate: frameRate)
             }
         } catch PeerError.errorMessage(let message) {
@@ -467,26 +494,6 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         #endif
     }
 
-    /// The result of `request`, or `NoAnswer` after `seconds`. A request waits for its reply for as long
-    /// as its connection stays open, even when cancelled: past the deadline it is left to finish alone.
-    private static func withDeadline<T>(_ seconds: Double, _ request: @escaping () async throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            let result = FirstResult(continuation)
-            let deadline = Task {
-                try await Task.sleep(nanoseconds: UInt64(seconds * Double(NSEC_PER_SEC)))
-                result.resume(with: .failure(NoAnswer()))
-            }
-            Task {
-                do {
-                    result.resume(with: .success(try await request()))
-                } catch {
-                    result.resume(with: .failure(error))
-                }
-                deadline.cancel()
-            }
-        }
-    }
-
     private func register() {
         Self.registryLock.lock()
         Self.registry[id] = self
@@ -511,6 +518,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     }
 
     func receive(_ frame: Frame) {
+        resetFrameTimer()
         // the frame's fixed layout and its framing in; the empty reply that acknowledges it out
         traffic.didReceive(frame.data.count + frame.parameterSets.reduce(0) { $0 + $1.count + 2 } + 35 + UTMRemoteTrafficMeter.framing)
         traffic.didSend(UTMRemoteTrafficMeter.framing)
@@ -802,24 +810,6 @@ private final class InputSender: @unchecked Sendable {
             fields = 8 + text.utf8.count
         }
         return 16 + fields + UTMRemoteTrafficMeter.framing
-    }
-}
-
-/// Resumes a continuation with the first result it is given, and ignores the rest.
-private final class FirstResult<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<T, Error>?
-
-    init(_ continuation: CheckedContinuation<T, Error>) {
-        self.continuation = continuation
-    }
-
-    func resume(with result: Result<T, Error>) {
-        lock.lock()
-        let continuation = continuation
-        self.continuation = nil
-        lock.unlock()
-        continuation?.resume(with: result)
     }
 }
 

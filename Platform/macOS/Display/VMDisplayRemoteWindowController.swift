@@ -15,6 +15,7 @@
 //
 
 import Combine
+import SwiftConnect
 
 /// Window of a virtual machine that runs on another Mac, which streams its display here.
 ///
@@ -25,7 +26,8 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
     /// How long a virtual machine has to report that it stopped after its display closed, before the window says why
     /// the display closed.
     private static let closeGracePeriod: UInt64 = 2 * NSEC_PER_SEC
-    /// How many times the display is asked for, a second apart: a virtual machine that just started has no picture yet.
+    /// How many times the other Mac may refuse the display, asked for a second apart: a virtual machine that just started
+    /// has no picture yet.
     private static let openAttempts = 15
 
     private var remoteView: VMRemoteDisplayView!
@@ -193,18 +195,24 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
             }
         }.store(in: &displayObservers)
         Task { @MainActor [weak self] in
-            for attempt in 1... {
+            var refusals = 0
+            while true {
                 // the window may have closed, or the virtual machine stopped, while the display was asked for
                 guard let self = self, self.remoteDisplay === display else {
                     return
                 }
                 do {
-                    try await display.open(frameRate: self.frameRate, bitrate: self.bitrate)
+                    // on the connection in use, which a connection made again replaces
+                    try await display.open(on: self.remoteVM.server, frameRate: self.frameRate, bitrate: self.bitrate)
                 } catch {
                     guard self.remoteDisplay === display else {
                         return
                     }
-                    guard attempt < Self.openAttempts, self.vm.state == .started else {
+                    // only the Mac's answers count: a connection that failed is being made again meanwhile
+                    if error is PeerError {
+                        refusals += 1
+                    }
+                    guard refusals < Self.openAttempts, self.vm.state == .started else {
                         self.closeDisplay()
                         self.showErrorAlert(error.localizedDescription)
                         return

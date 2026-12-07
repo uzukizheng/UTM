@@ -1889,6 +1889,9 @@ VMSnapshotsView */
 /* UTMRemoteClient */
 "The server interface version does not match the client." = "服务器接口版本与客户端不匹配。";
 
+/* UTMRemoteClient */
+"The connection to the Mac was closed." = "与 Mac 的连接已断开。";
+
 /* UTMSnapshotService */
 "The snapshot '%@' cannot be restored because it does not cover every drive of the virtual machine, such as a drive added after it was taken." = "无法还原快照“%@”，因为它并未覆盖虚拟机的每个磁盘，例如创建快照后新增的磁盘。";
 
