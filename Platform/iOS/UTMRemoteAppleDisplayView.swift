@@ -954,6 +954,9 @@ struct UTMRemoteAppleVMControlsView: View {
             }
         }
         .padding()
+        .task {
+            await refreshState()
+        }
     }
 
     private func perform(_ action: @escaping (UTMRemoteClient.Remote) async throws -> Void) {
@@ -968,7 +971,25 @@ struct UTMRemoteAppleVMControlsView: View {
             } catch {
                 errorMessage = error.localizedDescription
             }
+            await refreshState()
             isBusy = false
+        }
+    }
+
+    /// Takes the state of the virtual machine from the Mac, which the buttons depend on: a change the Mac sends as it
+    /// happens can be missed, as while the list loads again.
+    private func refreshState() async {
+        guard let remoteData = data as? UTMRemoteData, let server = await remoteData.remoteClient.server else {
+            return
+        }
+        do {
+            guard let item = try await server.getVirtualMachineInformation(for: [vm.id]).first(where: { $0.id == vm.id }) else {
+                return
+            }
+            vm.isTakeoverAllowed = item.isTakeoverAllowed
+            vm.remoteState = item.state
+        } catch {
+            logger.debug("Failed to get the state of \(vm.id) from the Mac: \(error)")
         }
     }
 }

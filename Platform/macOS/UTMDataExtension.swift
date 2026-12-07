@@ -97,7 +97,7 @@ extension UTMData {
         if vm.wrapped is UTMAppleVirtualMachine || vm.wrapped is UTMKVMVirtualMachine {
             // an Apple VM, or a computer behind a USB KVM, is shown in its own window, which clients stream with
             // OpenDisplay: there is no SPICE server
-            run(vm: vm, options: options.subtracting(.remoteSession))
+            try await startInWindow(vm: vm, options: options.subtracting(.remoteSession))
             return .init(spicePortInternal: 0, spicePortExternal: nil, spiceHostExternal: nil, spicePublicKey: Data(), spicePassword: "")
         }
         guard let wrapped = vm.wrapped as? UTMQemuVirtualMachine, type(of: wrapped).capabilities.supportsRemoteSession else {
@@ -122,6 +122,35 @@ extension UTMData {
             throw UTMDataError.unsupportedBackend
         }
         return spiceServerInfo
+    }
+
+    /// Opens the window of a virtual machine and starts it there, or resumes it, as the window does on its own. It returns
+    /// once the virtual machine runs, so that the client that asked learns whether it did, and why not: otherwise only
+    /// this Mac's window would say.
+    private func startInWindow(vm: VMData, options: UTMVirtualMachineStartOptions) async throws {
+        run(vm: vm, options: options, startImmediately: false)
+        guard let wrapped = vm.wrapped, let window = vmWindows[vm] else {
+            throw NSLocalizedString("This virtual machine cannot be run on this machine.", comment: "UTMDataExtension")
+        }
+        if let window = window as? VMDisplayWindowController, !window.shouldAutoStartVM {
+            // macOS is still to be installed, which the window asks for here
+            return
+        }
+        do {
+            switch wrapped.state {
+            case .stopped:
+                try await wrapped.start(options: options)
+            case .paused:
+                try await wrapped.resume()
+                try? await wrapped.deleteSnapshot(name: nil)
+            default:
+                // already running, or on its way there or back: the client is told as the state changes
+                break
+            }
+        } catch {
+            wrapped.delegate?.virtualMachine(wrapped, didErrorWithMessage: error.localizedDescription)
+            throw error
+        }
     }
 
     func stop(vm: VMData) {
