@@ -73,6 +73,7 @@ struct UTMRemoteAppleDisplayView: View {
             }
         }
         .background(Color.black.ignoresSafeArea())
+        .background(LandscapeWhenClosed())
         .statusBarHidden()
         .onChange(of: frameRate) { newValue in
             Task {
@@ -592,6 +593,68 @@ private struct UTMRemoteStatusBar: View {
             Image(systemName: "network")
         case .none:
             Image(systemName: "wifi.slash")
+        }
+    }
+}
+
+/// Keeps the window in landscape while a foldable phone is closed: in portrait on the outer screen of
+/// iPhone Duo, the keyboard deck takes most of the screen and leaves the picture small. Open, the inner
+/// screen turns as before, and phones without a hinge are not affected.
+private struct LandscapeWhenClosed: UIViewRepresentable {
+    func makeUIView(context: Context) -> HingeView {
+        HingeView()
+    }
+
+    func updateUIView(_ view: HingeView, context: Context) {
+    }
+
+    final class HingeView: UIView {
+        private var isClosed = false
+
+        init() {
+            super.init(frame: .zero)
+            isUserInteractionEnabled = false
+            if #available(iOS 27.1, *) {
+                // told the hinge's state at once and on every change, and nil without a hinge
+                addInteraction(UIHingeInteraction { [weak self] _, update in
+                    self?.setClosed(update.hinge?.status == .closed)
+                })
+            }
+        }
+
+        required init?(coder: NSCoder) {
+            nil
+        }
+
+        override func willMove(toWindow newWindow: UIWindow?) {
+            super.willMove(toWindow: newWindow)
+            if newWindow !== window {
+                // once the display closes, the list in the same window turns freely again
+                window?.rootViewController?.supportedInterfaceOrientationsOverride = nil
+            }
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            apply()
+        }
+
+        private func setClosed(_ isClosed: Bool) {
+            guard isClosed != self.isClosed else {
+                return
+            }
+            self.isClosed = isClosed
+            apply()
+        }
+
+        private func apply() {
+            guard let window = window, let root = window.rootViewController else {
+                return
+            }
+            root.supportedInterfaceOrientationsOverride = isClosed ? .landscape : nil
+            if isClosed, #available(iOS 16, *) {
+                window.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape))
+            }
         }
     }
 }

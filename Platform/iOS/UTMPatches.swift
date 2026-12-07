@@ -26,6 +26,9 @@ final class UTMPatches {
         UIViewController.patchViewController()
         UIPress.patchPress()
         UIWindow.patchWindow()
+        #if WITH_REMOTE
+        UIViewController.patchSupportedInterfaceOrientations()
+        #endif
     }
 }
 
@@ -79,6 +82,41 @@ extension UIViewController {
               class: Self.self)
     }
 }
+
+#if WITH_REMOTE
+private var SupportedInterfaceOrientationsOverrideHandle: Int = 0
+
+/// SwiftUI does not provide a way to limit the orientations of its window either
+extension UIViewController {
+    /// Orientations allowed in place of the view controller's own, or nil for its own.
+    var supportedInterfaceOrientationsOverride: UIInterfaceOrientationMask? {
+        get {
+            let number = objc_getAssociatedObject(self, &SupportedInterfaceOrientationsOverrideHandle) as? NSNumber
+            return number.map { UIInterfaceOrientationMask(rawValue: $0.uintValue) }
+        }
+        set {
+            guard newValue != supportedInterfaceOrientationsOverride else {
+                return
+            }
+            let number = newValue.map { NSNumber(value: $0.rawValue) }
+            objc_setAssociatedObject(self, &SupportedInterfaceOrientationsOverrideHandle, number, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            if #available(iOS 16, *) {
+                setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
+        }
+    }
+
+    @objc private dynamic var _utm__supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        supportedInterfaceOrientationsOverride ?? self._utm__supportedInterfaceOrientations
+    }
+
+    fileprivate static func patchSupportedInterfaceOrientations() {
+        patch(#selector(getter: Self.supportedInterfaceOrientations),
+              with: #selector(getter: Self._utm__supportedInterfaceOrientations),
+              class: Self.self)
+    }
+}
+#endif
 
 extension UIPress {
     @objc static weak var pressResponderOverride: UIResponder?
