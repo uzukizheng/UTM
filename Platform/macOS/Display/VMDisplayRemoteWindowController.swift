@@ -22,8 +22,6 @@ import Combine
 /// connection is. Closing it only stops showing the virtual machine, which keeps running on the other Mac, so closing is
 /// neither confirmed nor saved.
 class VMDisplayRemoteWindowController: VMDisplayWindowController {
-    /// Frames a second asked of the other Mac.
-    private static let frameRate = 60
     /// How long a virtual machine has to report that it stopped after its display closed, before the window says why
     /// the display closed.
     private static let closeGracePeriod: UInt64 = 2 * NSEC_PER_SEC
@@ -48,6 +46,10 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
     private var fittedSize: CGSize?
 
     @Setting("FullScreenAutoCapture") private var isFullScreenAutoCapture: Bool = false
+    /// Frames a second and bitrate asked of the other Mac, kept under the same names as in UTM Remote. A bitrate of 0
+    /// lets the other Mac adapt it to the connection.
+    @Setting(UTMRemoteAppleDisplay.frameRateKey) private var frameRate: Int = 60
+    @Setting(UTMRemoteAppleDisplay.bitrateKey) private var bitrate: Int = 0
 
     private var remoteVM: (any UTMRemoteVirtualMachine)! {
         vm as? any UTMRemoteVirtualMachine
@@ -119,6 +121,53 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
         }
     }
 
+    // MARK: - Menu
+
+    /// Adds the stream's frame rate and bitrate to the Virtual Machine menu: few people change them, so they are not
+    /// in the toolbar.
+    override func setupMainMenu() -> NSMenu {
+        let menu = super.setupMainMenu()
+        menu.addItem(.separator())
+        let frameRates = UTMRemoteAppleDisplay.frameRates.map { frameRate in
+            (title: String.localizedStringWithFormat(NSLocalizedString("%lld fps", comment: "VMDisplayRemoteWindowController"), frameRate), value: frameRate)
+        }
+        menu.addItem(choiceMenuItem(NSLocalizedString("Frame Rate", comment: "VMDisplayRemoteWindowController"), choices: frameRates, action: #selector(chooseFrameRate)))
+        let bitrates = UTMRemoteAppleDisplay.bitrates.map { bitrate in
+            (title: bitrate > 0 ? String.localizedStringWithFormat(NSLocalizedString("%lld Mbit/s", comment: "VMDisplayRemoteWindowController"), bitrate / 1_000_000) : NSLocalizedString("Automatic", comment: "VMDisplayRemoteWindowController"), value: bitrate)
+        }
+        menu.addItem(choiceMenuItem(NSLocalizedString("Bitrate", comment: "VMDisplayRemoteWindowController"), choices: bitrates, action: #selector(chooseBitrate)))
+        return menu
+    }
+
+    /// An item whose submenu offers one choice of a value, kept in each choice's tag.
+    private func choiceMenuItem(_ title: String, choices: [(title: String, value: Int)], action: Selector) -> NSMenuItem {
+        let submenu = NSMenu(title: title)
+        for choice in choices {
+            let item = NSMenuItem(title: choice.title, action: action, keyEquivalent: "")
+            item.target = self
+            item.tag = choice.value
+            submenu.addItem(item)
+        }
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = submenu
+        return item
+    }
+
+    @objc private func chooseFrameRate(_ sender: NSMenuItem) {
+        let frameRate = sender.tag
+        self.frameRate = frameRate
+        if let display = remoteDisplay {
+            Task {
+                await display.setFrameRate(frameRate)
+            }
+        }
+    }
+
+    @objc private func chooseBitrate(_ sender: NSMenuItem) {
+        bitrate = sender.tag
+        remoteDisplay?.setBitrate(sender.tag)
+    }
+
     // MARK: - Display
 
     /// Opens the stream of the virtual machine's display, unless it is open.
@@ -150,7 +199,7 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
                     return
                 }
                 do {
-                    try await display.open(frameRate: Self.frameRate, bitrate: 0)
+                    try await display.open(frameRate: self.frameRate, bitrate: self.bitrate)
                 } catch {
                     guard self.remoteDisplay === display else {
                         return
@@ -280,5 +329,17 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
             captureMouseToolbarButton.state = .off
             captureMouseButtonPressed(self)
         }
+    }
+}
+
+extension VMDisplayRemoteWindowController: NSMenuItemValidation {
+    /// Ticks the frame rate and bitrate in use.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(chooseFrameRate) {
+            menuItem.state = menuItem.tag == frameRate ? .on : .off
+        } else if menuItem.action == #selector(chooseBitrate) {
+            menuItem.state = menuItem.tag == bitrate ? .on : .off
+        }
+        return true
     }
 }
