@@ -32,6 +32,20 @@ UTM is a full featured system emulator and virtual machine host for iOS, macOS, 
 * Hardware accelerated virtualization using Hypervisor.framework and QEMU
 * Boot macOS guests with Virtualization.framework
 
+## USB KVM
+
+On macOS, a computer behind a USB KVM such as the NanoKVM-USB can be added like a virtual machine. UTM shows the picture and sound from the KVM's capture card and sends the keyboard and mouse through the KVM's serial port.
+
+### Clipboard sharing
+
+A computer behind a USB KVM does not share its clipboard with the Mac running UTM, and the KVM has no way to carry it. On 2026-12-07 it was decided not to build anything for now: between two Macs, Universal Clipboard, part of Handoff, already copies text and images when both are signed in to the same Apple Account with Wi-Fi, Bluetooth and Handoff on. Copy on one Mac and press ⌘V in the KVM window to paste on the other, or the other way around.
+
+* A virtual machine shares the clipboard through the SPICE agent running inside the guest, which talks to UTM over a virtual serial port. VNC can share it for the same reason: its server runs inside the controlled computer and sends the clipboard over the network.
+* A USB KVM is outside the computer. UTM only sends it keyboard and pointer reports and gets the picture and sound back, so nothing reads or writes the controlled computer's clipboard.
+* The KVM's serial port is only on the side of the Mac running UTM. On the controlled computer, the NanoKVM-USB (`359f:3302`) shows up at 12 Mb/s as four HID interfaces (a keyboard, system and consumer controls, two mice), with no serial or vendor-defined interface, so software installed there cannot use it.
+
+Without software on the controlled computer, only part of it could be done: typing text into it, which is limited to ASCII and depends on its keyboard layout and input method (NanoKVM-USB's own web UI pastes this way), and recognizing text in its picture or copying the picture itself. Images from the Mac, and files either way, need software on the controlled computer and a network link. The controlled Mac's own Screen Sharing (VNC) server would not help: standard VNC carries only Latin-1 text ([RFC 6143](https://www.rfc-editor.org/rfc/rfc6143)), and Apple's extensions are undocumented.
+
 ## UTM SE
 
 UTM/QEMU requires dynamic code generation (JIT) for maximum performance. JIT on iOS devices require either a jailbroken device, or one of the various workarounds found for specific versions of iOS (see "Install" for more details).
