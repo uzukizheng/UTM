@@ -22,6 +22,9 @@ struct VMNavigationListView: View {
     @State private var confirmAction: ConfirmAction?
 
     var body: some View {
+        #if os(iOS) && WITH_REMOTE
+        RemoteLibraryView()
+        #else
         if #available(iOS 16, macOS 13, *) {
             CompatibleNavigationSplitView {
                 List(selection: $data.selectedVM) {
@@ -50,6 +53,7 @@ struct VMNavigationListView: View {
                 VMPlaceholderView()
             }
         }
+        #endif
     }
     
     @ViewBuilder private var listBody: some View {

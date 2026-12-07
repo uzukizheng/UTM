@@ -55,6 +55,240 @@ struct RemoteContentView: View {
     }
 }
 
+#if os(iOS)
+/// Both panes stay in the library hierarchy, including at compact widths.
+struct RemoteLibraryView: View {
+    @EnvironmentObject private var data: UTMData
+    @State private var editMode: EditMode = .inactive
+
+    private var selection: VMData? {
+        data.virtualMachines.first { $0.id == data.selectedVM?.id } ?? data.virtualMachines.first
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let selected = selection
+            let sidebarWidth = min(260, geometry.size.width * 0.35)
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text("Virtual Machines")
+                            .font(.headline)
+                        Spacer(minLength: 0)
+                        Button {
+                            editMode = editMode.isEditing ? .inactive : .active
+                        } label: {
+                            Label(editMode.isEditing ? "Done" : "Edit",
+                                  systemImage: editMode.isEditing ? "checkmark" : "pencil")
+                                .labelStyle(.iconOnly)
+                                .frame(width: 44, height: 44)
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    .padding(.leading, 14)
+                    machineList(compact: sidebarWidth < 165)
+                    Divider()
+                    Button {
+                        (data as? UTMRemoteData)?.disconnect()
+                    } label: {
+                        Label("Switch Server", systemImage: "server.rack")
+                            .font(.subheadline)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .padding(.horizontal, 12)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(width: sidebarWidth)
+                .background(Color(uiColor: .secondarySystemBackground))
+                Divider()
+                if let vm = selected {
+                    RemoteLibraryDetail(vm: vm)
+                        .id(ObjectIdentifier(vm))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            Text("No virtual machines found.")
+                                .foregroundStyle(.secondary)
+                            RemoteLibraryActions()
+                        }
+                        .padding()
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .sheet(isPresented: $data.showNewVMSheet) { VMWizardView() }
+        .onReceive(NSNotification.OpenVirtualMachine) { _ in data.showNewVMSheet = false }
+        .onAppear(perform: synchronizeSelection)
+        .onChange(of: data.virtualMachines.map(ObjectIdentifier.init)) { _ in
+            synchronizeSelection()
+        }
+    }
+
+    @ViewBuilder private func machineList(compact: Bool) -> some View {
+        let selectedID = selection?.id
+        let list = List {
+            ForEach(data.virtualMachines) { vm in
+                RemoteLibraryRow(vm: vm, isSelected: vm.id == selectedID, compact: compact) {
+                    data.selectedVM = vm
+                }
+            }
+            .onMove(perform: data.listMove)
+        }
+        .listStyle(.plain)
+        .environment(\.editMode, $editMode)
+        if #available(iOS 16, *) {
+            list.scrollContentBackground(.hidden)
+        } else {
+            list
+        }
+    }
+
+    private func synchronizeSelection() {
+        let current = selection
+        if data.selectedVM !== current {
+            data.selectedVM = current
+        }
+    }
+}
+
+private struct RemoteLibraryRow: View {
+    @ObservedObject var vm: VMData
+    let isSelected: Bool
+    let compact: Bool
+    let select: () -> Void
+
+    var body: some View {
+        Group {
+            if vm.isLoaded {
+                selectionButton.modifier(VMContextMenuModifier(vm: vm))
+            } else {
+                selectionButton
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6))
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+    }
+
+    private var selectionButton: some View {
+        Button(action: select) {
+            HStack(spacing: 7) {
+                if !compact {
+                    Image(systemName: "desktopcomputer")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(vm.detailsTitleLabel)
+                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        if compact {
+                            Image(systemName: "desktopcomputer").accessibilityHidden(true)
+                        }
+                        Text((vm as? VMRemoteData)?.remoteStateDescription ?? vm.detailsSubtitleLabel)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isSelected ? Color.primary.opacity(0.09) : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct RemoteLibraryDetail: View {
+    @ObservedObject var vm: VMData
+
+    var body: some View {
+        if vm.isLoaded {
+            NavigationView {
+                VMDetailsView(vm: vm)
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+            .navigationViewStyle(.stack)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    if let remote = vm as? VMRemoteData, remote.backend == .apple {
+                        UTMRemoteAppleVMControlsView(vm: remote)
+                    } else {
+                        Text((vm as? VMRemoteData)?.unavailableReason ?? NSLocalizedString("Loading…", comment: "Remote library"))
+                            .foregroundStyle(.secondary)
+                    }
+                    RemoteLibraryActions()
+                }
+                .padding()
+                .frame(maxWidth: 520, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+struct RemoteLibraryActions: View {
+    @EnvironmentObject private var data: UTMData
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(spacing: 0) {
+                Button {
+                    data.newVM()
+                } label: {
+                    actionRow("New VM", symbol: "plus")
+                }
+                Divider().padding(.leading, 40)
+                Button {
+                    NotificationCenter.default.post(name: NSNotification.OpenVirtualMachine, object: nil)
+                } label: {
+                    actionRow("Open Existing Virtual Machine", symbol: "folder")
+                }
+            }
+            .buttonStyle(.plain)
+            .background(Color(uiColor: .secondarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            HStack(spacing: 16) {
+                Link(destination: URL(string: "https://docs.getutm.app/basics/basics/")!) {
+                    Text("User Guide").frame(minHeight: 44)
+                }
+                Link(destination: URL(string: "https://docs.getutm.app/")!) {
+                    Text("Support").frame(minWidth: 44, minHeight: 44)
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func actionRow(_ title: LocalizedStringKey, symbol: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 20)
+            Text(title)
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+#endif
+
 /// Says what the list waits for from the Mac, under the spinner that shows it is busy. The list
 /// cannot be used meanwhile, so the note offers to leave for another Mac.
 private struct RemoteActivityNote: View {

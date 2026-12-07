@@ -115,7 +115,10 @@ VMDisplayQemuTerminalWindowController */
 "Only a macOS virtual machine shares its clipboard this way." = "只有 macOS 虚拟机能这样共享剪贴板。";
 
 /* UTMRemoteAppleDisplay */
-"Open Display" = "打开";
+"Open Display" = "打开画面";
+
+/* Remote library sidebar */
+"Virtual Machines" = "虚拟机";
 
 /* UTMRemoteServersView */
 "Paste Pairing Link" = "粘贴配对链接";

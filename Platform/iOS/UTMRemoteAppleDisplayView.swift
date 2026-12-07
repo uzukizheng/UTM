@@ -1084,58 +1084,83 @@ struct UTMRemoteAppleVMControlsView: View {
     @State private var isBusy = false
     @State private var errorMessage: String?
 
+    @State private var isVisible = false
+
     var body: some View {
-        VStack(spacing: 12) {
-            Text(vm.remoteStateDescription)
-                .font(.headline)
-            HStack {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 4) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(vm.detailsTitleLabel)
+                        .font(.title2.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(vm.remoteStateDescription)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if vm.remoteState == .started {
+                    Menu {
+                        Button {
+                            perform { try await $0.pauseVirtualMachine(id: vm.id) }
+                        } label: {
+                            Label("Pause", systemImage: "pause")
+                        }
+                        Button(role: .destructive) {
+                            perform { try await $0.stopVirtualMachine(id: vm.id, method: .request) }
+                        } label: {
+                            Label("Stop", systemImage: "stop")
+                        }
+                    } label: {
+                        Label("Power", systemImage: "power.circle")
+                            .labelStyle(.iconOnly)
+                            .frame(width: 44, height: 44)
+                    }
+                }
+            }
+            Group {
                 switch vm.remoteState {
                 case .stopped:
-                    Button("Start") {
-                        perform { server in
-                            _ = try await server.startVirtualMachine(id: vm.id, options: [])
-                        }
+                    Button {
+                        perform { _ = try await $0.startVirtualMachine(id: vm.id, options: []) }
+                    } label: {
+                        Label("Start", systemImage: "play.fill")
                     }
                 case .started:
-                    Button("Open Display") {
+                    Button {
                         perform { server in
                             let display = UTMRemoteAppleDisplay(id: vm.id, name: vm.detailsTitleLabel, server: server)
                             try await display.open(frameRate: frameRate, bitrate: bitrate)
+                            guard isVisible else {
+                                display.close()
+                                return
+                            }
                             (data as? UTMRemoteData)?.appleDisplay = display
                         }
-                    }
-                    Button("Pause") {
-                        perform { server in
-                            try await server.pauseVirtualMachine(id: vm.id)
-                        }
-                    }
-                    Button("Stop", role: .destructive) {
-                        perform { server in
-                            try await server.stopVirtualMachine(id: vm.id, method: .request)
-                        }
+                    } label: {
+                        Label("Open Display", systemImage: "display")
                     }
                 case .paused:
-                    Button("Resume") {
-                        perform { server in
-                            try await server.resumeVirtualMachine(id: vm.id)
-                        }
+                    Button {
+                        perform { try await $0.resumeVirtualMachine(id: vm.id) }
+                    } label: {
+                        Label("Resume", systemImage: "play.fill")
                     }
                 default:
                     ProgressView()
                 }
             }
             .buttonStyle(.bordered)
-            .disabled(isBusy)
+            .controlSize(.regular)
             if let errorMessage = errorMessage {
                 Text(errorMessage)
                     .foregroundColor(.red)
                     .lineLimit(nil)
             }
         }
-        .padding()
-        .task {
-            await refreshState()
-        }
+        .disabled(isBusy)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .task { await refreshState() }
     }
 
     private func perform(_ action: @escaping (UTMRemoteClient.Remote) async throws -> Void) {
