@@ -43,6 +43,12 @@ struct UTMRemoteAppleDisplayView: View {
     @State private var isFloatingKeyboardShown = false
     @State private var floatingKeyboardOffset = CGSize.zero
     @State private var isToolbarExpanded = false
+    /// What the latest copy or paste did, shown for a moment below the buttons.
+    @State private var shownClipboardNote: UTMRemoteAppleDisplay.ClipboardNote?
+    /// Whether to offer to import this device's new clipboard text into the virtual machine.
+    @State private var isImportOffered = false
+    @State private var imports = 0
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var keyboard: UTMRemoteMacKeyboardModel
     @StateObject private var deviceStatus = UTMRemoteDeviceStatus()
 
@@ -88,6 +94,18 @@ struct UTMRemoteAppleDisplayView: View {
         }
         .onAppear {
             display.setAudioEnabled(isAudioEnabled)
+            offerImportIfNeeded()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                offerImportIfNeeded()
+            }
+        }
+        .onChange(of: display.canShareClipboard) { _ in
+            offerImportIfNeeded()
+        }
+        .onChange(of: display.clipboardNote) { newValue in
+            showClipboardNote(newValue)
         }
         .onDisappear {
             display.close()
@@ -189,6 +207,24 @@ struct UTMRemoteAppleDisplayView: View {
                 toolbar(isWide: isWide)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
+            if isImportOffered {
+                importOffer
+                    .padding(.horizontal)
+                    .padding(.top, 8)
+                    .transition(.opacity)
+            }
+            if let note = shownClipboardNote {
+                Text(note.text)
+                    .font(.callout)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal)
+                    .padding(.top, 8)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
         }
         .frame(width: width, alignment: .trailing)
     }
@@ -261,6 +297,86 @@ struct UTMRemoteAppleDisplayView: View {
             onClose()
         } label: {
             Label("Close", systemImage: "xmark.circle")
+        }
+    }
+
+    /// Offers to put this device's clipboard text in the virtual machine's. The system's paste button reads the
+    /// clipboard without asking the user's permission.
+    private var importOffer: some View {
+        HStack(spacing: 12) {
+            Text("Import the clipboard's text into the virtual machine?")
+                .font(.callout)
+            if #available(iOS 16, *) {
+                PasteButton(payloadType: String.self) { strings in
+                    Task { @MainActor in
+                        dismissImportOffer()
+                        display.importToVirtualMachine(strings.joined(separator: "\n"))
+                    }
+                }
+                .labelStyle(.titleOnly)
+                .buttonBorderShape(.capsule)
+            } else {
+                Button("Import") {
+                    dismissImportOffer()
+                    if let text = UIPasteboard.general.string {
+                        display.importToVirtualMachine(text)
+                    }
+                }
+            }
+            Button(action: dismissImportOffer) {
+                Image(systemName: "xmark")
+            }
+            .accessibilityLabel(Text("Close"))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+    }
+
+    /// Offers the import when this device's clipboard has text the virtual machine's may not, for a while.
+    private func offerImportIfNeeded() {
+        guard display.hasNewDeviceClipboardText else {
+            return
+        }
+        imports += 1
+        let offer = imports
+        withAnimation {
+            isImportOffered = true
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 10 * NSEC_PER_SEC)
+            if imports == offer {
+                dismissImportOffer()
+            }
+        }
+    }
+
+    private func dismissImportOffer() {
+        imports += 1
+        withAnimation {
+            isImportOffered = false
+        }
+    }
+
+    /// Shows what a copy or a paste did, for longer when it failed.
+    private func showClipboardNote(_ note: UTMRemoteAppleDisplay.ClipboardNote?) {
+        guard let note = note else {
+            return
+        }
+        withAnimation {
+            shownClipboardNote = note
+        }
+        if !note.isFailure {
+            // the virtual machine's clipboard has this device's text now
+            dismissImportOffer()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: (note.isFailure ? 6 : 2) * NSEC_PER_SEC)
+            if shownClipboardNote == note {
+                withAnimation {
+                    shownClipboardNote = nil
+                }
+            }
         }
     }
 }

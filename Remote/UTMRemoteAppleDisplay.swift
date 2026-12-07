@@ -57,6 +57,20 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// Where the choices are kept.
     static let frameRateKey = "RemoteDisplayFrameRate"
     static let bitrateKey = "RemoteDisplayBitrate"
+    /// How long the Mac has to send what a copy copied, which waits for the virtual machine.
+    private static let copyTimeout: UInt64 = 10 * NSEC_PER_SEC
+    /// Scan codes of the modifier keys, the Command keys among them, and the keys that copy and paste with Command.
+    private static let modifierScanCodes: Set<Int> = [0x1D, 0xE01D, 0x2A, 0x36, 0x38, 0xE038, 0xE05B, 0xE05C]
+    private static let commandScanCodes: Set<Int> = [0xE05B, 0xE05C]
+    private static let copyScanCode = 0x2E
+    private static let pasteScanCode = 0x2F
+
+    /// What a copy or a paste did, for the user to see; `number` tells two of the same apart.
+    struct ClipboardNote: Equatable {
+        let number: Int
+        let text: String
+        let isFailure: Bool
+    }
 
     /// The open display of a virtual machine, for the messages the Mac sends about it.
     static func display(for id: UUID) -> UTMRemoteAppleDisplay? {
@@ -93,6 +107,16 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     @MainActor private(set) var isAudioEnabled = false
     /// Why the Mac sends no sound, when it was asked to.
     @MainActor @Published private(set) var audioUnavailableReason: String?
+    /// Whether text can be copied and pasted through the Mac's clipboard. Command-C and Command-V do, then.
+    @MainActor @Published private(set) var canShareClipboard = false
+    /// What the latest copy or paste did.
+    @MainActor @Published private(set) var clipboardNote: ClipboardNote?
+    @MainActor private var clipboardNotes = 0
+    @MainActor private var copies = 0
+    /// The copy that waits for its text from the Mac.
+    @MainActor private var pendingCopy: Int?
+    /// This device's clipboard as it was when the virtual machine's last had the same text; nil before.
+    @MainActor private var syncedChangeCount: Int?
     /// Whether the stream comes through the relay rather than straight from the Mac.
     @MainActor @Published private(set) var isRelayed = false
     /// How the picture is coming back, while it is.
@@ -119,6 +143,13 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private var lateFrames = 0
     /// Set while the picture comes back, until a frame is shown again.
     private var isAwaitingPicture = false
+
+    // keyboard shortcuts, under `shortcutLock`, as `key(_:isDown:)` is not isolated to the main actor
+    private let shortcutLock = NSLock()
+    private var isClipboardShortcutEnabled = false
+    private var heldModifiers: Set<Int> = []
+    /// Keys whose press went to the clipboard, so that their release does not go to the virtual machine.
+    private var clipboardKeys: Set<Int> = []
 
     /// When the latest frame arrived, or the stream was asked for: the Mac sends a frame at least once a second while
     /// the virtual machine runs. On a clock that keeps counting while the device sleeps.
@@ -170,6 +201,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 codec = reply.codec
             }
             size = CGSize(width: reply.width, height: reply.height)
+            setCanShareClipboard(reply.canShareClipboard)
             isOpen = true
             traffic.start()
             startTimingRoundTrips()
@@ -196,6 +228,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 isStartingOver = true
             }
             size = CGSize(width: reply.width, height: reply.height)
+            setCanShareClipboard(reply.canShareClipboard)
             // the new stream adapts its bitrate, unless this device fixed one, and has no sound yet
             requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
             if isAudioEnabled {
@@ -294,6 +327,183 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
     }
 
+    // MARK: - Clipboard
+
+    /// Takes what an opened stream allows. A new stream starts with no key held on the virtual machine, so none
+    /// counts as held for the shortcuts either.
+    @MainActor
+    private func setCanShareClipboard(_ canShareClipboard: Bool?) {
+        self.canShareClipboard = canShareClipboard ?? false
+        shortcutLock.lock()
+        isClipboardShortcutEnabled = self.canShareClipboard
+        heldModifiers.removeAll()
+        clipboardKeys.removeAll()
+        shortcutLock.unlock()
+    }
+
+    /// Copies the selection in the virtual machine to this device's clipboard.
+    @MainActor
+    func copyToDevice() {
+        copies += 1
+        let copy = copies
+        pendingCopy = copy
+        input.send(.copy { [weak self] reason in
+            if let reason = reason {
+                Task { @MainActor in
+                    self?.finishCopy(copy, text: nil, reason: reason)
+                }
+            }
+        })
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.copyTimeout)
+            self?.finishCopy(copy, text: nil, reason: NSLocalizedString("The Mac did not answer in time.", comment: "UTMRemoteAppleDisplay"))
+        }
+    }
+
+    /// The Mac sent what the virtual machine copied.
+    func didCopy(text: String?, unavailableReason: String?) {
+        Task { @MainActor in
+            if let copy = pendingCopy {
+                finishCopy(copy, text: text, reason: unavailableReason)
+            }
+        }
+    }
+
+    @MainActor
+    private func finishCopy(_ copy: Int, text: String?, reason: String?) {
+        guard pendingCopy == copy else {
+            return
+        }
+        pendingCopy = nil
+        if let text = text {
+            deviceClipboardText = text
+            syncedChangeCount = deviceClipboardChangeCount
+            note(NSLocalizedString("Copied from the virtual machine.", comment: "UTMRemoteAppleDisplay"), isFailure: false)
+        } else {
+            note(reason ?? NSLocalizedString("The Mac did not answer in time.", comment: "UTMRemoteAppleDisplay"), isFailure: true)
+        }
+    }
+
+    /// Pastes in the virtual machine. This device's text goes to its clipboard first when this device's changed
+    /// since they last had the same text; otherwise the virtual machine pastes its own.
+    @MainActor
+    func pasteFromDevice() {
+        let changeCount = deviceClipboardChangeCount
+        let text = changeCount != syncedChangeCount ? deviceClipboardText : nil
+        input.send(.paste(text, pastes: true) { [weak self] reason in
+            Task { @MainActor in
+                if let reason = reason {
+                    self?.note(reason, isFailure: true)
+                } else if text != nil {
+                    self?.syncedChangeCount = changeCount
+                }
+            }
+        })
+    }
+
+    /// Puts text on the virtual machine's clipboard, for Command-V there to paste it.
+    @MainActor
+    func importToVirtualMachine(_ text: String) {
+        let changeCount = deviceClipboardChangeCount
+        input.send(.paste(text, pastes: false) { [weak self] reason in
+            Task { @MainActor in
+                guard let self = self else {
+                    return
+                }
+                if let reason = reason {
+                    self.note(reason, isFailure: true)
+                } else {
+                    self.syncedChangeCount = changeCount
+                    self.note(NSLocalizedString("Put in the virtual machine's clipboard. Press ⌘V to paste it.", comment: "UTMRemoteAppleDisplay"), isFailure: false)
+                }
+            }
+        })
+    }
+
+    /// Whether this device's clipboard has text that the virtual machine's may not, as far as this device can
+    /// tell without reading it.
+    @MainActor
+    var hasNewDeviceClipboardText: Bool {
+        canShareClipboard && deviceClipboardChangeCount != syncedChangeCount && deviceClipboardHasText
+    }
+
+    @MainActor
+    private func note(_ text: String, isFailure: Bool) {
+        clipboardNotes += 1
+        clipboardNote = ClipboardNote(number: clipboardNotes, text: text, isFailure: isFailure)
+    }
+
+    #if os(macOS)
+    private var deviceClipboardChangeCount: Int {
+        NSPasteboard.general.changeCount
+    }
+
+    private var deviceClipboardHasText: Bool {
+        NSPasteboard.general.availableType(from: [.string]) != nil
+    }
+
+    private var deviceClipboardText: String? {
+        get {
+            NSPasteboard.general.string(forType: .string)
+        }
+        set {
+            NSPasteboard.general.clearContents()
+            if let text = newValue {
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        }
+    }
+    #else
+    private var deviceClipboardChangeCount: Int {
+        UIPasteboard.general.changeCount
+    }
+
+    private var deviceClipboardHasText: Bool {
+        UIPasteboard.general.hasStrings
+    }
+
+    private var deviceClipboardText: String? {
+        get {
+            UIPasteboard.general.string
+        }
+        set {
+            UIPasteboard.general.string = newValue
+        }
+    }
+    #endif
+
+    private enum ClipboardShortcut {
+        case copy
+        case paste
+        /// The release of a key whose press was a shortcut.
+        case done
+    }
+
+    /// Takes Command-C and Command-V, with no other modifier held, for the clipboard while it is shared.
+    private func clipboardShortcut(for scanCode: Int, isDown: Bool) -> ClipboardShortcut? {
+        shortcutLock.lock()
+        defer {
+            shortcutLock.unlock()
+        }
+        if Self.modifierScanCodes.contains(scanCode) {
+            if isDown {
+                heldModifiers.insert(scanCode)
+            } else {
+                heldModifiers.remove(scanCode)
+            }
+            return nil
+        }
+        guard isDown else {
+            return clipboardKeys.remove(scanCode) != nil ? .done : nil
+        }
+        guard isClipboardShortcutEnabled, !heldModifiers.isEmpty, heldModifiers.isSubset(of: Self.commandScanCodes),
+              scanCode == Self.copyScanCode || scanCode == Self.pasteScanCode else {
+            return nil
+        }
+        clipboardKeys.insert(scanCode)
+        return scanCode == Self.copyScanCode ? .copy : .paste
+    }
+
     @MainActor
     func close() {
         guard isOpen else {
@@ -304,6 +514,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         traffic.stop()
         roundTripTask?.cancel()
         audioPlayer.stop()
+        setCanShareClipboard(false)
         unregister()
         let server = server
         let id = id
@@ -348,6 +559,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
         setCodec(reply.codec)
         size = CGSize(width: reply.width, height: reply.height)
+        setCanShareClipboard(reply.canShareClipboard)
         traffic.start()
         requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
         // the new stream has no sound until asked
@@ -702,7 +914,20 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     }
 
     func key(_ scanCode: Int, isDown: Bool) {
-        input.send(.key(scanCode, isDown: isDown))
+        switch clipboardShortcut(for: scanCode, isDown: isDown) {
+        case .none:
+            input.send(.key(scanCode, isDown: isDown))
+        case .copy:
+            Task { @MainActor in
+                copyToDevice()
+            }
+        case .paste:
+            Task { @MainActor in
+                pasteFromDevice()
+            }
+        case .done:
+            break
+        }
     }
 
     func type(_ text: String) {
@@ -718,6 +943,10 @@ private final class InputSender: @unchecked Sendable {
         case scroll(deltaX: Double, deltaY: Double, isLines: Bool)
         case key(Int, isDown: Bool)
         case text(String)
+        /// Text for the virtual machine's clipboard, or nil, and whether it pastes; the reply gets why it does not.
+        case paste(String?, pastes: Bool, reply: @Sendable (String?) -> Void)
+        /// Copies; the reply gets why it does not.
+        case copy(reply: @Sendable (String?) -> Void)
     }
 
     private let id: UUID
@@ -788,6 +1017,20 @@ private final class InputSender: @unchecked Sendable {
                     try await server.sendDisplayKey(id: id, scanCode: scanCode, isDown: isDown)
                 case .text(let text):
                     try await server.sendDisplayText(id: id, text: text)
+                case .paste(let text, let pastes, let reply):
+                    do {
+                        reply(try await server.pasteDisplayClipboard(id: id, text: text, pastes: pastes))
+                    } catch {
+                        reply(error.localizedDescription)
+                        throw error
+                    }
+                case .copy(let reply):
+                    do {
+                        reply(try await server.copyDisplayClipboard(id: id))
+                    } catch {
+                        reply(error.localizedDescription)
+                        throw error
+                    }
                 }
                 traffic.didMeasureRoundTrip(DispatchTime.now().uptimeNanoseconds - start)
             } catch {
@@ -808,6 +1051,10 @@ private final class InputSender: @unchecked Sendable {
             fields = 8 + 1
         case .text(let text):
             fields = 8 + text.utf8.count
+        case .paste(let text, _, _):
+            fields = 8 + 1 + (text?.utf8.count ?? 0)
+        case .copy:
+            fields = 8
         }
         return 16 + fields + UTMRemoteTrafficMeter.framing
     }

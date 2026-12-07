@@ -949,6 +949,10 @@ extension UTMRemoteServer {
                 return try await _configureDisplay(parameters: .decode(data)).encode()
             case .configureDisplayAudio:
                 return try await _configureDisplayAudio(parameters: .decode(data)).encode()
+            case .pasteDisplayClipboard:
+                return try await _pasteDisplayClipboard(parameters: .decode(data)).encode()
+            case .copyDisplayClipboard:
+                return try await _copyDisplayClipboard(parameters: .decode(data)).encode()
             }
         }
 
@@ -1185,6 +1189,14 @@ extension UTMRemoteServer {
 
         private func _configureDisplayAudio(parameters: M.ConfigureDisplayAudio.Request) async throws -> M.ConfigureDisplayAudio.Reply {
             .init(unavailableReason: try await client.displaySession(of: parameters.id).setAudio(isEnabled: parameters.isEnabled))
+        }
+
+        private func _pasteDisplayClipboard(parameters: M.PasteDisplayClipboard.Request) async throws -> M.PasteDisplayClipboard.Reply {
+            .init(unavailableReason: try await client.displaySession(of: parameters.id).paste(parameters.text, pastes: parameters.pastes))
+        }
+
+        private func _copyDisplayClipboard(parameters: M.CopyDisplayClipboard.Request) async throws -> M.CopyDisplayClipboard.Reply {
+            .init(unavailableReason: try await client.displaySession(of: parameters.id).copy())
         }
     }
 }

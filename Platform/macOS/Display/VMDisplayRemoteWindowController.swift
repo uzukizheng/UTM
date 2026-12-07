@@ -43,6 +43,8 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
     }
 
     private var displayObservers: Set<AnyCancellable> = []
+    /// Why the latest copy or paste failed, shown under the title for a moment.
+    private var clipboardFailure: UTMRemoteAppleDisplay.ClipboardNote?
 
     /// Picture size, in pixels, the window was last fitted to.
     private var fittedSize: CGSize?
@@ -188,6 +190,9 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
                 self?.displayDidClose(display, reason: reason)
             }
         }.store(in: &displayObservers)
+        display.$clipboardNote.compactMap({ $0 }).filter(\.isFailure).sink { [weak self] note in
+            self?.showClipboardFailure(note)
+        }.store(in: &displayObservers)
         // the meter samples once a second, and the rest changes far less often
         display.traffic.objectWillChange.merge(with: display.objectWillChange).sink { [weak self] in
             DispatchQueue.main.async {
@@ -260,6 +265,20 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
         }
     }
 
+    /// Beeps, and says why under the title for a few seconds.
+    private func showClipboardFailure(_ note: UTMRemoteAppleDisplay.ClipboardNote) {
+        NSSound.beep()
+        clipboardFailure = note
+        updateSubtitle()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6 * NSEC_PER_SEC)
+            if let self = self, self.clipboardFailure == note {
+                self.clipboardFailure = nil
+                self.updateSubtitle()
+            }
+        }
+    }
+
     /// Says under the title which Mac the virtual machine runs on, and how fast the connection to it is.
     private func updateSubtitle() {
         guard isWindowLoaded, let window = window else {
@@ -284,6 +303,9 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
                 }
                 parts.append("↓ \(UTMRemoteTrafficMeter.format(traffic.received))  ↑ \(UTMRemoteTrafficMeter.format(traffic.sent))")
             }
+        }
+        if let failure = clipboardFailure {
+            parts.append(failure.text)
         }
         window.subtitle = parts.filter({ !$0.isEmpty }).joined(separator: " · ")
     }

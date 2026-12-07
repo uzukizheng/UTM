@@ -46,6 +46,8 @@ enum UTMRemoteMessageServer: UInt8, MessageID {
     case sendDisplayText
     case configureDisplay
     case configureDisplayAudio
+    case pasteDisplayClipboard
+    case copyDisplayClipboard
 }
 
 
@@ -61,6 +63,7 @@ enum UTMRemoteMessageClient: UInt8, MessageID {
     case displayDidChangeFormat
     case displayDidClose
     case displayAudio
+    case displayClipboardDidCopy
 }
 
 extension UTMRemoteMessageServer {
@@ -326,6 +329,9 @@ extension UTMRemoteMessageServer {
             let codec: String
             let width: Int
             let height: Int
+            /// Whether text can be copied and pasted through the Mac's clipboard, as a macOS guest with clipboard
+            /// sharing on allows; nil from a Mac that cannot.
+            let canShareClipboard: Bool?
         }
     }
 
@@ -429,6 +435,41 @@ extension UTMRemoteMessageServer {
 
         struct Reply: Serializable, Codable {
             /// Why there is no sound, such as the Mac not letting UTM record it; nil when it plays.
+            let unavailableReason: String?
+        }
+    }
+
+    /// Puts text on the Mac's clipboard, which the virtual machine's clipboard sharing passes to the
+    /// guest, and presses Command-V there. The Mac answers at once and pastes in the background, after
+    /// the keys before it.
+    struct PasteDisplayClipboard: Message {
+        static let id = UTMRemoteMessageServer.pasteDisplayClipboard
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            /// The text to put on the clipboard; nil to paste what the guest has.
+            let text: String?
+            /// Whether Command-V is pressed: without it, the text only waits on the clipboard.
+            let pastes: Bool
+        }
+
+        struct Reply: Serializable, Codable {
+            /// Why nothing is pasted, such as clipboard sharing being off; nil when it is.
+            let unavailableReason: String?
+        }
+    }
+
+    /// Presses Command-C in the guest. The Mac answers at once: the copied text follows in
+    /// `DisplayClipboardDidCopy`, as the guest takes a moment to put it on the Mac's clipboard.
+    struct CopyDisplayClipboard: Message {
+        static let id = UTMRemoteMessageServer.copyDisplayClipboard
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+        }
+
+        struct Reply: Serializable, Codable {
+            /// Why nothing is copied, such as clipboard sharing being off; nil when the keys are pressed.
             let unavailableReason: String?
         }
     }
@@ -629,6 +670,21 @@ extension UTMRemoteMessageClient {
         }
 
         typealias Reply = SerializableVoid
+    }
+
+    /// What a `CopyDisplayClipboard` copied, once the guest put it on the Mac's clipboard.
+    struct DisplayClipboardDidCopy: Message {
+        static let id = UTMRemoteMessageClient.displayClipboardDidCopy
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            /// The copied text; nil when nothing was copied.
+            let text: String?
+            /// Why nothing was copied; nil when text was.
+            let unavailableReason: String?
+        }
+
+        struct Reply: Serializable, Codable {}
     }
 }
 

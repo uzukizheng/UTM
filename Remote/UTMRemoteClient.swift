@@ -570,6 +570,10 @@ extension UTMRemoteClient {
                 UTMRemoteAppleDisplay.display(for: request.id)?.receiveAudio(request)
                 // the reply, SerializableVoid, is empty: it acknowledges the sound
                 return Data()
+            case .displayClipboardDidCopy:
+                let request = try M.DisplayClipboardDidCopy.Request.decode(data)
+                UTMRemoteAppleDisplay.display(for: request.id)?.didCopy(text: request.text, unavailableReason: request.unavailableReason)
+                return try M.DisplayClipboardDidCopy.Reply().encode()
             }
         }
 
@@ -785,6 +789,18 @@ extension UTMRemoteClient {
         /// Turns a display's sound on or off; why there is none, if so.
         func configureDisplayAudio(id: UUID, isEnabled: Bool) async throws -> String? {
             try await send(M.ConfigureDisplayAudio.self, .init(id: id, isEnabled: isEnabled)).unavailableReason
+        }
+
+        /// Pastes in a display's virtual machine through the Mac's clipboard: puts text there when given, and presses
+        /// Command-V when `pastes`. Why it does not, if so; the Mac pastes in the background.
+        func pasteDisplayClipboard(id: UUID, text: String?, pastes: Bool) async throws -> String? {
+            try await send(M.PasteDisplayClipboard.self, .init(id: id, text: text, pastes: pastes)).unavailableReason
+        }
+
+        /// Copies the selection in a display's virtual machine; why it does not, if so. The text follows in
+        /// `DisplayClipboardDidCopy`.
+        func copyDisplayClipboard(id: UUID) async throws -> String? {
+            try await send(M.CopyDisplayClipboard.self, .init(id: id)).unavailableReason
         }
 
         private func packageUrl(for id: UUID) throws -> URL {

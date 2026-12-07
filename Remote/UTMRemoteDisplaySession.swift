@@ -15,6 +15,7 @@
 //
 
 import Foundation
+import AppKit
 import CoreMedia
 import CoreVideo
 import SwiftConnect
@@ -56,6 +57,10 @@ final class UTMRemoteDisplaySession {
     private static let settleDelays: [UInt64] = [100_000_000, 250_000_000, settleTime]
     /// A still, settled picture is sent again only this often.
     private static let stillRefreshInterval: UInt64 = 1_000_000_000
+    /// How long the guest's clipboard sharing gets to take text from the Mac's clipboard before it is pasted.
+    private static let pasteDelay: UInt64 = 1_000_000_000
+    /// How long the guest gets to put its selection on the Mac's clipboard once it is copied.
+    private static let copyTimeout: UInt64 = 3_000_000_000
 
     let vmID: UUID
     private weak var vm: (any UTMRemoteDisplayableVirtualMachine)?
@@ -130,7 +135,7 @@ final class UTMRemoteDisplaySession {
 
     /// The stream as the client sees it.
     var format: Server.OpenDisplay.Reply {
-        .init(codec: encoder?.codec.rawValue ?? "", width: encoder?.width ?? 0, height: encoder?.height ?? 0)
+        .init(codec: encoder?.codec.rawValue ?? "", width: encoder?.width ?? 0, height: encoder?.height ?? 0, canShareClipboard: clipboardUnavailableReason == nil)
     }
 
     init(vm: any UTMRemoteDisplayableVirtualMachine, id: UUID, request: Server.OpenDisplay.Request, peer: Peer<Server>, onClose: @escaping (UTMRemoteDisplaySession) -> Void) throws {
@@ -532,6 +537,111 @@ final class UTMRemoteDisplaySession {
         }
         heldScanCodes.removeAll()
         _ = provider.sendRemotePointer(at: pointer, buttons: 0)
+    }
+
+    // MARK: - Clipboard
+
+    /// Why text cannot go through the Mac's clipboard to and from the guest; nil when it can. With clipboard
+    /// sharing on, the guest already sees what is on the Mac's clipboard, so a client reads nothing more.
+    /// Only a macOS guest copies and pastes with Command-C and Command-V.
+    private var clipboardUnavailableReason: String? {
+        guard let vm = vm as? UTMAppleVirtualMachine, vm.config.system.boot.operatingSystem == .macOS else {
+            return NSLocalizedString("Only a macOS virtual machine shares its clipboard this way.", comment: "UTMRemoteDisplaySession")
+        }
+        guard vm.config.virtualization.hasClipboardSharing else {
+            return NSLocalizedString("Turn on Enable Clipboard Sharing in the virtual machine's settings under Virtualization, and install the guest tools in the virtual machine.", comment: "UTMRemoteDisplaySession")
+        }
+        return nil
+    }
+
+    /// Puts text on the Mac's clipboard, when there is any, and presses Command-V after the keys before it, once
+    /// the guest had time to take new text. Returns at once, so that frames keep flowing: why nothing is pasted,
+    /// if so.
+    func paste(_ text: String?, pastes: Bool) throws -> String? {
+        if let reason = clipboardUnavailableReason {
+            return reason
+        }
+        let provider = try inputProvider()
+        lastInput = Self.now()
+        if let text = text {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+        }
+        if pastes {
+            let isNewText = text != nil
+            enqueueKeyboard { [weak self] in
+                if isNewText {
+                    try? await Task.sleep(nanoseconds: Self.pasteDelay)
+                }
+                await self?.pressCommand(with: 0x2F, on: provider)
+            }
+        }
+        return nil
+    }
+
+    /// Presses Command-C after the keys before it. Returns at once, so that frames keep flowing: why nothing is
+    /// copied, if so. The text the guest puts on the Mac's clipboard follows in `DisplayClipboardDidCopy`; what
+    /// was there before is never sent, as nothing is if the clipboard does not change in time.
+    func copy() throws -> String? {
+        if let reason = clipboardUnavailableReason {
+            return reason
+        }
+        if #available(macOS 15.4, *), NSPasteboard.general.accessBehavior == .alwaysDeny {
+            return NSLocalizedString("This Mac does not let UTM read the clipboard. Allow it for UTM in System Settings under Privacy & Security.", comment: "UTMRemoteDisplaySession")
+        }
+        let provider = try inputProvider()
+        lastInput = Self.now()
+        let changeCount = NSPasteboard.general.changeCount
+        enqueueKeyboard { [weak self] in
+            await self?.pressCommand(with: 0x2E, on: provider)
+        }
+        let pressed = keyboard
+        Task { [weak self] in
+            await pressed?.value
+            let copied = await Self.copiedText(after: changeCount)
+            guard let self = self, !self.isClosed else {
+                return
+            }
+            let request = Client.DisplayClipboardDidCopy.Request(id: self.vmID, text: copied.text, unavailableReason: copied.reason)
+            _ = try? await Client.DisplayClipboardDidCopy.send(request, to: self.peer)
+        }
+        return nil
+    }
+
+    /// The text on the Mac's clipboard once it changes from `changeCount`, or why there is none.
+    private static func copiedText(after changeCount: Int) async -> (text: String?, reason: String?) {
+        let deadline = now() + copyTimeout
+        while NSPasteboard.general.changeCount == changeCount {
+            guard now() < deadline else {
+                return (nil, NSLocalizedString("Nothing was copied in the virtual machine. Select something first, and check that its guest tools are installed.", comment: "UTMRemoteDisplaySession"))
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        // Virtualization may fetch the guest's text only as it is read, and may need the main thread to
+        let text = await Task.detached {
+            NSPasteboard.general.string(forType: .string)
+        }.value
+        guard let text = text else {
+            return (nil, NSLocalizedString("What was copied is not text.", comment: "UTMRemoteDisplaySession"))
+        }
+        return (text, nil)
+    }
+
+    /// Presses a key with Command, as a shortcut is typed; `scanCode` is the key's PC scan code. A Command key the
+    /// client holds stays held, for the client to release.
+    private func pressCommand(with scanCode: Int, on provider: UTMAppleRemoteDisplayProvider) async {
+        guard let key = AppleKeyCodes.fromScanCode[scanCode], let command = AppleKeyCodes.fromScanCode[0xE05B] else {
+            return
+        }
+        var keys = [(key, true), (key, false)]
+        if heldScanCodes.isDisjoint(with: [0xE05B, 0xE05C]) {
+            keys = [(command, true)] + keys + [(command, false)]
+        }
+        for (keyCode, isDown) in keys {
+            _ = provider.sendKey(keyCode, isDown: isDown)
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 
     // MARK: - Sound

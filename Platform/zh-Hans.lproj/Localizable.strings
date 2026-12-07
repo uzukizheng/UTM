@@ -84,8 +84,17 @@ VMDisplayQemuTerminalWindowController */
 /* VMNavigationListView */
 "Connect to UTM on another Mac" = "连接另一台 Mac 上的 UTM";
 
+/* UTMRemoteAppleDisplay */
+"Copied from the virtual machine." = "已从虚拟机拷贝。";
+
 /* UTMRemoteServersView */
 "Disconnect from this Mac. Its virtual machines keep running." = "断开与这台 Mac 的连接。它上面的虚拟机会继续运行。";
+
+/* UTMRemoteAppleDisplayView */
+"Import" = "导入";
+
+/* UTMRemoteAppleDisplayView */
+"Import the clipboard's text into the virtual machine?" = "把剪贴板里的文字导入虚拟机？";
 
 /* VMDisplayRemoteWindowController */
 "Latency %d ms" = "延迟 %d 毫秒";
@@ -99,6 +108,12 @@ VMDisplayQemuTerminalWindowController */
 /* VMDisplayRemoteWindowController */
 "No picture" = "没有画面";
 
+/* UTMRemoteDisplaySession */
+"Nothing was copied in the virtual machine. Select something first, and check that its guest tools are installed." = "虚拟机里没有拷贝到内容。请先选中内容，并确认虚拟机里装了客户机工具。";
+
+/* UTMRemoteDisplaySession */
+"Only a macOS virtual machine shares its clipboard this way." = "只有 macOS 虚拟机能这样共享剪贴板。";
+
 /* UTMRemoteAppleDisplay */
 "Open Display" = "打开";
 
@@ -107,6 +122,9 @@ VMDisplayQemuTerminalWindowController */
 
 /* ServerSettingsView */
 "Prevent automatic sleeping on power adapter" = "接电源适配器时防止自动睡眠";
+
+/* UTMRemoteAppleDisplay */
+"Put in the virtual machine's clipboard. Press ⌘V to paste it." = "已放进虚拟机的剪贴板，按 ⌘V 粘贴。";
 
 /* VMData */
 "QEMU virtual machines on another Mac cannot be shown on this Mac yet." = "这台 Mac 暂时还不能显示另一台 Mac 上的 QEMU 虚拟机。";
@@ -138,6 +156,9 @@ VMDisplayQemuTerminalWindowController */
 /* RemoteContentView, VMNavigationListView, Welcome view */
 "Switch Server" = "切换服务器";
 
+/* UTMRemoteAppleDisplay */
+"The Mac did not answer in time." = "Mac 没有及时回应。";
+
 /* UTMRemoteServersView */
 "The clipboard does not contain a UTM relay pairing link." = "剪贴板里没有 UTM 中继配对链接。";
 
@@ -146,6 +167,9 @@ VMDisplayQemuTerminalWindowController */
 
 /* UTMRemoteAudioSession */
 "The virtual machine's sound is in a format UTM cannot send." = "UTM 无法发送这种格式的虚拟机声音。";
+
+/* UTMRemoteDisplaySession */
+"This Mac does not let UTM read the clipboard. Allow it for UTM in System Settings under Privacy & Security." = "这台 Mac 不允许 UTM 读取剪贴板。请在“系统设置”的“隐私与安全性”中允许 UTM。";
 
 /* ServerSettingsView */
 "This Mac is neither announced nor reachable on the local network, and UTM Remote connects to it only through the relay. Changes take effect the next time the server starts." = "这台 Mac 不在局域网中广播，也不接受局域网连接，UTM Remote 只能经中继连接它。重新启动服务器后生效。";
@@ -156,6 +180,9 @@ VMDisplayQemuTerminalWindowController */
 /* UTMRemoteAppleDisplay */
 "Touch Screen" = "触摸屏模式";
 
+/* UTMRemoteDisplaySession */
+"Turn on Enable Clipboard Sharing in the virtual machine's settings under Virtualization, and install the guest tools in the virtual machine." = "请在虚拟机设置的“虚拟化”里打开“启用剪贴板共享”，并在虚拟机里安装客户机工具。";
+
 /* UTMRemoteAudioSession */
 "UTM could not record the virtual machine's sound (error %d). Allow UTM to record system audio in System Settings, Privacy & Security." = "UTM 无法录制虚拟机的声音（错误 %d）。请在“系统设置”的“隐私与安全性”中允许 UTM 录制系统音频。";
 
@@ -164,6 +191,9 @@ VMDisplayQemuTerminalWindowController */
 
 /* VMRemoteDisplayView */
 "Virtual Machine Screen" = "虚拟机屏幕";
+
+/* UTMRemoteDisplaySession */
+"What was copied is not text." = "拷贝的内容不是文字。";
 
 /* ServerSettingsView */
 "While the server is running and this Mac is on a power adapter, it does not go to sleep on its own, so clients can still connect. The display still turns off as usual, and closing a laptop's lid still puts it to sleep." = "服务器运行期间，只要这台 Mac 接着电源适配器，就不会自动进入睡眠，客户端随时都能连上。显示器仍会照常关闭；合上笔记本电脑的盖子仍会进入睡眠。";

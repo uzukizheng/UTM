@@ -260,6 +260,18 @@ final class VMRemoteDisplayView: NSView {
         return true
     }
 
+    // MARK: - Clipboard
+
+    /// Edit > Copy, and Command-C: copies the selection in the virtual machine to this Mac's clipboard.
+    @objc func copy(_ sender: Any?) {
+        display?.copyToDevice()
+    }
+
+    /// Edit > Paste, and Command-V: pastes this Mac's clipboard in the virtual machine.
+    @objc func paste(_ sender: Any?) {
+        display?.pasteFromDevice()
+    }
+
     // MARK: - Pointer
 
     override func updateTrackingAreas() {
@@ -386,6 +398,16 @@ final class VMRemoteDisplayView: NSView {
             heldButtons &= ~bit
         }
         display.movePointer(to: pointer, buttons: heldButtons)
+    }
+}
+
+extension VMRemoteDisplayView: NSMenuItemValidation {
+    /// Copy and Paste work while the clipboard is shared; otherwise their keys go to the virtual machine.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(copy(_:)) || menuItem.action == #selector(paste(_:)) {
+            return display?.canShareClipboard == true
+        }
+        return true
     }
 }
 
