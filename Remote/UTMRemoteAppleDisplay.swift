@@ -55,7 +55,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private static let pictureContext = CIContext()
 
     /// Frame rates and bitrates this device can ask for. A bitrate of 0 lets the Mac adapt it to the link.
-    static let frameRates = [30, 60]
+    static let frameRates = [10, 15, 30, 60]
     static let bitrates = [0, 2_000_000, 5_000_000, 10_000_000, 20_000_000]
     /// Where the choices are kept.
     static let frameRateKey = "RemoteDisplayFrameRate"
