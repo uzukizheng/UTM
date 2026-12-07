@@ -21,6 +21,18 @@ struct UTMUnavailableVMView: View {
     @EnvironmentObject private var data: UTMData
     
     var body: some View {
+        #if os(macOS)
+        if let remoteVM = vm as? VMRemoteData {
+            RemoteUnavailableVMRow(vm: remoteVM)
+        } else {
+            placeholder
+        }
+        #else
+        placeholder
+        #endif
+    }
+
+    private var placeholder: some View {
         UTMPlaceholderVMView(title: vm.detailsTitleLabel,
                              subtitle: subtitle,
                              progress: nil,
@@ -103,6 +115,43 @@ fileprivate struct WrappedVMDetailsView: View {
         #endif
     }
 }
+
+#if os(macOS)
+/// A virtual machine on another Mac that this one cannot show, and why, or one still loading. It is not removed from
+/// here, as the list is the other Mac's.
+fileprivate struct RemoteUnavailableVMRow: View {
+    @ObservedObject var vm: VMRemoteData
+
+    private var reason: String {
+        // the Mac has not said what the virtual machine is yet
+        vm.unavailableReason ?? NSLocalizedString("Loading…", comment: "UTMUnavailableVMView")
+    }
+
+    var body: some View {
+        HStack(alignment: .center) {
+            Image(systemName: "desktopcomputer")
+                .resizable()
+                .frame(width: 30.0, height: 30.0)
+                .aspectRatio(contentMode: .fit)
+                .overlay(
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(Font.caption.weight(Font.Weight.medium))
+                        .offset(y: -5)
+                )
+            VStack(alignment: .leading) {
+                Text(vm.detailsTitleLabel)
+                    .font(.headline)
+                Text(reason)
+                    .font(.caption)
+                    .lineLimit(2)
+            }
+        }
+        .foregroundColor(.gray)
+        .padding([.top, .bottom], 10)
+        .help(reason)
+    }
+}
+#endif
 
 #if WITH_REMOTE
 fileprivate struct UnsupportedVMDetailsView: View {

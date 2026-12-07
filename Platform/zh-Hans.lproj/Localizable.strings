@@ -66,20 +66,71 @@ VMDisplayQemuTerminalWindowController */
 /* UTMDonateView */
 "%d years" = "%d 年";
 
+/* VMDisplayRemoteWindowController */
+"%@ through the relay" = "%@（经由中继）";
+
 /* UTMRemoteAppleDisplay */
 "%lld fps" = "%lld 帧/秒";
 
 /* UTMRemoteAppleDisplay */
 "%lld Mbit/s" = "%lld Mbit/s";
 
+/* VMNavigationListView */
+"Connect to Server" = "连接服务器";
+
+/* VMCommands, UTMRemoteServersView */
+"Connect to Server…" = "连接服务器…";
+
+/* VMNavigationListView */
+"Connect to UTM on another Mac" = "连接另一台 Mac 上的 UTM";
+
+/* UTMRemoteServersView */
+"Disconnect from this Mac. Its virtual machines keep running." = "断开与这台 Mac 的连接。它上面的虚拟机会继续运行。";
+
+/* VMDisplayRemoteWindowController */
+"Latency %d ms" = "延迟 %d 毫秒";
+
+/* UTMUnavailableVMView */
+"Loading…" = "正在载入…";
+
+/* UTMRemoteServersView */
+"New Connection" = "新连接";
+
+/* VMDisplayRemoteWindowController */
+"No picture" = "没有画面";
+
 /* UTMRemoteAppleDisplay */
 "Open Display" = "打开";
+
+/* UTMRemoteServersView */
+"Paste Pairing Link" = "粘贴配对链接";
 
 /* ServerSettingsView */
 "Prevent automatic sleeping on power adapter" = "接电源适配器时防止自动睡眠";
 
+/* VMData */
+"QEMU virtual machines on another Mac cannot be shown on this Mac yet." = "这台 Mac 暂时还不能显示另一台 Mac 上的 QEMU 虚拟机。";
+
+/* VMDisplayRemoteWindowController */
+"Reconnecting…" = "正在重新连接…";
+
+/* ServerSettingsView, UTMRemoteServersView */
+"Relay" = "中继";
+
+/* ServerSettingsView, UTMRemoteServersView, UTMRemoteConnectView */
+"Relay Only" = "仅通过中继";
+
+/* UTMRemoteServersView */
+"Relay address" = "中继地址";
+
+/* UTMRemoteServersView */
+"Relay token" = "中继令牌";
+
 /* UTMRemoteAppleDisplay */
 "Round trip to the Mac" = "到 Mac 的往返时间";
+
+/* UTMRemoteServersView */
+"Save Password" = "保存密码";
 
 /* UTMRemoteAudioSession */
 "Sound needs macOS 14.2 or later on the Mac." = "声音需要 Mac 运行 macOS 14.2 或更高版本。";
@@ -87,17 +138,32 @@ VMDisplayQemuTerminalWindowController */
 /* RemoteContentView, VMNavigationListView, Welcome view */
 "Switch Server" = "切换服务器";
 
+/* UTMRemoteServersView */
+"The clipboard does not contain a UTM relay pairing link." = "剪贴板里没有 UTM 中继配对链接。";
+
 /* UTMRemoteAudioSession */
 "The virtual machine plays no sound on the Mac: it needs a sound device." = "这台虚拟机在 Mac 上没有声音：它需要声音设备。";
 
 /* UTMRemoteAudioSession */
 "The virtual machine's sound is in a format UTM cannot send." = "UTM 无法发送这种格式的虚拟机声音。";
 
+/* ServerSettingsView */
+"This Mac is neither announced nor reachable on the local network, and UTM Remote connects to it only through the relay. Changes take effect the next time the server starts." = "这台 Mac 不在局域网中广播，也不接受局域网连接，UTM Remote 只能经中继连接它。重新启动服务器后生效。";
+
+/* UTMRemoteServersView */
+"This pairing link is for a different Mac." = "这个配对链接属于另一台 Mac。";
+
 /* UTMRemoteAppleDisplay */
 "Touch Screen" = "触摸屏模式";
 
 /* UTMRemoteAudioSession */
 "UTM could not record the virtual machine's sound (error %d). Allow UTM to record system audio in System Settings, Privacy & Security." = "UTM 无法录制虚拟机的声音（错误 %d）。请在“系统设置”的“隐私与安全性”中允许 UTM 录制系统音频。";
+
+/* UTMRemoteServersView */
+"Used when the Mac is not found on this network or does not answer directly, and always with Relay Only. Copy the pairing link from the UTM Server window on the Mac." = "在这个网络上找不到那台 Mac，或者直连没有响应时使用；勾选「仅通过中继」后总是使用。配对链接可以在那台 Mac 的 UTM 服务器窗口里复制。";
+
+/* VMRemoteDisplayView */
+"Virtual Machine Screen" = "虚拟机屏幕";
 
 /* ServerSettingsView */
 "While the server is running and this Mac is on a power adapter, it does not go to sleep on its own, so clients can still connect. The display still turns off as usual, and closing a laptop's lid still puts it to sleep." = "服务器运行期间，只要这台 Mac 接着电源适配器，就不会自动进入睡眠，客户端随时都能连上。显示器仍会照常关闭；合上笔记本电脑的盖子仍会进入睡眠。";

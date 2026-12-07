@@ -24,7 +24,7 @@ import UIKit
 #if canImport(AltKit) && WITH_JIT
 import AltKit
 #endif
-#if WITH_SERVER
+#if WITH_SERVER || os(macOS)
 import Combine
 #endif
 import SwiftCopyfile
@@ -101,6 +101,12 @@ enum AlertItem: Identifiable {
     #if os(macOS)
     /// View controller for every VM currently active
     var vmWindows: [VMData: Any] = [:]
+
+    /// UTM on another Mac that this one connects to, once the user asks to: the virtual machines there are listed
+    /// after this Mac's own.
+    @Published private(set) var remoteData: UTMRemoteData?
+
+    private var remoteDataObservers: [AnyCancellable] = []
     #else
     /// View controller for currently active VM
     var vmVC: Any?
@@ -132,6 +138,12 @@ enum AlertItem: Identifiable {
 
     /// Queue to run `busyWork` tasks
     private var busyQueue: DispatchQueue
+
+    /// Whether the list is of the virtual machines of UTM on another Mac: it is not saved here, and
+    /// the remote server does not offer it to clients.
+    var isRemoteList: Bool {
+        false
+    }
     
     init() {
         self.busyQueue = DispatchQueue(label: "UTM Busy Queue", qos: .userInitiated)
@@ -142,8 +154,10 @@ enum AlertItem: Identifiable {
         self.pendingVMs = []
         self.selectedVM = nil
         #if WITH_SERVER
-        self.remoteServer = UTMRemoteServer(data: self)
-        beginObservingChanges()
+        if !isRemoteList {
+            self.remoteServer = UTMRemoteServer(data: self)
+            beginObservingChanges()
+        }
         #endif
         listLoadFromDefaults()
     }
@@ -281,6 +295,9 @@ enum AlertItem: Identifiable {
     
     /// Save VM list (and order) to persistent storage
     private func listSaveToDefaults() {
+        guard !isRemoteList else {
+            return
+        }
         let defaults = UserDefaults.standard
         let wrappedVMs = virtualMachines.map { $0.id.uuidString }
         defaults.set(wrappedVMs, forKey: "VMEntryList")
@@ -317,6 +334,30 @@ enum AlertItem: Identifiable {
     public func listSelect(vm: VMData) {
         selectedVM = vm
     }
+
+    #if os(macOS)
+    /// The client for UTM on another Mac, made the first time it is asked for.
+    func remoteClientData() -> UTMRemoteData {
+        if let remoteData = remoteData {
+            return remoteData
+        }
+        let remoteData = UTMRemoteData()
+        remoteDataObservers = [
+            // the other Mac's list is shown in this window, and so are its errors
+            remoteData.$alertItem.compactMap({ $0 }).sink { [weak self] item in
+                self?.alertItem = item
+            },
+            // a virtual machine that is no longer listed is no longer selected
+            remoteData.$virtualMachines.sink { [weak self] vms in
+                if let self = self, let selected = self.selectedVM, selected.isRemote, !vms.contains(selected) {
+                    self.selectedVM = nil
+                }
+            },
+        ]
+        self.remoteData = remoteData
+        return remoteData
+    }
+    #endif
     
     /// Remove a VM from list
     /// - Parameter vm: VM to remove
@@ -446,7 +487,7 @@ enum AlertItem: Identifiable {
             try await vm.save()
             #if WITH_SERVER
             if let qemuConfig = vm.config as? UTMQemuConfiguration {
-                await remoteServer.broadcast { remote in
+                await remoteServer?.broadcast { remote in
                     try await remote.qemuConfigurationHasChanged(id: vm.id, configuration: qemuConfig)
                 }
             }
@@ -1055,6 +1096,10 @@ enum AlertItem: Identifiable {
 
     private func beginObservingChanges(for vm: VMData) {
         #if WITH_SERVER
+        guard remoteServer != nil else {
+            // a remote list has no clients to tell
+            return
+        }
         var observers = Set<AnyCancellable>()
         let registryEntry = vm.registryEntry
         observers.insert(vm.objectWillChange.sink { [self] _ in
@@ -1342,7 +1387,7 @@ struct UTMCapabilities: OptionSet, Codable {
     }()
 }
 
-#if WITH_REMOTE
+#if WITH_REMOTE || os(macOS)
 private let kReconnectTimeoutSeconds: UInt64 = 5
 /// How long the Mac has to answer when an Apple virtual machine's display opens again.
 private let kDisplayReopenTimeoutSeconds: Double = 4
@@ -1358,26 +1403,50 @@ class UTMRemoteData: UTMData {
     /// Remote access client
     private(set) var remoteClient: UTMRemoteClient!
 
+    #if !os(macOS)
     /// The Apple virtual machine display that is open, shown in place of everything else: presented
     /// from its controls, which a popover holds, it closed whenever the popover did, as on rotation.
     @Published var appleDisplay: UTMRemoteAppleDisplay?
+    #endif
 
     /// What the list waits for from the Mac, while it does.
     @Published private(set) var remoteActivity: RemoteActivity?
+
+    #if os(macOS)
+    /// Name of the Mac connected to, shown with its virtual machines.
+    @Published var serverName: String = ""
+    #endif
 
     /// The reconnect under way. The connection's failure and a display the Mac does not answer can
     /// both ask for one, and they share it.
     private var reconnectTask: Task<UTMRemoteClient.Remote, any Error>?
 
+    #if !os(macOS)
     private var lifecycleObservers: [NSObjectProtocol] = []
 
     /// Whether the app went to the background since it was last active: a display's decoder stops there.
     private var hasBeenInBackground = false
+    #endif
+
+    override var isRemoteList: Bool {
+        true
+    }
+
+    /// The Apple virtual machine displays that are open, which come back on a new connection.
+    private var appleDisplays: [UTMRemoteAppleDisplay] {
+        #if os(macOS)
+        vmWindows.values.compactMap { ($0 as? VMDisplayRemoteWindowController)?.remoteDisplay }
+        #else
+        appleDisplay.map { [$0] } ?? []
+        #endif
+    }
 
     override init() {
         super.init()
         self.remoteClient = UTMRemoteClient(data: self)
+        #if !os(macOS)
         observeLifecycle()
+        #endif
     }
 
     override func listLoadFromDefaults() {
@@ -1421,18 +1490,25 @@ class UTMRemoteData: UTMData {
             guard let remote = await remoteClient.server else {
                 throw UTMDataError.reconnectFailed
             }
-            await reopenAppleDisplay(on: remote)
+            await reopenAppleDisplays(on: remote)
             try await listRefreshFromRemote()
             return remote
         }
         let task = newTask!
         reconnectTask = task
         remoteActivity = .reconnecting
+        #if os(macOS)
+        // the windows say so until their pictures come back
+        for display in appleDisplays {
+            display.beginRecovery(.reconnecting)
+        }
+        #else
         if !hasBeenInBackground && UIApplication.shared.applicationState == .active {
             // the connection failed while in use: the decoder still shows the last picture
             appleDisplay?.keepPicture()
         }
         appleDisplay?.beginRecovery(.reconnecting)
+        #endif
         defer {
             if reconnectTask == task {
                 reconnectTask = nil
@@ -1441,6 +1517,7 @@ class UTMRemoteData: UTMData {
                 }
             }
         }
+        #if !os(macOS)
         // make all active sessions wait on the reconnect
         for session in VMSessionState.allActiveSessions.values {
             let vm = session.vm as! UTMRemoteSpiceVirtualMachine
@@ -1454,25 +1531,49 @@ class UTMRemoteData: UTMData {
                 }
             }
         }
+        #endif
         _ = try await task.value
     }
 
     /// Leaves the Mac for the list of servers, to pick another. A reconnect under way stops; the
     /// virtual machines keep running on the Mac.
-    func disconnect() {
+    @discardableResult
+    func disconnect() -> Task<Void, Never> {
         Task {
             // first, so that no reconnect starts after this
             await remoteClient.disconnect()
             reconnectTask?.cancel()
             reconnectTask = nil
             remoteActivity = nil
+            #if os(macOS)
+            // their windows only stop showing them
+            for vm in virtualMachines {
+                close(vm: vm)
+            }
+            #else
             for session in VMSessionState.allActiveSessions.values {
                 session.stop()
             }
+            #endif
             // the list is this Mac's: another Mac's comes once connected to it
             listReplace(with: [])
         }
     }
+
+    #if os(macOS)
+    /// The connection failed and could not be made again: the windows of the Mac's virtual machines close, as they
+    /// can no longer show them, the list empties, and the main window shows the error.
+    func connectionDidFail(_ error: Error) {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        remoteActivity = nil
+        for vm in virtualMachines {
+            close(vm: vm)
+        }
+        listReplace(with: [])
+        alertItem = .message(error.localizedDescription)
+    }
+    #endif
 
     /// Connects to the Mac again for the Apple virtual machine's display, whose picture did not come
     /// back by itself.
@@ -1482,19 +1583,19 @@ class UTMRemoteData: UTMData {
         }
     }
 
-    /// Opens the display that is on screen again, on a new connection to the Mac.
-    private func reopenAppleDisplay(on server: UTMRemoteClient.Remote) async {
-        guard let display = appleDisplay else {
-            return
-        }
-        do {
-            try await display.reopen(on: server, timeout: kDisplayReopenTimeoutSeconds)
-        } catch {
-            // a connection just made that does not answer is not likely to soon
-            display.stall()
+    /// Opens the displays that are on screen again, on a new connection to the Mac.
+    private func reopenAppleDisplays(on server: UTMRemoteClient.Remote) async {
+        for display in appleDisplays {
+            do {
+                try await display.reopen(on: server, timeout: kDisplayReopenTimeoutSeconds)
+            } catch {
+                // a connection just made that does not answer is not likely to soon
+                display.stall()
+            }
         }
     }
 
+    #if !os(macOS)
     /// Brings the display's picture back when the app is active again after the background, where the
     /// decoder stopped, and the connection may have too. Opening the display again on the same
     /// connection tells which: the Mac answers at once, or the connection is made again.
@@ -1555,8 +1656,23 @@ class UTMRemoteData: UTMData {
             },
         ]
     }
+    #endif
 
     private func listRefreshFromRemote() async throws {
+        #if os(macOS)
+        // this Mac's own capabilities stay what they are
+        let server = await remoteClient.server!
+        let ids = try await server.listVirtualMachines()
+        let items = try await server.getVirtualMachineInformation(for: ids)
+        // a virtual machine keeps its object, and with it its window, on a connection made again
+        let vms = items.map { item -> VMData in
+            if let existing = virtualMachines.first(where: { $0.id == item.id }) as? VMRemoteData, existing.backend == item.backend {
+                existing.update(fromRemoteItem: item, server: server)
+                return existing
+            }
+            return VMRemoteData(fromRemoteItem: item)
+        }
+        #else
         if let capabilities = await self.remoteClient.server.capabilities {
             UTMCapabilities.current = capabilities
         }
@@ -1567,6 +1683,7 @@ class UTMRemoteData: UTMData {
             let wrapped = openSessionVms.first(where: { $0.id == item.id }) as? UTMRemoteSpiceVirtualMachine
             return VMRemoteData(fromRemoteItem: item, existingWrapped: wrapped)
         }
+        #endif
         await loadVirtualMachines(vms)
     }
 
@@ -1607,10 +1724,12 @@ class UTMRemoteData: UTMData {
     }
 
     func remoteQemuConfigurationHasChanged(id: UUID, configuration: UTMQemuConfiguration) async {
+        #if !os(macOS) // a QEMU virtual machine is not loaded on a Mac
         guard let vm = virtualMachines.first(where: { $0.id == id }) as? VMRemoteData else {
             return
         }
         await vm.reloadConfiguration(withRemoteServer: remoteClient.server, config: configuration)
+        #endif
     }
 
     func remoteMountedDrivesHasChanged(id: UUID, mountedDrives: [String: String]) async {
@@ -1627,16 +1746,31 @@ class UTMRemoteData: UTMData {
         let remoteVM = vm as! VMRemoteData
         remoteVM.isTakeoverAllowed = isTakeoverAllowed
         remoteVM.remoteState = state
+        #if os(macOS)
+        if let wrapped = remoteVM.wrapped as? any UTMRemoteVirtualMachine {
+            await wrapped.updateRemoteState(state)
+        }
+        #else
         // a VM that is not loaded here, such as an Apple VM, has no SPICE virtual machine to update
         if let wrapped = remoteVM.wrapped as? UTMRemoteSpiceVirtualMachine {
             await wrapped.updateRemoteState(state)
         }
+        #endif
     }
 
     func remoteVirtualMachineDidError(id: UUID, message: String) async {
+        #if os(macOS)
+        // the window of the virtual machine says so, as it does for one that runs here
+        if let wrapped = virtualMachines.first(where: { $0.id == id })?.wrapped, let delegate = wrapped.delegate {
+            delegate.virtualMachine(wrapped, didErrorWithMessage: message)
+        } else {
+            alertItem = .message(message)
+        }
+        #else
         if let session = VMSessionState.allActiveSessions.values.first(where: { $0.vm.id == id }) {
             session.nonfatalError = message
         }
+        #endif
     }
 
     override func listMove(fromOffsets: IndexSet, toOffset: Int) {

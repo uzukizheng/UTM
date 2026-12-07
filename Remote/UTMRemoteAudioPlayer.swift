@@ -80,7 +80,9 @@ final class UTMRemoteAudioPlayer {
             self.engine.stop()
             self.nextSequence = nil
             self.held.removeAll()
+            #if !os(macOS)
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            #endif
         }
     }
 
@@ -206,9 +208,11 @@ final class UTMRemoteAudioPlayer {
     }
 
     private func start() {
+        #if !os(macOS)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try? session.setActive(true)
+        #endif
         do {
             if !engine.isRunning {
                 try engine.start()

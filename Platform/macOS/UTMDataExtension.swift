@@ -25,6 +25,12 @@ extension UTMData {
                 self.vmWindows.removeValue(forKey: vm)
                 window = nil
             }
+            if let remoteVM = vm.wrapped as? any UTMRemoteVirtualMachine {
+                // a virtual machine on another Mac, which streams its display
+                let controller = VMDisplayRemoteWindowController(vm: remoteVM, onClose: close)
+                controller.serverName = (self as? UTMRemoteData)?.serverName ?? ""
+                window = controller
+            }
             if let avm = vm.wrapped as? UTMAppleVirtualMachine {
                 if avm.config.system.architecture == UTMAppleConfigurationSystem.currentArchitecture {
                     let primarySerialIndex = avm.config.serials.firstIndex { $0.mode == .builtin }

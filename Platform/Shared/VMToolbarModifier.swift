@@ -87,28 +87,32 @@ private extension VMToolbarModifier {
     var groupedToolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: buttonPlacement) {
             #if !WITH_REMOTE // FIXME: implement remote feature
-            deleteButton
-                .padding(.leading, padding)
-            groupSpacer
-            cloneButton
-                .padding(.leading, padding)
-            groupSpacer
-            #if os(macOS)
-            if !vm.isShortcut {
-                moveButton
+            if !vm.isRemote {
+                deleteButton
                     .padding(.leading, padding)
+                groupSpacer
+                cloneButton
+                    .padding(.leading, padding)
+                groupSpacer
+                #if os(macOS)
+                if !vm.isShortcut {
+                    moveButton
+                        .padding(.leading, padding)
+                }
+                #endif
+                shareButton
+                    .padding(.leading, padding)
+                groupSpacer
             }
-            #endif
-            shareButton
-                .padding(.leading, padding)
-            groupSpacer
             #endif
             runStopButton
                 .padding(.leading, padding)
             #if !WITH_REMOTE // FIXME: implement remote feature
-            groupSpacer
-            editButton
-                .padding(.leading, padding)
+            if !vm.isRemote {
+                groupSpacer
+                editButton
+                    .padding(.leading, padding)
+            }
             #endif
         }
     }
@@ -250,7 +254,8 @@ private extension VMToolbarModifier {
             .accessibilityIdentifier(UTMAccessibilityID.Details.stop)
         } else {
             Button {
-                data.run(vm: data.selectedVM!)
+                // the list of another Mac's virtual machines does not keep the selection
+                data.run(vm: data.selectedVM ?? vm)
             } label: {
                 Label("Run", systemImage: "play")
                     .labelStyle(.iconOnly)

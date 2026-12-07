@@ -54,23 +54,27 @@ struct VMContextMenuModifier: ViewModifier {
     @ViewBuilder func bodyFull(content: Content) -> some View {
         content.contextMenu {
             #if os(macOS)
-            Button {
-                NSWorkspace.shared.activateFileViewerSelecting([vm.pathUrl])
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
-            }.help("Reveal where the VM is stored.")
-            Divider()
+            if !vm.isRemote {
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([vm.pathUrl])
+                } label: {
+                    Label("Show in Finder", systemImage: "folder")
+                }.help("Reveal where the VM is stored.")
+                Divider()
+            }
             #endif
             #if !WITH_REMOTE // FIXME: implement remote feature
-            Button {
-                data.close(vm: vm) // close window
-                endingListEditing {
-                    data.edit(vm: vm)
-                }
-            } label: {
-                Label("Edit", systemImage: "slider.horizontal.3")
-            }.disabled(vm.hasSuspendState || !vm.isModifyAllowed)
-            .help("Modify settings for this VM.")
+            if !vm.isRemote {
+                Button {
+                    data.close(vm: vm) // close window
+                    endingListEditing {
+                        data.edit(vm: vm)
+                    }
+                } label: {
+                    Label("Edit", systemImage: "slider.horizontal.3")
+                }.disabled(vm.hasSuspendState || !vm.isModifyAllowed)
+                .help("Modify settings for this VM.")
+            }
             #endif
             if vm.hasSuspendState || !vm.isStopped {
                 Button {
@@ -124,51 +128,53 @@ struct VMContextMenuModifier: ViewModifier {
                 Divider()
             }
             #if !WITH_REMOTE // FIXME: implement remote feature
-            Button {
-                shareItem = .utmCopy(vm)
-                showSharePopup.toggle()
-            } label: {
-                Label("Share…", systemImage: "square.and.arrow.up")
-            }.help("Share a copy of this VM and all its data.")
-            #if os(macOS)
-            if !vm.isShortcut {
+            if !vm.isRemote {
                 Button {
-                    confirmAction = .confirmMoveVM(vm: vm)
+                    shareItem = .utmCopy(vm)
+                    showSharePopup.toggle()
                 } label: {
-                    Label("Move…", systemImage: "arrow.down.doc")
-                }.disabled(!vm.isModifyAllowed)
-                .help("Move this VM from internal storage to elsewhere.")
-            }
-            #endif
-            Button {
-                confirmAction = .confirmCloneVM(vm: vm)
-            } label: {
-                Label("Clone…", systemImage: "doc.on.doc")
-            }.help("Duplicate this VM along with all its data.")
-            Button {
-                endingListEditing {
-                    data.busyWorkAsync {
-                        try await data.template(vm: vm)
-                    }
+                    Label("Share…", systemImage: "square.and.arrow.up")
+                }.help("Share a copy of this VM and all its data.")
+                #if os(macOS)
+                if !vm.isShortcut {
+                    Button {
+                        confirmAction = .confirmMoveVM(vm: vm)
+                    } label: {
+                        Label("Move…", systemImage: "arrow.down.doc")
+                    }.disabled(!vm.isModifyAllowed)
+                    .help("Move this VM from internal storage to elsewhere.")
                 }
-            } label: {
-                Label("New from template…", systemImage: "doc.on.clipboard")
-            }.help("Create a new VM with the same configuration as this one but without any data.")
-            Divider()
-            if vm.isShortcut {
-                DestructiveButton {
-                    confirmAction = .confirmDeleteVM(vm: vm)
+                #endif
+                Button {
+                    confirmAction = .confirmCloneVM(vm: vm)
                 } label: {
-                    Label("Remove", systemImage: "trash")
-                }.disabled(!vm.isModifyAllowed)
-                .help("Delete this shortcut. The underlying data will not be deleted.")
-            } else {
-                DestructiveButton {
-                    confirmAction = .confirmDeleteVM(vm: vm)
+                    Label("Clone…", systemImage: "doc.on.doc")
+                }.help("Duplicate this VM along with all its data.")
+                Button {
+                    endingListEditing {
+                        data.busyWorkAsync {
+                            try await data.template(vm: vm)
+                        }
+                    }
                 } label: {
-                    Label("Delete", systemImage: "trash")
-                }.disabled(!vm.isModifyAllowed)
-                .help("Delete this VM and all its data.")
+                    Label("New from template…", systemImage: "doc.on.clipboard")
+                }.help("Create a new VM with the same configuration as this one but without any data.")
+                Divider()
+                if vm.isShortcut {
+                    DestructiveButton {
+                        confirmAction = .confirmDeleteVM(vm: vm)
+                    } label: {
+                        Label("Remove", systemImage: "trash")
+                    }.disabled(!vm.isModifyAllowed)
+                    .help("Delete this shortcut. The underlying data will not be deleted.")
+                } else {
+                    DestructiveButton {
+                        confirmAction = .confirmDeleteVM(vm: vm)
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }.disabled(!vm.isModifyAllowed)
+                    .help("Delete this VM and all its data.")
+                }
             }
             #endif
         }

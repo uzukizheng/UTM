@@ -91,6 +91,12 @@
 	<string>Permission is required for any virtual machine to record from the microphone.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Permission is required to show the screen of a computer through a USB KVM.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>UTM uses the local network to find and connect to UTM Server on other Macs, and to let UTM Remote connect to this Mac.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_utm_server._tcp</string>
+	</array>
 	<key>NSAppleScriptEnabled</key>
 	<true/>
 	<key>OSAScriptingDefinition</key>

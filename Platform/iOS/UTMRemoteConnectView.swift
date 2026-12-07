@@ -203,6 +203,8 @@ private struct ServerConnectView: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     SecureField("", text: $server.relayToken.bound, prompt: Text("Relay token"))
+                    Toggle("Relay Only", isOn: $server.isRelayOnly)
+                        .disabled(!server.isRelayed)
                     Button {
                         pastePairingLink()
                     } label: {
@@ -211,7 +213,7 @@ private struct ServerConnectView: View {
                 } header: {
                     Text("Relay")
                 } footer: {
-                    Text("Used when the Mac is not found on this network. Copy the pairing link from the UTM Server window on the Mac.")
+                    Text("Used when the Mac is not found on this network or does not answer directly, and always with Relay Only. Copy the pairing link from the UTM Server window on the Mac.")
                 }
                 let fingerprint = (server.fingerprint ^ remoteClient.fingerprint).hexString()
                 if !fingerprint.isEmpty {

@@ -18,9 +18,14 @@ import Foundation
 import Network
 import SwiftConnect
 
+#if !WITH_SERVER // the server, in the same app on a Mac, declares it too
 let service = "_utm_server._tcp"
+#endif
 
 actor UTMRemoteClient {
+    /// How long a Mac that also has a relay gets to answer directly, before its relay is used instead.
+    private static let directTimeoutSeconds: UInt64 = 5
+
     let state: State
     private let keyManager = UTMRemoteKeyManager(forClient: true)
     private let connectionQueue = DispatchQueue(label: "UTM Remote Client Connection")
@@ -155,12 +160,21 @@ actor UTMRemoteClient {
                 await self.connectionDidFail(connection.connection)
             }
         }
-        let isRelayed = server.isReachedThroughRelay
+        var isRelayed = server.isReachedThroughRelay
         let connection: Connection
         if isRelayed {
             connection = try await connectThroughRelay(server, errorHandler: errorHandler)
+        } else if server.isRelayed, let endpoint = server.directEndpoint {
+            do {
+                connection = try await connectDirectly(to: endpoint, timeoutSeconds: Self.directTimeoutSeconds, errorHandler: errorHandler)
+            } catch where !Task.isCancelled {
+                // the Mac is not reachable directly, as on a network that keeps devices apart
+                logger.debug("Direct connection failed, connecting through the relay: \(error)")
+                connection = try await connectThroughRelay(server, errorHandler: errorHandler)
+                isRelayed = true
+            }
         } else {
-            let endpoint = server.endpoint ?? NWEndpoint.hostPort(host: .init(server.hostname), port: .init(integerLiteral: UInt16(server.port ?? 0)))
+            let endpoint = server.directEndpoint ?? NWEndpoint.hostPort(host: .init(server.hostname), port: .init(integerLiteral: UInt16(server.port ?? 0)))
             connection = try await Connection(endpoint: endpoint, connectionQueue: connectionQueue, identity: keyManager.identity, errorHandler: errorHandler)
         }
         defer {
@@ -229,7 +243,12 @@ actor UTMRemoteClient {
                 return
             }
             await state.setConnected(false)
+            #if os(macOS)
+            // the Mac's list and windows of the other Mac's virtual machines go, and the main window says why
+            await local.data.connectionDidFail(error)
+            #else
             await state.showErrorAlert(error.localizedDescription)
+            #endif
         }
     }
 
@@ -252,6 +271,29 @@ actor UTMRemoteClient {
 }
 
 extension UTMRemoteClient {
+    /// The Mac did not answer a direct connection in time.
+    private struct DirectConnectionTimedOut: Error {}
+
+    /// Connects straight to the Mac, giving up after `timeoutSeconds`: a connection to a Mac that cannot be reached
+    /// waits for the network to change instead of failing.
+    private func connectDirectly(to endpoint: NWEndpoint, timeoutSeconds: UInt64, errorHandler: @escaping Connection.ErrorCallback) async throws -> Connection {
+        let connectionQueue = connectionQueue
+        let identity: SecIdentity = keyManager.identity
+        return try await withThrowingTaskGroup(of: Connection.self) { group in
+            group.addTask {
+                try await Connection(endpoint: endpoint, connectionQueue: connectionQueue, identity: identity, errorHandler: errorHandler)
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: timeoutSeconds * NSEC_PER_SEC)
+                throw DirectConnectionTimedOut()
+            }
+            defer {
+                group.cancelAll()
+            }
+            return try await group.next()!
+        }
+    }
+
     /// Connects through the server's relay. The session handshake checks that the Mac on the other
     /// end has the saved fingerprint, so the relay cannot stand in for it.
     private func connectThroughRelay(_ server: State.SavedServer, errorHandler: @escaping Connection.ErrorCallback) async throws -> Connection {
@@ -300,9 +342,11 @@ extension UTMRemoteClient {
             var shouldSavePassword: Bool = false
             var relayAddress: String?
             var relayToken: String?
+            /// Set when the Mac is reached only through its relay.
+            var relayOnly: Bool?
 
             private enum CodingKeys: String, CodingKey {
-                case fingerprint, hostname, port, model, name, lastSeen, password, relayAddress, relayToken
+                case fingerprint, hostname, port, model, name, lastSeen, password, relayAddress, relayToken, relayOnly
             }
 
             var id: ServerFingerprint {
@@ -314,10 +358,37 @@ extension UTMRemoteClient {
                 relayAddress?.isEmpty == false && relayToken?.isEmpty == false && !fingerprint.isEmpty
             }
 
-            /// Whether a connection goes through the relay: a server found on the local network is
-            /// reached directly even if it also has a relay.
+            /// Whether the Mac is reached only through its relay, even when it is found on this network: for a
+            /// network that does not let devices reach each other.
+            var isRelayOnly: Bool {
+                get {
+                    relayOnly ?? false
+                }
+
+                set {
+                    relayOnly = newValue ? true : nil
+                }
+            }
+
+            /// Where the Mac is reached directly: where it was found on this network, or the host and port
+            /// given for it. None when it is reached only through its relay.
+            var directEndpoint: NWEndpoint? {
+                if isRelayOnly && isRelayed {
+                    return nil
+                }
+                if let endpoint = endpoint {
+                    return endpoint
+                }
+                guard !hostname.isEmpty, let port = port, port > 0, port <= UInt16.max else {
+                    return nil
+                }
+                return .hostPort(host: .init(hostname), port: .init(integerLiteral: UInt16(port)))
+            }
+
+            /// Whether a connection goes through the relay from the start. A Mac with a relay that can also be
+            /// reached directly is tried directly first, and through its relay when that fails.
             var isReachedThroughRelay: Bool {
-                endpoint == nil && isRelayed
+                directEndpoint == nil && isRelayed
             }
 
             var isAvailable: Bool {

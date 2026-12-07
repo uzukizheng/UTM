@@ -511,6 +511,7 @@ struct ServerSettingsView: View {
     @AppStorage("ServerRelayEnabled") var isServerRelayEnabled: Bool = false
     @AppStorage("ServerRelayAddress") var serverRelayAddress: String = ""
     @AppStorage("ServerRelayToken") var serverRelayToken: String = ""
+    @AppStorage("ServerLocalNetwork") var isServerLocalNetworkEnabled: Bool = true
 
     // note it is okay to store the server password in plaintext in the settings plist because if the attacker is able to see the password,
     // they can gain execution in UTM application context... which is the context needed to read the password.
@@ -528,6 +529,7 @@ struct ServerSettingsView: View {
                 Toggle("Reject unknown connections by default", isOn: $isServerAutoblock)
                     .help("If checked, you will not be prompted about any unknown connection and they will be rejected.")
                 Toggle("Allow access from external clients", isOn: $isServerExternal)
+                    .disabled(!isServerLocalNetworkEnabled)
                     .help("By default, the server is only available on LAN but setting this will use UPnP/NAT-PMP to port forward to WAN.")
                     .onChange(of: isServerExternal) { newValue in
                         if newValue {
@@ -559,11 +561,26 @@ struct ServerSettingsView: View {
                         if newValue && !isServerPasswordRequired {
                             isServerPasswordRequired = true
                         }
+                        if !newValue {
+                            // without the relay, the local network is the only way in
+                            isServerLocalNetworkEnabled = true
+                        }
                     }
                 TextField("Address", text: $serverRelayAddress, prompt: Text("relay.example.com:7000"))
                     .disabled(!isServerRelayEnabled)
                 SecureField("Token", text: $serverRelayToken)
                     .disabled(!isServerRelayEnabled)
+                Toggle("Relay Only", isOn: Binding(get: {
+                    !isServerLocalNetworkEnabled
+                }, set: { isRelayOnly in
+                    isServerLocalNetworkEnabled = !isRelayOnly
+                    if isRelayOnly {
+                        // port forwarding needs the local network
+                        isServerExternal = false
+                    }
+                }))
+                .disabled(!isServerRelayEnabled)
+                .help("This Mac is neither announced nor reachable on the local network, and UTM Remote connects to it only through the relay. Changes take effect the next time the server starts.")
             }
             Section(header: Text("Authentication")) {
                 Toggle("Require Password", isOn: $isServerPasswordRequired)

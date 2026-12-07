@@ -30,6 +30,9 @@ struct VMNavigationListView: View {
             } detail: {
                 if let vm = data.selectedVM {
                     VMDetailsView(vm: vm)
+                    #if os(macOS)
+                        .environmentObject(owner(of: vm))
+                    #endif
                 } else {
                     VMPlaceholderView()
                     #if os(visionOS)
@@ -84,7 +87,25 @@ struct VMNavigationListView: View {
                 }.onDelete(perform: cancel)
             }.transition(.opacity)
         }
+
+        #if os(macOS)
+        if let remoteData = data.remoteData {
+            UTMRemoteSidebarSection(remoteData: remoteData)
+        } else {
+            UTMRemoteConnectRow()
+        }
+        #endif
     }
+
+    #if os(macOS)
+    /// The list a virtual machine is in: another Mac's, when it runs there.
+    private func owner(of vm: VMData) -> UTMData {
+        if vm.isRemote, let remoteData = data.remoteData {
+            return remoteData
+        }
+        return data
+    }
+    #endif
     
     private func move(fromOffsets: IndexSet, toOffset: Int) {
         data.listMove(fromOffsets: fromOffsets, toOffset: toOffset)
@@ -129,6 +150,9 @@ private struct VMListModifier: ViewModifier {
     @State private var settingsPresented = false
     @State private var sheetPresented = false
     @State private var donatePresented = false
+    #if os(macOS)
+    @State private var remoteServersPresented = false
+    #endif
 
     private let _donateTip: Any?
     private let _createTip: Any?
@@ -214,6 +238,17 @@ private struct VMListModifier: ViewModifier {
         .sheet(isPresented: $data.showNewVMSheet) {
             VMWizardView()
         }
+        #if os(macOS)
+        .sheet(isPresented: $remoteServersPresented) {
+            if let remoteData = data.remoteData {
+                UTMRemoteServersView(remoteData: remoteData)
+            }
+        }
+        .onReceive(NSNotification.ConnectToServer) { _ in
+            _ = data.remoteClientData()
+            remoteServersPresented = true
+        }
+        #endif
         #if !os(macOS) && !WITH_REMOTE
         .sheet(isPresented: $donatePresented) {
             UTMDonateView()
@@ -235,6 +270,9 @@ private struct VMListModifier: ViewModifier {
         view.toolbar {
             ToolbarItem(placement: .navigation) {
                 newButton
+            }
+            ToolbarItem(placement: .navigation) {
+                remoteServersButton
             }
         }
         #elseif WITH_REMOTE // FIXME: implement remote feature
@@ -352,4 +390,16 @@ private struct VMListModifier: ViewModifier {
         }).help("Create a new VM")
         .accessibilityIdentifier(UTMAccessibilityID.Library.newVM)
     }
+
+    #if os(macOS)
+    /// Connects to UTM on another Mac, whose virtual machines are then listed too.
+    private var remoteServersButton: some View {
+        Button {
+            _ = data.remoteClientData()
+            remoteServersPresented = true
+        } label: {
+            Label("Connect to Server", systemImage: "server.rack").labelStyle(.iconOnly)
+        }.help("Connect to UTM on another Mac")
+    }
+    #endif
 }

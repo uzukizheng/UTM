@@ -80,6 +80,11 @@ class VMDisplayWindowController: NSWindowController, UTMVirtualMachineDelegate {
     var isSecondary: Bool {
         primaryWindow != nil
     }
+
+    /// Whether closing the window stops the virtual machine: one that runs on another Mac keeps running there.
+    var stopsVirtualMachineOnClose: Bool {
+        true
+    }
     
     override var windowNibName: NSNib.Name? {
         "VMDisplayWindow"
@@ -513,7 +518,7 @@ extension VMDisplayWindowController: NSWindowDelegate {
     }
     
     func windowWillClose(_ notification: Notification) {
-        if !isSecondary {
+        if !isSecondary && stopsVirtualMachineOnClose {
             self.vm.requestVmStop(force: true)
         }
         secondaryWindows.forEach { secondaryWindow in

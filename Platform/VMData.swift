@@ -80,6 +80,12 @@ import SwiftUI
         isShortcut(pathUrl)
     }
 
+    /// Whether the VM runs on another Mac, which this one only starts, stops and shows: its settings and its
+    /// files are that Mac's.
+    var isRemote: Bool {
+        false
+    }
+
     /// No default init
     fileprivate init() {
 
@@ -449,7 +455,7 @@ extension VMData {
     }
 }
 
-#if WITH_REMOTE
+#if WITH_REMOTE || os(macOS)
 @MainActor
 class VMRemoteData: VMData {
     private(set) var backend: UTMBackend
@@ -457,13 +463,52 @@ class VMRemoteData: VMData {
     override var isShortcut: Bool {
         _isShortcut
     }
+    override var isRemote: Bool {
+        true
+    }
+
     /// The state on the server; the only state a VM that is not loaded, such as an Apple VM, has.
     @Published var remoteState: UTMVirtualMachineState
+    #if !os(macOS)
     private var existingWrapped: UTMRemoteSpiceVirtualMachine?
+    #endif
 
     /// Set by caller when VM is unavailable and there is a reason for it.
     @Published var unavailableReason: String?
 
+    #if os(macOS)
+    init(fromRemoteItem item: UTMRemoteMessageServer.VirtualMachineInformation) {
+        self.backend = item.backend
+        self._isShortcut = item.isShortcut
+        self.remoteState = item.state
+        super.init()
+        self.isTakeoverAllowed = item.isTakeoverAllowed
+        // kept out of the registry of this Mac's own virtual machines, which can have the same IDs, as
+        // when this Mac is connected to itself
+        self.registryEntryWrapped = UTMRegistryEntry(uuid: item.id, name: item.name, path: item.path)
+        self.registryEntryWrapped!.isSuspended = item.isSuspended
+        self.registryEntryWrapped!.externalDrives = item.mountedDrives.mapValues({ UTMRegistryEntry.File(dummyFromPath: $0) })
+    }
+
+    /// Takes what the Mac says of the virtual machine now, on a connection made again: the object, and
+    /// the window showing it, outlive the connection.
+    func update(fromRemoteItem item: UTMRemoteMessageServer.VirtualMachineInformation, server: UTMRemoteClient.Remote) {
+        _isShortcut = item.isShortcut
+        remoteState = item.state
+        isTakeoverAllowed = item.isTakeoverAllowed
+        if let entry = registryEntry {
+            entry.name = item.name
+            entry.isSuspended = item.isSuspended
+            entry.externalDrives = item.mountedDrives.mapValues({ UTMRegistryEntry.File(dummyFromPath: $0) })
+        }
+        if let vm = wrapped as? any UTMRemoteVirtualMachine {
+            vm.replaceServer(server)
+            Task {
+                await vm.updateRemoteState(item.state)
+            }
+        }
+    }
+    #else
     init(fromRemoteItem item: UTMRemoteMessageServer.VirtualMachineInformation, existingWrapped: UTMRemoteSpiceVirtualMachine? = nil) {
         self.backend = item.backend
         self._isShortcut = item.isShortcut
@@ -475,11 +520,48 @@ class VMRemoteData: VMData {
         self.registryEntryWrapped!.isSuspended = item.isSuspended
         self.registryEntryWrapped!.externalDrives = item.mountedDrives.mapValues({ UTMRegistryEntry.File(dummyFromPath: $0) })
     }
+    #endif
 
     override func load() throws {
         throw VMRemoteDataError.notImplemented
     }
 
+    #if os(macOS)
+    /// Loads a virtual machine whose display the Mac streams: an Apple virtual machine, or a computer
+    /// behind a USB KVM, which the Mac reports as one. Its configuration comes from the Mac, to show
+    /// what it is.
+    func load(withRemoteServer server: UTMRemoteClient.Remote) async throws {
+        guard backend == .apple else {
+            // the display of a QEMU virtual machine is a SPICE connection that this Mac cannot make yet
+            throw VMRemoteDataError.qemuDisplayNotSupported
+        }
+        let entry = registryEntryWrapped!
+        let configURL = try await server.getPackageFile(for: entry.uuid, relativePathComponents: ["config.plist"])
+        let config = try UTMQemuConfiguration.load(from: configURL.deletingLastPathComponent())
+        let iconURL = await loadCustomIcon(withRemoteServer: server, id: entry.uuid, information: config.information)
+        let vm: any UTMRemoteVirtualMachine
+        if let appleConfig = config as? UTMAppleConfiguration {
+            appleConfig.information.iconURL = iconURL ?? appleConfig.information.iconURL
+            vm = UTMRemoteStreamedVirtualMachine(forRemoteServer: server, remotePath: entry.package.path, isShortcut: _isShortcut, entry: entry, config: appleConfig)
+        } else if let kvmConfig = config as? UTMKVMConfiguration {
+            kvmConfig.information.iconURL = iconURL ?? kvmConfig.information.iconURL
+            vm = UTMRemoteStreamedVirtualMachine(forRemoteServer: server, remotePath: entry.package.path, isShortcut: _isShortcut, entry: entry, config: kvmConfig)
+        } else {
+            throw VMRemoteDataError.backendNotSupported
+        }
+        wrapped = vm
+        await vm.updateRemoteState(remoteState)
+        await vm.loadScreenshotFromServer()
+    }
+
+    /// Fetches a custom icon from the Mac, and returns where it is kept here.
+    private func loadCustomIcon(withRemoteServer server: UTMRemoteClient.Remote, id: UUID, information: UTMConfigurationInfo) async -> URL? {
+        guard information.isIconCustom, let iconURL = information.iconURL else {
+            return nil
+        }
+        return try? await server.getPackageFile(for: id, relativePathComponents: [UTMQemuConfiguration.dataDirectoryName, iconURL.lastPathComponent])
+    }
+    #else
     func load(withRemoteServer server: UTMRemoteClient.Remote) async throws {
         guard backend == .qemu else {
             throw VMRemoteDataError.backendNotSupported
@@ -516,6 +598,7 @@ class VMRemoteData: VMData {
             }
         }
     }
+    #endif
 
     func updateMountedDrives(_ mountedDrives: [String: String]) {
         guard let registryEntry = registryEntry else {
@@ -528,6 +611,7 @@ class VMRemoteData: VMData {
 enum VMRemoteDataError: Error {
     case notImplemented
     case backendNotSupported
+    case qemuDisplayNotSupported
 }
 
 extension VMRemoteDataError: LocalizedError {
@@ -537,6 +621,8 @@ extension VMRemoteDataError: LocalizedError {
             return NSLocalizedString("This function is not implemented.", comment: "VMData")
         case .backendNotSupported:
             return NSLocalizedString("This VM is not available or is configured for a backend that does not support remote clients.", comment: "VMData")
+        case .qemuDisplayNotSupported:
+            return NSLocalizedString("QEMU virtual machines on another Mac cannot be shown on this Mac yet.", comment: "VMData")
         }
     }
 }

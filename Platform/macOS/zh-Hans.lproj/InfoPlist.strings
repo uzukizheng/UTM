@@ -10,6 +10,9 @@
 /* Privacy - Camera Usage Description */
 "NSCameraUsageDescription" = "需要权限才能通过 USB KVM 显示另一台电脑的屏幕。";
 
+/* Privacy - Local Network Usage Description */
+"NSLocalNetworkUsageDescription" = "UTM 使用本地网络查找并连接其他 Mac 上的 UTM 服务器，也让 UTM Remote 能连接这台 Mac。";
+
 /* No comment provided by engineer. */
 "UTM virtual machine" = "UTM 虚拟机";
 

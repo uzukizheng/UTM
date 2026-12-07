@@ -55,6 +55,7 @@ actor UTMRemoteServer {
     @Setting("ServerRelayEnabled") private var isServerRelayEnabled: Bool = false
     @Setting("ServerRelayAddress") private var serverRelayAddress: String = ""
     @Setting("ServerRelayToken") private var serverRelayToken: String = ""
+    @Setting("ServerLocalNetwork") private var isServerLocalNetworkEnabled: Bool = true
 
     @MainActor
     init(data: UTMData) {
@@ -138,6 +139,11 @@ actor UTMRemoteServer {
             await state.setServerFingerprint(keyManager.fingerprint!)
             registerNotifications()
             await startRelay()
+            guard isServerLocalNetworkEnabled || !isServerRelayEnabled else {
+                // only through the relay: nothing listens on the local network, nor is announced there
+                await state.setServerActive(true)
+                return
+            }
             listener = Task {
                 await withErrorNotification {
                     if isServerExternal && serverPort > 0 && serverPort <= UInt16.max {

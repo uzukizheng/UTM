@@ -29,6 +29,11 @@ struct VMCommands: Commands {
             Button(action: { NotificationCenter.default.post(name: NSNotification.OpenVirtualMachine, object: nil) }, label: {
                 Text("Open…")
             }).keyboardShortcut(KeyEquivalent("o"))
+            #if os(macOS)
+            Button(action: { NotificationCenter.default.post(name: NSNotification.ConnectToServer, object: nil) }, label: {
+                Text("Connect to Server…")
+            }).keyboardShortcut(KeyEquivalent("k"))
+            #endif
         }
         #endif
         SidebarCommands()
@@ -60,6 +65,7 @@ struct VMCommands: Commands {
 extension NSNotification {
     static let NewVirtualMachine = NSNotification.Name("NewVirtualMachine")
     static let OpenVirtualMachine = NSNotification.Name("OpenVirtualMachine")
+    static let ConnectToServer = NSNotification.Name("ConnectToServer")
     static let ShowReleaseNotes = NSNotification.Name("ShowReleaseNotes")
     static let InstallGuestTools = NSNotification.Name("InstallGuestTools")
 }
