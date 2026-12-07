@@ -2228,7 +2228,7 @@ VMWizardOSMacView */
 "Advanced. If checked, a raw disk image is used. Raw disk image does not support snapshots and will not dynamically expand in size." = "高级选项。若选中，将使用 raw 磁盘映像。raw 磁盘映像既不支持快照，也不会动态地扩充大小。";
 
 /* No comment provided by engineer. */
-"Allow access from external clients" = "允许外部客户端访问";
+"Allow access from external clients" = "UPnP 远程连接";
 
 /* No comment provided by engineer. */
 "Allow Remote Connection" = "允许远程连接";
@@ -2318,7 +2318,7 @@ VMWizardOSMacView */
 "By default, the best renderer for this device will be used. You can override this with to always use a specific renderer. This only applies to QEMU VMs with GPU accelerated graphics." = "默认情況下，将会使用最适合此设备的渲染器。你可以覆盖此选项，以始终使用特定的渲染器。此选项仅适用于具有 GPU 加速图形的 QEMU 虚拟机。";
 
 /* No comment provided by engineer. */
-"By default, the server is only available on LAN but setting this will use UPnP/NAT-PMP to port forward to WAN." = "默认情况下，服务器仅在局域网上可用，但设置此选项后，将使用 UPnP/NAT-PMP 来端口转发到广域网。";
+"By default, the server is only available on LAN but setting this will use UPnP/NAT-PMP to port forward to WAN." = "默认情况下，服务器只能在局域网内连接；打开后，会通过 UPnP/NAT-PMP 让路由器把端口转发到外网，外面的设备不经中继也能直接连接。";
 
 /* No comment provided by engineer. */
 "Calculating current size..." = "计算当前大小…";
