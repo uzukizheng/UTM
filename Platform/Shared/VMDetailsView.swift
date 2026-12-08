@@ -69,9 +69,6 @@ struct VMDetailsView: View {
                     Screenshot(vm: vm, large: regularScreenSizeClass)
                         .id(ScrollAnchor.screenshot)
                     #if WITH_REMOTE // FIXME: implement remote feature
-                    #if os(iOS)
-                    RemoteLibraryActions().padding(.horizontal)
-                    #endif
                     detailsPane
                     #else
                     if let wrapped = vm.wrapped, UTMSnapshotService.isSupported(for: wrapped) {

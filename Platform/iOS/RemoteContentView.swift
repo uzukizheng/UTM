@@ -103,14 +103,16 @@ struct RemoteLibraryView: View {
                 Divider()
                 if let vm = selected {
                     RemoteLibraryDetail(vm: vm)
-                        .id(ObjectIdentifier(vm))
+                        // a list refresh makes new objects for the same machines: keep the controls,
+                        // and a display they are opening, on screen
+                        .id(vm.id)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 20) {
                             Text("No virtual machines found.")
                                 .foregroundStyle(.secondary)
-                            RemoteLibraryActions()
+                            RemoteLibraryHelpLinks()
                         }
                         .padding()
                     }
@@ -226,7 +228,6 @@ private struct RemoteLibraryDetail: View {
                         Text((vm as? VMRemoteData)?.unavailableReason ?? NSLocalizedString("Loading…", comment: "Remote library"))
                             .foregroundStyle(.secondary)
                     }
-                    RemoteLibraryActions()
                 }
                 .padding()
                 .frame(maxWidth: 520, alignment: .leading)
@@ -236,55 +237,19 @@ private struct RemoteLibraryDetail: View {
     }
 }
 
-struct RemoteLibraryActions: View {
-    @EnvironmentObject private var data: UTMData
-
+/// The server makes and imports its virtual machines itself, so only the help links are offered here.
+private struct RemoteLibraryHelpLinks: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(spacing: 0) {
-                Button {
-                    data.newVM()
-                } label: {
-                    actionRow("New VM", symbol: "plus")
-                }
-                Divider().padding(.leading, 40)
-                Button {
-                    NotificationCenter.default.post(name: NSNotification.OpenVirtualMachine, object: nil)
-                } label: {
-                    actionRow("Open Existing Virtual Machine", symbol: "folder")
-                }
+        HStack(spacing: 16) {
+            Link(destination: URL(string: "https://docs.getutm.app/basics/basics/")!) {
+                Text("User Guide").frame(minHeight: 44)
             }
-            .buttonStyle(.plain)
-            .background(Color(uiColor: .secondarySystemBackground),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            HStack(spacing: 16) {
-                Link(destination: URL(string: "https://docs.getutm.app/basics/basics/")!) {
-                    Text("User Guide").frame(minHeight: 44)
-                }
-                Link(destination: URL(string: "https://docs.getutm.app/")!) {
-                    Text("Support").frame(minWidth: 44, minHeight: 44)
-                }
+            Link(destination: URL(string: "https://docs.getutm.app/")!) {
+                Text("Support").frame(minWidth: 44, minHeight: 44)
             }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
         }
-    }
-
-    private func actionRow(_ title: LocalizedStringKey, symbol: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: symbol)
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 20)
-            Text(title)
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-        }
-        .font(.subheadline)
-        .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-        .contentShape(Rectangle())
+        .font(.footnote)
+        .foregroundStyle(.secondary)
     }
 }
 #endif
