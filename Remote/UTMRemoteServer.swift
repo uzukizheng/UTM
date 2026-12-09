@@ -953,6 +953,8 @@ extension UTMRemoteServer {
                 return try await _pasteDisplayClipboard(parameters: .decode(data)).encode()
             case .copyDisplayClipboard:
                 return try await _copyDisplayClipboard(parameters: .decode(data)).encode()
+            case .sendDisplayKeys:
+                return try await _sendDisplayKeys(parameters: .decode(data)).encode()
             }
         }
 
@@ -1197,6 +1199,11 @@ extension UTMRemoteServer {
 
         private func _copyDisplayClipboard(parameters: M.CopyDisplayClipboard.Request) async throws -> M.CopyDisplayClipboard.Reply {
             .init(unavailableReason: try await client.displaySession(of: parameters.id).copy())
+        }
+
+        private func _sendDisplayKeys(parameters: M.SendDisplayKeys.Request) async throws -> M.SendDisplayKeys.Reply {
+            try await client.displaySession(of: parameters.id).press(parameters)
+            return .init()
         }
     }
 }

@@ -778,6 +778,11 @@ extension UTMRemoteClient {
             _ = try await send(M.SendDisplayKey.self, .init(id: id, scanCode: scanCode, isDown: isDown))
         }
 
+        /// Presses and releases keys in order, close together; only on a Mac with `hasDisplayKeySequences`.
+        func sendDisplayKeys(id: UUID, keys: [(scanCode: Int, isDown: Bool)]) async throws {
+            _ = try await send(M.SendDisplayKeys.self, .init(id: id, scanCodes: keys.map(\.scanCode), isDown: keys.map(\.isDown)))
+        }
+
         func sendDisplayText(id: UUID, text: String) async throws {
             _ = try await send(M.SendDisplayText.self, .init(id: id, text: text))
         }

@@ -210,7 +210,7 @@ final class VMRemoteDisplayView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
-        // the virtual machine repeats a key that is held by itself
+        // a held key is repeated by UTMRemoteAppleDisplay, which sends it as taps
         guard !event.isARepeat else {
             return
         }

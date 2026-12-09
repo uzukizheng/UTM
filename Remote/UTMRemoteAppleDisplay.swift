@@ -64,6 +64,8 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private static let commandScanCodes: Set<Int> = [0xE05B, 0xE05C]
     private static let copyScanCode = 0x2E
     private static let pasteScanCode = 0x2F
+    /// Caps Lock locks rather than types, so it is pressed and released as it is.
+    private static let capsLockScanCode = 0x3A
 
     /// What a copy or a paste did, for the user to see; `number` tells two of the same apart.
     struct ClipboardNote: Equatable {
@@ -88,6 +90,12 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private let connectionLock = NSLock()
     private var _server: UTMRemoteClient.Remote
     private var _input: InputSender
+    /// Turns presses into taps, and repeats a held key here: see `KeyTapper`.
+    private lazy var keyTapper = KeyTapper(modifiers: Self.modifierScanCodes.union([Self.capsLockScanCode])) { [weak self] keys in
+        self?.input.send(.keys(keys))
+    } isSending: { [weak self] in
+        self?.input.hasQueuedKeys ?? false
+    }
     /// How fast the stream comes in and input goes out.
     let traffic = UTMRemoteTrafficMeter()
     private let audioPlayer = UTMRemoteAudioPlayer()
@@ -510,6 +518,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             return
         }
         isOpen = false
+        stopKeyRepeat()
         endRecovery()
         traffic.stop()
         roundTripTask?.cancel()
@@ -535,6 +544,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         guard isOpen else {
             return
         }
+        stopKeyRepeat()
         if server !== self.server {
             replaceConnection(with: server)
             isRelayed = server.isRelayed
@@ -642,11 +652,14 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     }
 
     /// The input still waiting on the old connection would never go out: it starts anew on this one.
+    @MainActor
     private func replaceConnection(with server: UTMRemoteClient.Remote) {
         connectionLock.lock()
         _server = server
         _input = InputSender(id: id, server: server, traffic: traffic)
         connectionLock.unlock()
+        // a key held across the old connection no longer repeats; pressed again, it does
+        stopKeyRepeat()
     }
 
     // On `queue` without waiting for it: it may be flushing the layer, which the main thread must not wait on.
@@ -916,7 +929,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     func key(_ scanCode: Int, isDown: Bool) {
         switch clipboardShortcut(for: scanCode, isDown: isDown) {
         case .none:
-            input.send(.key(scanCode, isDown: isDown))
+            keyTapper.key(scanCode, isDown: isDown)
         case .copy:
             Task { @MainActor in
                 copyToDevice()
@@ -930,6 +943,13 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
     }
 
+    /// Stops repeating a held key, whose release may never come: when the app leaves the foreground, say, or a
+    /// touch on the keyboard is cancelled.
+    @MainActor
+    func stopKeyRepeat() {
+        keyTapper.reset()
+    }
+
     func type(_ text: String) {
         input.send(.text(text))
     }
@@ -941,7 +961,8 @@ private final class InputSender: @unchecked Sendable {
     enum Event {
         case pointer(CGPoint, buttons: Int)
         case scroll(deltaX: Double, deltaY: Double, isLines: Bool)
-        case key(Int, isDown: Bool)
+        /// Keys pressed and released in order, which the Mac plays close together.
+        case keys([(scanCode: Int, isDown: Bool)])
         case text(String)
         /// Text for the virtual machine's clipboard, or nil, and whether it pastes; the reply gets why it does not.
         case paste(String?, pastes: Bool, reply: @Sendable (String?) -> Void)
@@ -960,6 +981,7 @@ private final class InputSender: @unchecked Sendable {
     private var buttonsBefore = 0
     private var isSending = false
     private var sequence: UInt32 = 0
+    private var isKeyPathLogged = false
 
     init(id: UUID, server: UTMRemoteClient.Remote, traffic: UTMRemoteTrafficMeter) {
         self.id = id
@@ -972,6 +994,9 @@ private final class InputSender: @unchecked Sendable {
         // a move replaces a move still waiting with the same buttons
         if case .pointer(_, let buttons) = event, case .pointer = queued.last, buttons == self.buttons, buttons == buttonsBefore {
             queued[queued.count - 1] = event
+        } else if case .keys(let keys) = event, case .keys(let waiting) = queued.last {
+            // keys still waiting go out with these, in one message
+            queued[queued.count - 1] = .keys(waiting + keys)
         } else {
             if case .pointer(_, let buttons) = event {
                 buttonsBefore = self.buttons
@@ -986,6 +1011,20 @@ private final class InputSender: @unchecked Sendable {
             Task {
                 await drain()
             }
+        }
+    }
+
+    /// Whether keys wait to be sent, behind others still on their way.
+    var hasQueuedKeys: Bool {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return queued.contains { event in
+            if case .keys = event {
+                return true
+            }
+            return false
         }
     }
 
@@ -1013,8 +1052,20 @@ private final class InputSender: @unchecked Sendable {
                     try await server.sendDisplayPointer(id: id, sequence: sequence, x: Double(point.x), y: Double(point.y), buttons: buttons)
                 case .scroll(let deltaX, let deltaY, let isLines):
                     try await server.sendDisplayScroll(id: id, deltaX: deltaX, deltaY: deltaY, isLines: isLines)
-                case .key(let scanCode, let isDown):
-                    try await server.sendDisplayKey(id: id, scanCode: scanCode, isDown: isDown)
+                case .keys(let keys):
+                    let isSequenced = server.capabilities?.contains(.hasDisplayKeySequences) == true
+                    if !isKeyPathLogged {
+                        isKeyPathLogged = true
+                        logger.debug("remote display \(id) keys: \(isSequenced ? "sent as taps" : "one at a time, as the Mac lacks key sequences")")
+                    }
+                    if isSequenced {
+                        try await server.sendDisplayKeys(id: id, keys: keys)
+                    } else {
+                        // a Mac without it would never answer, and the input after would wait for good
+                        for key in keys {
+                            try await server.sendDisplayKey(id: id, scanCode: key.scanCode, isDown: key.isDown)
+                        }
+                    }
                 case .text(let text):
                     try await server.sendDisplayText(id: id, text: text)
                 case .paste(let text, let pastes, let reply):
@@ -1047,8 +1098,8 @@ private final class InputSender: @unchecked Sendable {
             fields = 4 + 8 + 8 + 8
         case .scroll:
             fields = 8 + 8 + 1
-        case .key:
-            fields = 8 + 1
+        case .keys(let keys):
+            fields = keys.count * (8 + 1)
         case .text(let text):
             fields = 8 + text.utf8.count
         case .paste(let text, _, _):
@@ -1155,5 +1206,83 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
         default:
             return String(format: "%.1f MB/s", bytesPerSecond / 1_000_000)
         }
+    }
+}
+
+/// Makes how long a key is down in the virtual machine independent of the network. The virtual machine repeats a key
+/// for as long as it is down there, and a release goes out only after the press before it is answered: on a slow
+/// network, a key that was tapped would be down there for a round trip, and repeat.
+///
+/// So a key other than a modifier is sent as a tap when it is pressed: its press and release in one message, which
+/// the Mac plays at once. A key still held after `repeatDelay` is repeated here, as taps, until it is released or
+/// another key is pressed; a repeat waits for the keys before it to go out, so that few are left to arrive after the
+/// release. Modifiers, which are held as such, go down and up as they do here. Used on the main thread only.
+private final class KeyTapper {
+    /// How long a key is held before it repeats, and how often it repeats then.
+    private static let repeatDelay: DispatchTimeInterval = .milliseconds(400)
+    private static let repeatInterval: DispatchTimeInterval = .milliseconds(80)
+
+    private let modifiers: Set<Int>
+    private let send: ([(scanCode: Int, isDown: Bool)]) -> Void
+    private let isSending: () -> Bool
+    /// The key last pressed, while it is held: the one that repeats.
+    private var held: Int?
+    private var timer: DispatchWorkItem?
+
+    init(modifiers: Set<Int>, send: @escaping ([(scanCode: Int, isDown: Bool)]) -> Void, isSending: @escaping () -> Bool) {
+        self.modifiers = modifiers
+        self.send = send
+        self.isSending = isSending
+    }
+
+    func key(_ scanCode: Int, isDown: Bool) {
+        guard !modifiers.contains(scanCode) else {
+            send([(scanCode, isDown)])
+            return
+        }
+        if isDown {
+            // a press of the key already held is the keyboard repeating it
+            guard scanCode != held else {
+                return
+            }
+            held = scanCode
+            tap(scanCode)
+            schedule(after: Self.repeatDelay)
+        } else if scanCode == held {
+            held = nil
+            timer?.cancel()
+            timer = nil
+        }
+        // else another key was pressed since, and this one stopped repeating then
+    }
+
+    /// Stops repeating, as when the display closes: the release of a key held may never come.
+    func reset() {
+        held = nil
+        timer?.cancel()
+        timer = nil
+    }
+
+    private func tap(_ scanCode: Int) {
+        send([(scanCode, true), (scanCode, false)])
+    }
+
+    private func schedule(after delay: DispatchTimeInterval) {
+        timer?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.repeatKey()
+        }
+        timer = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func repeatKey() {
+        guard let scanCode = held else {
+            return
+        }
+        if !isSending() {
+            tap(scanCode)
+        }
+        schedule(after: Self.repeatInterval)
     }
 }

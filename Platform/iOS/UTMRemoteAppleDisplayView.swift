@@ -99,6 +99,9 @@ struct UTMRemoteAppleDisplayView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 offerImportIfNeeded()
+            } else {
+                // a key held now may never be released
+                display.stopKeyRepeat()
             }
         }
         .onChange(of: display.canShareClipboard) { _ in

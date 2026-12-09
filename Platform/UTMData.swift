@@ -1362,6 +1362,9 @@ struct UTMCapabilities: OptionSet, Codable {
     /// If set, QEMU can create vmnet (shared, host-only and bridged) networks.
     static let hasVmnetEntitlement = Self(rawValue: 1 << 4)
 
+    /// If set, a display's keys can be sent several at once (`SendDisplayKeys`), as a UTM Server on a Mac does.
+    static let hasDisplayKeySequences = Self(rawValue: 1 << 5)
+
     static internal(set) var current: Self = {
         var current = Self()
         #if WITH_JIT
@@ -1376,6 +1379,7 @@ struct UTMCapabilities: OptionSet, Codable {
         if jb_has_vmnet_entitlement() {
             current.insert(.hasVmnetEntitlement)
         }
+        current.insert(.hasDisplayKeySequences)
         #endif
         #if arch(arm64)
         current.insert(.isAarch64)

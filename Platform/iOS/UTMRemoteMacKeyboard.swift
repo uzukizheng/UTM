@@ -308,6 +308,13 @@ private struct KeyButton: View {
                     isPressed = false
                     model.release(key)
                 })
+            // the keyboard hidden or laid out again under a finger ends no gesture: the key would stay down
+            .onDisappear {
+                if isPressed {
+                    isPressed = false
+                    model.release(key)
+                }
+            }
     }
 
     @ViewBuilder

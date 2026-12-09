@@ -48,6 +48,7 @@ enum UTMRemoteMessageServer: UInt8, MessageID {
     case configureDisplayAudio
     case pasteDisplayClipboard
     case copyDisplayClipboard
+    case sendDisplayKeys
 }
 
 
@@ -472,6 +473,23 @@ extension UTMRemoteMessageServer {
             /// Why nothing is copied, such as clipboard sharing being off; nil when the keys are pressed.
             let unavailableReason: String?
         }
+    }
+
+    /// Presses and releases keys in order, close together, so that how long a key is down in the virtual machine
+    /// does not depend on the network: a tap is sent as its press and release at once. Only a Mac whose capabilities
+    /// include `hasDisplayKeySequences` takes it.
+    struct SendDisplayKeys: Message {
+        static let id = UTMRemoteMessageServer.sendDisplayKeys
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            /// PC scan codes, as in `SendDisplayKey`.
+            let scanCodes: [Int]
+            /// Whether each key in `scanCodes` goes down.
+            let isDown: [Bool]
+        }
+
+        struct Reply: Serializable, Codable {}
     }
 }
 

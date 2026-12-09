@@ -490,6 +490,42 @@ final class UTMRemoteDisplaySession {
         }
     }
 
+    /// Presses and releases keys in order, 10 ms apart, after any text still being typed. A key this Mac does not know
+    /// is left out, not the others with it, which may release a modifier. Releases still go out once the display has
+    /// closed, presses do not.
+    func press(_ request: Server.SendDisplayKeys.Request) throws {
+        let provider = try inputProvider()
+        guard request.scanCodes.count == request.isDown.count else {
+            throw UTMRemoteDisplayError.malformedKeys
+        }
+        var keys: [(keyCode: UInt16, isDown: Bool)] = []
+        for (scanCode, isDown) in zip(request.scanCodes, request.isDown) {
+            guard let keyCode = AppleKeyCodes.fromScanCode[scanCode] else {
+                logger.debug("remote display of \(vmID): unknown scan code \(scanCode)")
+                continue
+            }
+            if isDown {
+                heldScanCodes.insert(scanCode)
+            } else {
+                heldScanCodes.remove(scanCode)
+            }
+            keys.append((keyCode, isDown))
+        }
+        lastInput = Self.now()
+        enqueueKeyboard { [weak self] in
+            for (index, key) in keys.enumerated() {
+                if index > 0 {
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                // after close, every key is up: one pressed now would stay down
+                guard !key.isDown || self?.isClosed == false else {
+                    continue
+                }
+                _ = provider.sendKey(key.keyCode, isDown: key.isDown)
+            }
+        }
+    }
+
     /// Types text in the background, so frames keep flowing while it types.
     func type(_ text: String) throws {
         let provider = try inputProvider()
@@ -761,6 +797,7 @@ enum UTMRemoteDisplayError: LocalizedError {
     case noSupportedCodec
     case encoderUnavailable(String, OSStatus)
     case unknownScanCode(Int)
+    case malformedKeys
     case notOpen
 
     var errorDescription: String? {
@@ -779,6 +816,8 @@ enum UTMRemoteDisplayError: LocalizedError {
             return String.localizedStringWithFormat(NSLocalizedString("Cannot create a hardware %@ encoder (error %d).", comment: "UTMRemoteDisplaySession"), codec, status)
         case .unknownScanCode(let scanCode):
             return String.localizedStringWithFormat(NSLocalizedString("Unknown scan code 0x%X.", comment: "UTMRemoteDisplaySession"), scanCode)
+        case .malformedKeys:
+            return NSLocalizedString("The keys sent do not each say whether they go down.", comment: "UTMRemoteDisplaySession")
         case .notOpen:
             return NSLocalizedString("The display is not open.", comment: "UTMRemoteDisplaySession")
         }
