@@ -409,32 +409,6 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         })
     }
 
-    /// Puts text on the virtual machine's clipboard, for Command-V there to paste it.
-    @MainActor
-    func importToVirtualMachine(_ text: String) {
-        let changeCount = deviceClipboardChangeCount
-        input.send(.paste(text, pastes: false) { [weak self] reason in
-            Task { @MainActor in
-                guard let self = self else {
-                    return
-                }
-                if let reason = reason {
-                    self.note(reason, isFailure: true)
-                } else {
-                    self.syncedChangeCount = changeCount
-                    self.note(NSLocalizedString("Put in the virtual machine's clipboard. Press ⌘V to paste it.", comment: "UTMRemoteAppleDisplay"), isFailure: false)
-                }
-            }
-        })
-    }
-
-    /// Whether this device's clipboard has text that the virtual machine's may not, as far as this device can
-    /// tell without reading it.
-    @MainActor
-    var hasNewDeviceClipboardText: Bool {
-        canShareClipboard && deviceClipboardChangeCount != syncedChangeCount && deviceClipboardHasText
-    }
-
     @MainActor
     private func note(_ text: String, isFailure: Bool) {
         clipboardNotes += 1
@@ -444,10 +418,6 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     #if os(macOS)
     private var deviceClipboardChangeCount: Int {
         NSPasteboard.general.changeCount
-    }
-
-    private var deviceClipboardHasText: Bool {
-        NSPasteboard.general.availableType(from: [.string]) != nil
     }
 
     private var deviceClipboardText: String? {
@@ -464,10 +434,6 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     #else
     private var deviceClipboardChangeCount: Int {
         UIPasteboard.general.changeCount
-    }
-
-    private var deviceClipboardHasText: Bool {
-        UIPasteboard.general.hasStrings
     }
 
     private var deviceClipboardText: String? {

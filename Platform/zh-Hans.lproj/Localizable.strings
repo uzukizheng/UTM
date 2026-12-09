@@ -90,12 +90,6 @@ VMDisplayQemuTerminalWindowController */
 /* UTMRemoteServersView */
 "Disconnect from this Mac. Its virtual machines keep running." = "断开与这台 Mac 的连接。它上面的虚拟机会继续运行。";
 
-/* UTMRemoteAppleDisplayView */
-"Import" = "导入";
-
-/* UTMRemoteAppleDisplayView */
-"Import the clipboard's text into the virtual machine?" = "把剪贴板里的文字导入虚拟机？";
-
 /* VMDisplayRemoteWindowController */
 "Latency %d ms" = "延迟 %d 毫秒";
 
@@ -125,9 +119,6 @@ VMDisplayQemuTerminalWindowController */
 
 /* ServerSettingsView */
 "Prevent automatic sleeping on power adapter" = "接电源适配器时防止自动睡眠";
-
-/* UTMRemoteAppleDisplay */
-"Put in the virtual machine's clipboard. Press ⌘V to paste it." = "已放进虚拟机的剪贴板，按 ⌘V 粘贴。";
 
 /* VMData */
 "QEMU virtual machines on another Mac cannot be shown on this Mac yet." = "这台 Mac 暂时还不能显示另一台 Mac 上的 QEMU 虚拟机。";
