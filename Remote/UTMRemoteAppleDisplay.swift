@@ -64,7 +64,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private static let commandScanCodes: Set<Int> = [0xE05B, 0xE05C]
     private static let copyScanCode = 0x2E
     private static let pasteScanCode = 0x2F
-    /// Caps Lock locks rather than types, so it is pressed and released as it is.
+    /// Caps Lock, which toggles: `KeyTapper` only ever taps it.
     private static let capsLockScanCode = 0x3A
 
     /// What a copy or a paste did, for the user to see; `number` tells two of the same apart.
@@ -91,7 +91,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private var _server: UTMRemoteClient.Remote
     private var _input: InputSender
     /// Turns presses into taps, and repeats a held key here: see `KeyTapper`.
-    private lazy var keyTapper = KeyTapper(modifiers: Self.modifierScanCodes.union([Self.capsLockScanCode])) { [weak self] keys in
+    private lazy var keyTapper = KeyTapper(modifiers: Self.modifierScanCodes, toggles: [Self.capsLockScanCode]) { [weak self] keys in
         self?.input.send(.keys(keys))
     } isSending: { [weak self] in
         self?.input.hasQueuedKeys ?? false
@@ -1182,21 +1182,26 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
 /// So a key other than a modifier is sent as a tap when it is pressed: its press and release in one message, which
 /// the Mac plays at once. A key still held after `repeatDelay` is repeated here, as taps, until it is released or
 /// another key is pressed; a repeat waits for the keys before it to go out, so that few are left to arrive after the
-/// release. Modifiers, which are held as such, go down and up as they do here. Used on the main thread only.
+/// release. Modifiers, which are held as such, go down and up as they do here. A key that toggles, as Caps Lock does,
+/// is tapped when it is pressed and its release is dropped: held down, Caps Lock can switch a Mac's input source over
+/// and over, and leave it where it was. Used on the main thread only.
 private final class KeyTapper {
     /// How long a key is held before it repeats, and how often it repeats then.
     private static let repeatDelay: DispatchTimeInterval = .milliseconds(400)
     private static let repeatInterval: DispatchTimeInterval = .milliseconds(80)
 
     private let modifiers: Set<Int>
+    private let toggles: Set<Int>
     private let send: ([(scanCode: Int, isDown: Bool)]) -> Void
     private let isSending: () -> Bool
     /// The key last pressed, while it is held: the one that repeats.
     private var held: Int?
     private var timer: DispatchWorkItem?
 
-    init(modifiers: Set<Int>, send: @escaping ([(scanCode: Int, isDown: Bool)]) -> Void, isSending: @escaping () -> Bool) {
+    init(modifiers: Set<Int>, toggles: Set<Int>, send: @escaping ([(scanCode: Int, isDown: Bool)]) -> Void,
+         isSending: @escaping () -> Bool) {
         self.modifiers = modifiers
+        self.toggles = toggles
         self.send = send
         self.isSending = isSending
     }
@@ -1204,6 +1209,12 @@ private final class KeyTapper {
     func key(_ scanCode: Int, isDown: Bool) {
         guard !modifiers.contains(scanCode) else {
             send([(scanCode, isDown)])
+            return
+        }
+        guard !toggles.contains(scanCode) else {
+            if isDown {
+                tap(scanCode)
+            }
             return
         }
         if isDown {
