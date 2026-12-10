@@ -295,6 +295,7 @@ private struct KeyButton: View {
             .overlay(alignment: key.alignment) {
                 legend.padding(.horizontal, size.height * 0.16)
             }
+            .scaleEffect(isPressed ? 0.9 : 1)
             .frame(width: size.width, height: size.height)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
@@ -305,7 +306,10 @@ private struct KeyButton: View {
                     }
                 }
                 .onEnded { _ in
-                    isPressed = false
+                    // the finger hides the key while it is down: it comes back up slowly enough to be seen
+                    withAnimation(.easeIn(duration: 0.25)) {
+                        isPressed = false
+                    }
                     model.release(key)
                 })
             // the keyboard hidden or laid out again under a finger ends no gesture: the key would stay down
