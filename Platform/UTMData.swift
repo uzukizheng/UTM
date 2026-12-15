@@ -486,6 +486,13 @@ enum AlertItem: Identifiable {
         #if WITH_SERVER
         let savedName = vm.registryEntry?.name
         #endif
+        let savedPath = vm.pathUrl
+        defer {
+            // a rename moves it, even when the save then fails
+            if vm.pathUrl != savedPath {
+                rekey(movedVM: vm)
+            }
+        }
         do {
             try await vm.save()
             #if WITH_SERVER
@@ -1144,6 +1151,28 @@ enum AlertItem: Identifiable {
     private func endObservingChanges(for vm: VMData) {
         #if WITH_SERVER
         remoteChangeListeners.removeValue(forKey: vm)
+        #endif
+    }
+
+    /// Keys what is kept for a virtual machine again after it moved: its hash takes in its path, so a lookup by it
+    /// misses what was put under the old one.
+    private func rekey(movedVM vm: VMData) {
+        #if os(macOS)
+        if let index = vmWindows.firstIndex(where: { $0.key === vm }) {
+            let window = vmWindows.remove(at: index).value
+            if vmWindows[vm] == nil {
+                vmWindows[vm] = window
+            }
+        }
+        #endif
+        #if WITH_SERVER
+        if let index = remoteChangeListeners.firstIndex(where: { $0.key === vm }) {
+            let listeners = remoteChangeListeners.remove(at: index).value
+            // one taken off the list, as when its save failed, has nothing more to tell clients
+            if remoteChangeListeners[vm] == nil, virtualMachines.contains(where: { $0 === vm }) {
+                remoteChangeListeners[vm] = listeners
+            }
+        }
         #endif
     }
 
