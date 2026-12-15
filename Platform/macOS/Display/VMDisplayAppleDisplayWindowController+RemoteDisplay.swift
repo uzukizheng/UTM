@@ -28,6 +28,10 @@ final class VMAppleRemoteDisplayState {
     var pointer = CGPoint(x: 0.5, y: 0.5)
     /// Pixel buffer wrapping the surface last captured, reused while the surface stays the same.
     var surfaceBuffer: (surface: IOSurfaceRef, buffer: CVPixelBuffer)?
+    /// The seed each surface that could hold the picture had when last looked at: the one drawn into changes.
+    var surfaceSeeds: [IOSurfaceID: UInt32] = [:]
+    /// The surface the picture was last taken from.
+    var pictureSurfaceID: IOSurfaceID?
     var redrawPool: CVPixelBufferPool?
     /// The picture last redrawn and the buffer it went into: an identical redraw reuses them.
     var lastRedrawn: (picture: NSBitmapImageRep, buffer: CVPixelBuffer)?
@@ -86,6 +90,9 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
             layers.append(entry)
         }
         info["layers"] = layers
+        if let id = remoteDisplay.pictureSurfaceID {
+            info["pictureSurface"] = id
+        }
         return info
     }
 
@@ -163,19 +170,9 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
 
     // MARK: - Frame sources
 
-    /// The largest surface in the view's layers: what Virtualization's view shows.
+    /// The surface that Virtualization's view shows.
     private func surfaceFrame(of view: NSView) -> UTMAppleRemoteDisplayFrame? {
-        var largest: (surface: IOSurfaceRef, area: Int)?
-        forEachLayer(in: view.layer) { layer, _ in
-            guard let contents = layer.contents, let surface = Self.surface(of: contents as AnyObject) else {
-                return
-            }
-            let area = IOSurfaceGetWidth(surface) * IOSurfaceGetHeight(surface)
-            if area > largest?.area ?? 0 {
-                largest = (surface, area)
-            }
-        }
-        guard let surface = largest?.surface else {
+        guard let surface = pictureSurface(of: view) else {
             return nil
         }
         remoteDisplay.lastRedrawn = nil
@@ -193,6 +190,35 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
         }
         let generation = UInt64(IOSurfaceGetID(surface)) << 32 | UInt64(IOSurfaceGetSeed(surface))
         return UTMAppleRemoteDisplayFrame(pixelBuffer: buffer, source: .surface, generation: generation)
+    }
+
+    /// The surface of the picture among those the view's layers show. Virtualization can leave one it no longer draws
+    /// into, as when the virtual machine has started over: under the picture, or larger than it, and never changing.
+    /// The picture is the one that changes, or else the one on top; one much smaller, such as a pointer's, is not.
+    private func pictureSurface(of view: NSView) -> IOSurfaceRef? {
+        var surfaces: [(surface: IOSurfaceRef, id: IOSurfaceID, seed: UInt32, area: Int)] = []
+        forEachShownLayer(in: view.layer) { layer in
+            guard !layer.bounds.isEmpty, let contents = layer.contents, let surface = Self.surface(of: contents as AnyObject) else {
+                return
+            }
+            surfaces.append((surface, IOSurfaceGetID(surface), IOSurfaceGetSeed(surface), IOSurfaceGetWidth(surface) * IOSurfaceGetHeight(surface)))
+        }
+        let largest = surfaces.map(\.area).max() ?? 0
+        let pictures = surfaces.filter { $0.area > 0 && $0.area * 16 >= largest }
+        var seeds = remoteDisplay.surfaceSeeds
+        let picture = pictures.last(where: { seeds[$0.id] != nil && seeds[$0.id] != $0.seed })
+            ?? pictures.last(where: { $0.id == remoteDisplay.pictureSurfaceID })
+            ?? pictures.last
+        // kept across looks: a picture drawn into two surfaces in turn shows only one of them each time
+        if seeds.count > 32 {
+            seeds.removeAll()
+        }
+        for candidate in pictures {
+            seeds[candidate.id] = candidate.seed
+        }
+        remoteDisplay.surfaceSeeds = seeds
+        remoteDisplay.pictureSurfaceID = picture?.id
+        return picture?.surface
     }
 
     /// The view drawn into a buffer, as `cachedDisplayImage()` does for screenshots.
@@ -250,6 +276,22 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
     }
 
     // MARK: - Helpers
+
+    /// The layers that can be seen, from the bottom up as they are drawn: a hidden or transparent layer hides its
+    /// sublayers too.
+    private func forEachShownLayer(in root: CALayer?, _ body: (CALayer) -> Void) {
+        var stack: [CALayer] = root.map { [$0] } ?? []
+        var visited = 0
+        while let layer = stack.popLast(), visited < 256 {
+            visited += 1
+            guard !layer.isHidden, layer.opacity > 0 else {
+                continue
+            }
+            body(layer)
+            // the first sublayer is drawn first, under the others
+            stack.append(contentsOf: (layer.sublayers ?? []).reversed())
+        }
+    }
 
     private func forEachLayer(in root: CALayer?, _ body: (CALayer, Int) -> Void) {
         var queue: [(CALayer, Int)] = root.map { [($0, 0)] } ?? []
