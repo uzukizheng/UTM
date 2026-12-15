@@ -28,6 +28,9 @@ protocol UTMRemoteVirtualMachine: UTMVirtualMachine {
     /// Takes the state the Mac says the virtual machine is in.
     func updateRemoteState(_ state: UTMVirtualMachineState) async
 
+    /// Takes the name the Mac gives the virtual machine now, which changes when it is renamed there.
+    @MainActor func updateName(_ name: String)
+
     /// Fetches the last picture of the virtual machine that the Mac saved.
     func loadScreenshotFromServer() async
 }
@@ -167,6 +170,18 @@ final class UTMRemoteStreamedVirtualMachine<Configuration: UTMConfiguration>: UT
         serverLock.lock()
         _server = server
         serverLock.unlock()
+    }
+
+    @MainActor func updateName(_ name: String) {
+        guard config.information.name != name else {
+            return
+        }
+        // the configurations both kinds use can be renamed, but the protocol they share does not say so
+        if let config = config as? UTMAppleConfiguration {
+            config.information.name = name
+        } else if let config = config as? UTMKVMConfiguration {
+            config.information.name = name
+        }
     }
 
     func loadScreenshotFromServer() async {

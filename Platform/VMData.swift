@@ -496,8 +496,8 @@ class VMRemoteData: VMData {
         _isShortcut = item.isShortcut
         remoteState = item.state
         isTakeoverAllowed = item.isTakeoverAllowed
+        updateName(item.name)
         if let entry = registryEntry {
-            entry.name = item.name
             entry.isSuspended = item.isSuspended
             entry.externalDrives = item.mountedDrives.mapValues({ UTMRegistryEntry.File(dummyFromPath: $0) })
         }
@@ -517,6 +517,8 @@ class VMRemoteData: VMData {
         super.init()
         self.isTakeoverAllowed = item.isTakeoverAllowed
         self.registryEntryWrapped = UTMRegistry.shared.entry(uuid: item.id, name: item.name, path: item.path)
+        // an entry kept from an earlier connection has the name the virtual machine had then
+        self.registryEntryWrapped!.name = item.name
         self.registryEntryWrapped!.isSuspended = item.isSuspended
         self.registryEntryWrapped!.externalDrives = item.mountedDrives.mapValues({ UTMRegistryEntry.File(dummyFromPath: $0) })
     }
@@ -605,6 +607,17 @@ class VMRemoteData: VMData {
             return
         }
         registryEntry.externalDrives = mountedDrives.mapValues({ UTMRegistryEntry.File(dummyFromPath: $0) })
+    }
+
+    /// Takes the name the Mac gives the virtual machine now: it keeps its ID when it is renamed there.
+    func updateName(_ name: String) {
+        if let registryEntry = registryEntry, registryEntry.name != name {
+            registryEntry.name = name
+        }
+        #if os(macOS)
+        // a loaded one shows the name in its configuration
+        (wrapped as? any UTMRemoteVirtualMachine)?.updateName(name)
+        #endif
     }
 }
 

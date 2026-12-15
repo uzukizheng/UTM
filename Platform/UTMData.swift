@@ -483,12 +483,22 @@ enum AlertItem: Identifiable {
     /// Save an existing VM to disk
     /// - Parameter vm: VM to save
     func save(vm: VMData) async throws {
+        #if WITH_SERVER
+        let savedName = vm.registryEntry?.name
+        #endif
         do {
             try await vm.save()
             #if WITH_SERVER
             if let qemuConfig = vm.config as? UTMQemuConfiguration {
                 await remoteServer?.broadcast { remote in
                     try await remote.qemuConfigurationHasChanged(id: vm.id, configuration: qemuConfig)
+                }
+            }
+            if vm.registryEntry?.name != savedName {
+                // renamed, it keeps its ID: told the list has changed, a client asks again about what it lists
+                let ids = virtualMachines.map({ $0.id })
+                await remoteServer?.broadcast { remote in
+                    try await remote.listHasChanged(ids: ids)
                 }
             }
             #endif
@@ -1921,16 +1931,14 @@ class UTMRemoteData: UTMData {
         var existing = virtualMachines.reduce(into: [:]) { partialResult, vm in
             partialResult[vm.id] = vm
         }
-        let new = ids.compactMap { id in
-            if existing[id] == nil {
-                return id
-            } else {
-                return nil
-            }
-        }
-        if !new.isEmpty, let newItems = try? await remoteClient.server.getVirtualMachineInformation(for: new) {
-            newItems.map({ VMRemoteData(fromRemoteItem: $0) }).forEach { vm in
-                existing[vm.id] = vm
+        // those listed already too: one renamed on the Mac keeps its ID
+        if !ids.isEmpty, let items = try? await remoteClient.server.getVirtualMachineInformation(for: ids) {
+            for item in items {
+                if let vm = existing[item.id] {
+                    (vm as? VMRemoteData)?.updateName(item.name)
+                } else {
+                    existing[item.id] = VMRemoteData(fromRemoteItem: item)
+                }
             }
         }
         let vms = ids.compactMap({ existing[$0] })
