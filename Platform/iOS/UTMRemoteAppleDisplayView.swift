@@ -153,7 +153,7 @@ struct UTMRemoteAppleDisplayView: View {
                     .frame(width: height / aspect, height: height)
                     .padding(.top, stripHeight)
                 if isWide && isFloatingKeyboardShown {
-                    UTMRemoteFloatingKeyboard(model: keyboard, display: display, theme: theme, keyboardWidth: min(screen.size.width * 0.6, 744), offset: $floatingKeyboardOffset)
+                    UTMRemoteFloatingKeyboard(model: keyboard, display: display, theme: theme, keyboardWidth: min(screen.size.width * 0.6, 744), pictureWidth: height / aspect, offset: $floatingKeyboardOffset)
                         .padding(.bottom, 12 + screen.safeAreaInsets.bottom)
                         .frame(maxHeight: .infinity, alignment: .bottom)
                 }

@@ -357,13 +357,18 @@ struct UTMRemoteKeyboardDeck: View {
         UTMRemoteMacKeyboard.height(forWidth: width - 2 * padding) + 3 * padding + minimumTrackpadHeight
     }
 
+    /// How wide the trackpad is on a screen `width` wide.
+    static func trackpadWidth(forWidth width: CGFloat) -> CGFloat {
+        (width - 2 * padding) * 0.62
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let keyboardWidth = geometry.size.width - 2 * Self.padding
             VStack(spacing: Self.padding) {
                 UTMRemoteMacKeyboard(model: model, theme: theme, width: keyboardWidth)
                 UTMRemoteTrackpad(display: display, theme: theme)
-                    .frame(width: keyboardWidth * 0.62)
+                    .frame(width: Self.trackpadWidth(forWidth: geometry.size.width))
                     .frame(maxHeight: .infinity)
             }
             .padding(Self.padding)
@@ -381,6 +386,8 @@ struct UTMRemoteFloatingKeyboard: View {
     let theme: UTMRemoteKeyboardTheme
     /// The keyboard's alone: the trackpad, a third as wide, and the margins come on top.
     let keyboardWidth: CGFloat
+    /// How wide the picture is on the screen.
+    let pictureWidth: CGFloat
     @Binding var offset: CGSize
     @GestureState private var dragged = CGSize.zero
 
@@ -405,7 +412,9 @@ struct UTMRemoteFloatingKeyboard: View {
                     })
             HStack(spacing: Self.padding) {
                 UTMRemoteMacKeyboard(model: model, theme: theme, width: keyboardWidth)
-                UTMRemoteTrackpad(display: display, theme: theme)
+                // narrower than the portrait trackpad, it moves the pointer as that one would under a picture
+                // this wide: as far on the screen for as far a finger
+                UTMRemoteTrackpad(display: display, theme: theme, travel: UTMRemoteKeyboardDeck.trackpadWidth(forWidth: pictureWidth))
                     .frame(width: trackpadWidth, height: UTMRemoteMacKeyboard.height(forWidth: keyboardWidth))
             }
         }
@@ -421,6 +430,8 @@ struct UTMRemoteFloatingKeyboard: View {
 struct UTMRemoteTrackpad: UIViewRepresentable {
     let display: UTMRemoteAppleDisplay
     let theme: UTMRemoteKeyboardTheme
+    /// How far a finger goes to move the pointer about across the picture, if not across the trackpad.
+    var travel: CGFloat?
 
     func makeUIView(context: Context) -> RemoteTrackpadView {
         RemoteTrackpadView(display: display)
@@ -428,12 +439,15 @@ struct UTMRemoteTrackpad: UIViewRepresentable {
 
     func updateUIView(_ view: RemoteTrackpadView, context: Context) {
         view.backgroundColor = theme.trackpad
+        view.travel = travel
     }
 }
 
 /// One finger moves the pointer and a tap clicks; two fingers tap for a right click and scroll;
 /// holding a finger still, then moving it, drags; three or more fingers swipe as on a Mac trackpad.
 final class RemoteTrackpadView: UIView {
+    /// How far a finger goes to move the pointer about across the picture, if not across the trackpad.
+    var travel: CGFloat?
     private let display: UTMRemoteAppleDisplay
     private var dragLocation: CGPoint?
     /// A gesture of three fingers or more: how many, and how far apart at its start and now.
@@ -476,11 +490,11 @@ final class RemoteTrackpadView: UIView {
         nil
     }
 
-    /// Finger movement as pointer movement in 0...1 of the frame: crossing the trackpad crosses
-    /// about the picture, and further for a quick flick.
+    /// Finger movement as pointer movement in 0...1 of the frame: going `travel`, or across the
+    /// trackpad, moves the pointer about across the picture, and further for a quick flick.
     private func delta(_ translation: CGPoint, speed: CGFloat) -> CGVector {
         let gain = 1.2 + min(speed / 1500, 1.5)
-        let width = max(bounds.width, 1)
+        let width = max(travel ?? bounds.width, 1)
         let size = display.size
         let aspect = size.width > 0 && size.height > 0 ? size.width / size.height : 1.6
         return CGVector(dx: translation.x * gain / width, dy: translation.y * gain * aspect / width)
