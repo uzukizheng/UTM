@@ -22,10 +22,10 @@ import SwiftUI
 import UIKit
 
 /// The display. On a screen taller than wide, the picture sits above a Mac keyboard and trackpad, as
-/// on a MacBook; on a wider one the picture fills it, and the keyboard floats over it. On the picture,
-/// a tap clicks there, two fingers tap for a right click and scroll, and, as on a touch screen, a finger
-/// drags and a long press right-clicks; with Touch Screen off, a finger moves the pointer and a long
-/// press drags.
+/// on a MacBook; on a wider one the picture fills it, and the keyboard and a trackpad float over it. On
+/// the picture, a tap clicks there, two fingers tap for a right click and scroll, and, as on a touch
+/// screen, a finger drags and a long press right-clicks; with Touch Screen off, a finger moves the
+/// pointer and a long press drags.
 struct UTMRemoteAppleDisplayView: View {
     @ObservedObject var display: UTMRemoteAppleDisplay
     /// Called when the user asks to connect again, as the picture did not come back by itself.
@@ -137,7 +137,7 @@ struct UTMRemoteAppleDisplayView: View {
 
     /// The picture across the screen, under the strip where the status bar was. On a screen wider than
     /// tall, the picture sits in the middle, with as much black below it as above, and the Mac keyboard
-    /// floats over it.
+    /// and a trackpad float over it.
     private func picture(isWide: Bool) -> some View {
         GeometryReader { screen in
             let video = display.size
@@ -149,11 +149,11 @@ struct UTMRemoteAppleDisplayView: View {
             let stripHeight = isWide ? (screen.size.height - height) / 2 : minimumStrip
             ZStack(alignment: .top) {
                 Color.black
-                remoteScreen(showsCursor: false)
+                remoteScreen(showsCursor: isWide && isFloatingKeyboardShown)
                     .frame(width: height / aspect, height: height)
                     .padding(.top, stripHeight)
                 if isWide && isFloatingKeyboardShown {
-                    UTMRemoteFloatingKeyboard(model: keyboard, theme: theme, width: min(screen.size.width * 0.62, 760), offset: $floatingKeyboardOffset)
+                    UTMRemoteFloatingKeyboard(model: keyboard, display: display, theme: theme, keyboardWidth: min(screen.size.width * 0.6, 744), offset: $floatingKeyboardOffset)
                         .padding(.bottom, 12 + screen.safeAreaInsets.bottom)
                         .frame(maxHeight: .infinity, alignment: .bottom)
                 }

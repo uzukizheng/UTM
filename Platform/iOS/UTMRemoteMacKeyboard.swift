@@ -373,15 +373,21 @@ struct UTMRemoteKeyboardDeck: View {
     }
 }
 
-/// The keyboard over the picture, where it can be dragged by its handle.
+/// The keyboard over the picture, where it can be dragged by its handle, with a trackpad to its right where a
+/// full-size keyboard has its numeric keypad.
 struct UTMRemoteFloatingKeyboard: View {
     @ObservedObject var model: UTMRemoteMacKeyboardModel
+    let display: UTMRemoteAppleDisplay
     let theme: UTMRemoteKeyboardTheme
-    let width: CGFloat
+    /// The keyboard's alone: the trackpad, a third as wide, and the margins come on top.
+    let keyboardWidth: CGFloat
     @Binding var offset: CGSize
     @GestureState private var dragged = CGSize.zero
 
+    private static let padding: CGFloat = 8
+
     var body: some View {
+        let trackpadWidth = keyboardWidth / 3
         VStack(spacing: 4) {
             Capsule()
                 .fill(Color.secondary)
@@ -397,10 +403,14 @@ struct UTMRemoteFloatingKeyboard: View {
                         offset.width += value.translation.width
                         offset.height += value.translation.height
                     })
-            UTMRemoteMacKeyboard(model: model, theme: theme, width: width - 16)
+            HStack(spacing: Self.padding) {
+                UTMRemoteMacKeyboard(model: model, theme: theme, width: keyboardWidth)
+                UTMRemoteTrackpad(display: display, theme: theme)
+                    .frame(width: trackpadWidth, height: UTMRemoteMacKeyboard.height(forWidth: keyboardWidth))
+            }
         }
-        .padding([.horizontal, .bottom], 8)
-        .frame(width: width)
+        .padding([.horizontal, .bottom], Self.padding)
+        .frame(width: keyboardWidth + trackpadWidth + 3 * Self.padding)
         .background(theme.deck.opacity(0.95), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .shadow(radius: 10)
         .offset(x: offset.width + dragged.width, y: offset.height + dragged.height)
