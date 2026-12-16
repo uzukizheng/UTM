@@ -32,11 +32,27 @@ final class VMAppleRemoteDisplayState {
     var surfaceSeeds: [IOSurfaceID: UInt32] = [:]
     /// The surface the picture was last taken from.
     var pictureSurfaceID: IOSurfaceID?
+    /// The top candidate on the last pass, which can be different from the one being drawn into.
+    var frontSurfaceID: IOSurfaceID?
+    /// A stalled surface is checked once a second per window, even with several remote clients.
+    static let surfaceCheckInterval: CFTimeInterval = 1
+    var surfaceGeneration: UInt64?
+    var nextSurfaceCheck: CFTimeInterval = 0
+    var isRecoveringSurface = false
     var redrawPool: CVPixelBufferPool?
     /// The picture last redrawn and the buffer it went into: an identical redraw reuses them.
     var lastRedrawn: (picture: NSBitmapImageRep, buffer: CVPixelBuffer)?
     /// Changes only when a redraw gives a different picture.
     var redrawGeneration: UInt64 = 0
+
+    func resetSurface() {
+        surfaceBuffer = nil
+        surfaceSeeds.removeAll(keepingCapacity: true)
+        pictureSurfaceID = nil
+        frontSurfaceID = nil
+        surfaceGeneration = nil
+        isRecoveringSurface = false
+    }
 }
 
 extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
@@ -44,13 +60,46 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
         guard let view = appleView, view.virtualMachine != nil, !view.isHidden else {
             return nil
         }
-        if source != .redraw, let frame = surfaceFrame(of: view) {
+        return captureFrame(of: view, source: source, at: CACurrentMediaTime())
+    }
+
+    func captureFrame(of view: NSView, source: UTMAppleRemoteDisplaySource, at now: CFTimeInterval) -> UTMAppleRemoteDisplayFrame? {
+        guard source != .redraw else {
+            return redrawFrame(of: view)
+        }
+        guard let frame = surfaceFrame(of: view) else {
+            remoteDisplay.resetSurface()
+            return source == .automatic ? redrawFrame(of: view) : nil
+        }
+        guard source == .automatic else {
             return frame
         }
-        if source == .surface {
-            return nil
+
+        // After a display rebuild a black IOSurface can remain attached indefinitely,
+        // even though the view is drawing again. Verify it at the still-frame cadence.
+        if frame.generation != remoteDisplay.surfaceGeneration {
+            remoteDisplay.surfaceGeneration = frame.generation
+            remoteDisplay.nextSurfaceCheck = now + VMAppleRemoteDisplayState.surfaceCheckInterval
+            remoteDisplay.isRecoveringSurface = false
+            remoteDisplay.lastRedrawn = nil
         }
-        return redrawFrame(of: view)
+        if !remoteDisplay.isRecoveringSurface {
+            guard now >= remoteDisplay.nextSurfaceCheck else {
+                return frame
+            }
+            remoteDisplay.nextSurfaceCheck = now + VMAppleRemoteDisplayState.surfaceCheckInterval
+            guard Self.looksBlack(frame.pixelBuffer) else {
+                return frame
+            }
+        }
+        guard let redraw = redrawFrame(of: view), !Self.looksBlack(redraw.pixelBuffer) else {
+            // A genuinely sleeping display should stay on the inexpensive path.
+            remoteDisplay.isRecoveringSurface = false
+            remoteDisplay.nextSurfaceCheck = now + VMAppleRemoteDisplayState.surfaceCheckInterval
+            return frame
+        }
+        remoteDisplay.isRecoveringSurface = true
+        return redraw
     }
 
     func remoteDisplayDiagnostics() -> [String: Any] {
@@ -90,6 +139,7 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
             layers.append(entry)
         }
         info["layers"] = layers
+        info["recoveringSurface"] = remoteDisplay.isRecoveringSurface
         if let id = remoteDisplay.pictureSurfaceID {
             info["pictureSurface"] = id
         }
@@ -175,7 +225,6 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
         guard let surface = pictureSurface(of: view) else {
             return nil
         }
-        remoteDisplay.lastRedrawn = nil
         let buffer: CVPixelBuffer
         if let cached = remoteDisplay.surfaceBuffer, cached.surface === surface {
             buffer = cached.buffer
@@ -206,9 +255,14 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
         let largest = surfaces.map(\.area).max() ?? 0
         let pictures = surfaces.filter { $0.area > 0 && $0.area * 16 >= largest }
         var seeds = remoteDisplay.surfaceSeeds
+        // A new front layer can already hold its final picture on first sight.
+        // It has no previous seed, and the previous display may still be underneath.
+        let front = pictures.last
+        let preferred = front?.id == remoteDisplay.frontSurfaceID ? remoteDisplay.pictureSurfaceID : front?.id
         let picture = pictures.last(where: { seeds[$0.id] != nil && seeds[$0.id] != $0.seed })
-            ?? pictures.last(where: { $0.id == remoteDisplay.pictureSurfaceID })
-            ?? pictures.last
+            ?? pictures.last(where: { $0.id == preferred })
+            ?? front
+        remoteDisplay.frontSurfaceID = front?.id
         // kept across looks: a picture drawn into two surfaces in turn shows only one of them each time
         if seeds.count > 32 {
             seeds.removeAll()
@@ -288,8 +342,11 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
                 continue
             }
             body(layer)
-            // the first sublayer is drawn first, under the others
-            stack.append(contentsOf: (layer.sublayers ?? []).reversed())
+            // Among layers at the same depth, the last sibling is drawn on top.
+            if let children = layer.sublayers {
+                let ordered = children.contains { $0.zPosition != 0 } ? children.sorted { $0.zPosition < $1.zPosition } : children
+                stack.append(contentsOf: ordered.reversed())
+            }
         }
     }
 
@@ -302,6 +359,38 @@ extension VMDisplayAppleDisplayWindowController: UTMAppleRemoteDisplayProvider {
             body(layer, depth)
             queue.append(contentsOf: (layer.sublayers ?? []).map { ($0, depth + 1) })
         }
+    }
+
+    /// Sample a sparse grid, ignoring alpha and row padding. Only a black sample
+    /// triggers verification against the view. The full frame is never scanned here.
+    private static func looksBlack(_ buffer: CVPixelBuffer) -> Bool {
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        let isHalf = format == kCVPixelFormatType_64RGBAHalf
+        guard isHalf || format == kCVPixelFormatType_32BGRA || format == kCVPixelFormatType_32RGBA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+            return false
+        }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return false }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        let pixelBytes = isHalf ? 8 : 4
+        for y in stride(from: 0, to: height, by: max(1, height / 16)) {
+            let row = base.advanced(by: y * rowBytes)
+            for x in stride(from: 0, to: width, by: max(1, width / 16)) {
+                let pixel = row.advanced(by: x * pixelBytes)
+                if isHalf {
+                    // The magnitude bits of either signed half-float zero are zero.
+                    if pixel.loadUnaligned(as: UInt64.self) & 0x0000_7fff_7fff_7fff != 0 {
+                        return false
+                    }
+                } else if pixel.loadUnaligned(as: UInt32.self) & 0x00ff_ffff != 0 {
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     /// Whether two redraws hold the same pixels.

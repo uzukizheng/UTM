@@ -95,6 +95,8 @@ class VMDisplayAppleDisplayWindowController: VMDisplayAppleWindowController {
     
     override func enterSuspended(isBusy busy: Bool) {
         if !busy {
+            remoteDisplay.resetSurface()
+            remoteDisplay.lastRedrawn = nil
             appleView.virtualMachine = nil
             appleView.isHidden = true
             screenshotView.image = vm.screenshot?.image

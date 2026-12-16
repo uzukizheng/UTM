@@ -14,6 +14,8 @@
 // limitations under the License.
 //
 
+import CoreVideo
+import IOSurface
 import XCTest
 @testable import UTM
 
@@ -102,5 +104,198 @@ private final class ViewScreenshotProvider: UTMScreenshotProvider {
 
     var screenshot: UTMVirtualMachineScreenshot? {
         view.cachedDisplayImage().map { UTMVirtualMachineScreenshot(wrapping: $0) }
+    }
+}
+
+/// A display can keep the old layer when the guest replaces its display at the same resolution.
+@MainActor
+final class VMAppleRemoteFrameTests: XCTestCase {
+    private final class DisplayView: NSView {
+        var redraws = 0
+        var color = NSColor.systemGreen
+
+        override func cacheDisplay(in rect: NSRect, to bitmapImageRep: NSBitmapImageRep) {
+            redraws += 1
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmapImageRep)
+            color.setFill()
+            rect.fill()
+        }
+    }
+
+    private let view = DisplayView(frame: NSRect(x: 0, y: 0, width: 64, height: 48))
+    private let controller = VMDisplayAppleDisplayWindowController(window: nil)
+
+    private func addSurface(value: UInt8 = 0, width: Int = 64, height: Int = 48, hdr: Bool = false) throws -> CALayer {
+        view.wantsLayer = true
+        let properties: [CFString: Any] = [kIOSurfaceWidth: width,
+                                           kIOSurfaceHeight: height,
+                                           kIOSurfaceBytesPerElement: hdr ? 8 : 4,
+                                           kIOSurfacePixelFormat: hdr ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA]
+        let surface = try XCTUnwrap(IOSurfaceCreate(properties as CFDictionary))
+        IOSurfaceLock(surface, [], nil)
+        let base = IOSurfaceGetBaseAddress(surface)
+        memset(base, Int32(value), IOSurfaceGetAllocSize(surface))
+        if hdr {
+            for y in 0..<height {
+                let row = base.advanced(by: y * IOSurfaceGetBytesPerRow(surface))
+                for x in 0..<width {
+                    // Opaque black, with a negative zero component.
+                    row.storeBytes(of: UInt64(0x3c00_0000_0000_8000), toByteOffset: x * 8, as: UInt64.self)
+                }
+            }
+        }
+        IOSurfaceUnlock(surface, [], nil)
+        let layer = CALayer()
+        layer.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        layer.contents = surface
+        view.layer?.addSublayer(layer)
+        return layer
+    }
+
+    private func capture(_ time: Double, source: UTMAppleRemoteDisplaySource = .automatic) throws -> UTMAppleRemoteDisplayFrame {
+        try XCTUnwrap(controller.captureFrame(of: view, source: source, at: time))
+    }
+
+    func testNewFrontLayerReplacesIdleSurfaceEvenBeforeItsSeedChanges() throws {
+        let old = try addSurface()
+        let first = try capture(0)
+        _ = try addSurface(value: 255)
+        let second = try capture(0.1)
+        XCTAssertNotEqual(first.generation, second.generation)
+        XCTAssertEqual(second.source, .surface)
+        XCTAssertEqual(try capture(0.2).generation, second.generation)
+        XCTAssertNotNil(old.superlayer)
+    }
+
+    func testFrozenBlackSurfaceRecoversFromViewAndReturnsToLiveSurface() throws {
+        let old = try addSurface()
+        let first = try capture(0)
+        XCTAssertEqual(first.source, .surface)
+        let recovered = try capture(1.1)
+        XCTAssertEqual(recovered.source, .redraw)
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(recovered.pixelBuffer, .readOnly), kCVReturnSuccess)
+        let pixel = CVPixelBufferGetBaseAddress(recovered.pixelBuffer)?.loadUnaligned(as: UInt32.self)
+        CVPixelBufferUnlockBaseAddress(recovered.pixelBuffer, .readOnly)
+        XCTAssertNotEqual(try XCTUnwrap(pixel) & 0x00ff_ffff, 0)
+        XCTAssertNotEqual(recovered.generation, first.generation)
+        XCTAssertEqual(try capture(1.2, source: .surface).source, .surface)
+        XCTAssertEqual(try capture(1.3).generation, recovered.generation)
+        view.color = .systemRed
+        XCTAssertNotEqual(try capture(1.4).generation, recovered.generation)
+        old.removeFromSuperlayer()
+        _ = try addSurface(value: 255)
+        XCTAssertEqual(try capture(1.5).source, .surface)
+    }
+
+    func testStaticPictureDoesNotContinuouslyRedraw() throws {
+        _ = try addSurface(value: 255)
+        let first = try capture(0)
+        for tick in 1...180 {
+            let frame = try capture(Double(tick) / 60)
+            XCTAssertEqual(frame.generation, first.generation)
+            XCTAssertEqual(frame.source, .surface)
+        }
+        XCTAssertEqual(view.redraws, 0)
+    }
+
+    func testSleepingDisplayIsProbedAtMostOncePerSecond() throws {
+        _ = try addSurface()
+        view.color = .black
+        let first = try capture(0)
+        for tick in 1...180 {
+            XCTAssertEqual(try capture(Double(tick) / 60).generation, first.generation)
+        }
+        XCTAssertLessThanOrEqual(view.redraws, 3)
+        view.color = .systemBlue
+        XCTAssertEqual(try capture(4.1).source, .redraw)
+        view.color = .black
+        XCTAssertEqual(try capture(4.2).source, .surface)
+        let count = view.redraws
+        XCTAssertEqual(try capture(4.3).source, .surface)
+        XCTAssertEqual(view.redraws, count)
+    }
+
+    func testClientsShareRecoveryUntilTheSameHDRSurfaceResumes() throws {
+        _ = try addSurface(hdr: true)
+        let first = try capture(0)
+        let surface = try XCTUnwrap(CVPixelBufferGetIOSurface(first.pixelBuffer)?.takeUnretainedValue())
+        let phone = try capture(1.1)
+        let mac = try capture(1.2)
+        XCTAssertEqual(phone.source, .redraw)
+        XCTAssertEqual(mac.source, .redraw)
+        XCTAssertEqual(phone.generation, mac.generation)
+        XCTAssertTrue(phone.pixelBuffer === mac.pixelBuffer)
+        XCTAssertTrue(controller.remoteDisplay.isRecoveringSurface)
+
+        IOSurfaceLock(surface, [], nil)
+        IOSurfaceGetBaseAddress(surface).storeBytes(of: UInt64(0x3c00_0000_3c00_0000), as: UInt64.self)
+        IOSurfaceUnlock(surface, [], nil)
+        let resumed = try capture(1.3)
+        XCTAssertEqual(resumed.source, .surface)
+        XCTAssertNotEqual(resumed.generation, first.generation)
+        XCTAssertEqual(try capture(1.4).generation, resumed.generation)
+        XCTAssertEqual(try capture(3).source, .surface)
+        XCTAssertFalse(controller.remoteDisplay.isRecoveringSurface)
+    }
+
+    func testHiddenLayersAndCursorCannotTakeOver() throws {
+        _ = try addSurface(value: 255)
+        let first = try capture(0)
+        let hidden = try addSurface()
+        hidden.isHidden = true
+        let transparent = try addSurface()
+        transparent.opacity = 0
+        _ = try addSurface(width: 4, height: 4)
+        XCTAssertEqual(try capture(0.1).generation, first.generation)
+        XCTAssertEqual(try capture(0.2, source: .redraw).source, .redraw)
+        XCTAssertEqual(try capture(0.3).generation, first.generation)
+    }
+
+    func testLosingTheSurfaceClearsSelectionAndDoesNotReuseAFrame() throws {
+        let old = try addSurface(value: 255)
+        let first = try capture(0)
+        old.removeFromSuperlayer()
+        XCTAssertNil(controller.captureFrame(of: view, source: .surface, at: 0.1))
+        XCTAssertNil(controller.remoteDisplay.pictureSurfaceID)
+        XCTAssertNil(controller.remoteDisplay.surfaceBuffer)
+        XCTAssertTrue(controller.remoteDisplay.surfaceSeeds.isEmpty)
+        XCTAssertEqual(try capture(0.2).source, .redraw)
+        _ = try addSurface(value: 255)
+        let next = try capture(0.3)
+        XCTAssertEqual(next.source, .surface)
+        XCTAssertNotEqual(next.generation, first.generation)
+    }
+
+    func testNewFrontLayerCanHaveAnEarlierSiblingIndex() throws {
+        let old = try addSurface()
+        old.zPosition = 2
+        let first = try capture(0)
+        let replacement = try addSurface(value: 255)
+        XCTAssertEqual(try capture(0.1).generation, first.generation)
+        replacement.zPosition = 3
+        XCTAssertNotEqual(try capture(0.2).generation, first.generation)
+    }
+
+    func testUpdatingSurfaceWinsOverStaticOverlayAndThenStaysSelected() throws {
+        _ = try addSurface(value: 255)
+        let first = try capture(0)
+        let surface = try XCTUnwrap(CVPixelBufferGetIOSurface(first.pixelBuffer)?.takeUnretainedValue())
+        _ = try addSurface()
+        IOSurfaceLock(surface, [], nil)
+        IOSurfaceGetBaseAddress(surface).storeBytes(of: UInt32(0xff00ff00), as: UInt32.self)
+        IOSurfaceUnlock(surface, [], nil)
+        let active = try capture(0.1)
+        XCTAssertNotEqual(active.generation, first.generation)
+        XCTAssertTrue(active.pixelBuffer === first.pixelBuffer)
+        XCTAssertEqual(try capture(0.2).generation, active.generation)
+    }
+
+    func testForcedSurfaceNeverProbesEvenWhileTheViewChanges() throws {
+        _ = try addSurface()
+        let first = try capture(0, source: .surface)
+        XCTAssertEqual(try capture(2, source: .surface).generation, first.generation)
+        XCTAssertEqual(view.redraws, 0)
     }
 }

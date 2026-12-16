@@ -124,6 +124,7 @@ final class UTMRemoteDisplaySession {
     private var generationChanges = 0
     private var skippedUnchanged = 0
     private var lastGeneration: UInt64?
+    private var lastSource: UTMAppleRemoteDisplaySource?
     private var captureTime: UInt64 = 0
     private var encodeTime: UInt64 = 0
     private var roundTripTime: UInt64 = 0
@@ -246,7 +247,14 @@ final class UTMRemoteDisplaySession {
         missingPictureSince = nil
         // a redraw counts even when its picture is skipped: the next one waits for it
         lastRedraw = frame.source == .surface ? nil : now
-        let isChange = frame.generation != lastGeneration
+        // Each client needs its own independently decodable picture when capture
+        // switches between a surface and a redraw, even at the same resolution.
+        let sourceChanged = lastSource != frame.source
+        if sourceChanged {
+            lastSource = frame.source
+            isKeyframeRequested = true
+        }
+        let isChange = sourceChanged || frame.generation != lastGeneration
         if isChange {
             generationChanges += 1
             lastGeneration = frame.generation
