@@ -157,3 +157,125 @@ final class UTMFlClashTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+extension UTMFlClashTests {
+    private var subscriptionProfile: String {
+        """
+        proxies:
+          - {name: Tokyo, type: socks5, server: 127.0.0.1, port: 18081}
+          - {name: Jakarta, type: socks5, server: 127.0.0.1, port: 18082}
+        proxy-groups:
+          - {name: Region, type: select, proxies: [Tokyo, Jakarta]}
+        rules:
+          - MATCH,Region
+        """
+    }
+
+    func testSubscriptionStorageIsolationUpdateAndDelete() async throws {
+        let id = UUID()
+        let url = try XCTUnwrap(URL(string: "https://example.invalid/subscription?token=fixture"))
+        let sub = UTMFlClashSubscription(name: "Test", address: url, intervalHours: 6, updated: .distantPast)
+        let manager = UTMFlClashProfiles(vmID: id) { _ in Data(self.subscriptionProfile.utf8) }
+        defer { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
+        try await manager.update(sub)
+        let file = manager.file(sub)
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(UTMFlClashSubscription.identifier(file, for: id), sub.id)
+        XCTAssertNil(UTMFlClashSubscription.identifier(file, for: UUID()))
+        let loaded = try XCTUnwrap(UTMFlClashSubscription.list(for: id).first)
+        XCTAssertFalse(loaded.isDue(at: loaded.updated.addingTimeInterval(3599)))
+        XCTAssertTrue(loaded.isDue(at: loaded.updated.addingTimeInterval(6 * 3600)))
+        var manual = loaded
+        manual.name = "Renamed"
+        manual.intervalHours = 0
+        XCTAssertFalse(manual.isDue(at: .distantFuture))
+        try await manager.update(manual)
+        XCTAssertEqual(try UTMFlClashSubscription.list(for: id).map(\.name), ["Renamed"])
+        let groups = try await UTMFlClashNetwork.preview(file)
+        XCTAssertEqual(groups.first?.name, "Region")
+        let previous = try Data(contentsOf: file)
+        let bad = UTMFlClashProfiles(vmID: id) { _ in Data("rules: [".utf8) }
+        let saved = await bad.perform { try await bad.update(sub) }
+        XCTAssertFalse(saved)
+        XCTAssertFalse(bad.error?.contains("token") ?? true)
+        XCTAssertEqual(try Data(contentsOf: file), previous)
+        XCTAssertThrowsError(try manager.remove(loaded, active: file))
+        try manager.remove(loaded, active: nil)
+        XCTAssertTrue(try UTMFlClashSubscription.list(for: id).isEmpty)
+    }
+
+    func testSubscriptionRegistryReloadAndNoURLInExport() async throws {
+        try XCTSkipUnless(VZVirtualMachine.isSupported)
+        let config = UTMAppleConfiguration()
+        let id = config.information.uuid
+        let manager = UTMFlClashProfiles(vmID: id) { _ in Data("c29ja3M1Oi8vMTI3LjAuMC4xOjEwODAjVG9reW8=".utf8) }
+        let url = try XCTUnwrap(URL(string: "https://example.invalid/no-export-token"))
+        let sub = UTMFlClashSubscription(name: "Test", address: url, intervalHours: 0, updated: Date())
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id.uuidString)
+        let package = root.appendingPathComponent("test.utm")
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id))
+        }
+        try await manager.update(sub)
+        config.information.name = "test"
+        config.system.boot = try UTMAppleConfigurationBoot(for: .linux)
+        config.networks = [adapter(manager.file(sub))]
+        config.networks[0].flClashSelections = ["PROXY": "Tokyo"]
+        let vm = try UTMAppleVirtualMachine(packageUrl: package, configuration: config)
+        defer {
+            UTMRegistry.shared.remove(entry: vm.registryEntry)
+            UTMRegistry.shared.sync()
+        }
+        try await vm.save()
+        try vm.reload(from: package)
+        XCTAssertEqual(vm.currentFlClashProfile, manager.file(sub))
+        let encoded = try PropertyListEncoder().encode(vm.registryEntry)
+        let entry = try PropertyListDecoder().decode(UTMRegistryEntry.self, from: encoded)
+        XCTAssertNil(entry.flClashProfile)
+        XCTAssertEqual(entry.flClashSubscriptionID, sub.id)
+        XCTAssertEqual(entry.flClashSelections["PROXY"], "Tokyo")
+        let exported = try Data(contentsOf: package.appendingPathComponent("config.plist"))
+        for data in [encoded, exported] {
+            XCTAssertNil(data.range(of: Data("no-export-token".utf8)))
+        }
+        let instance = try await UTMFlClashNetwork.start(for: vm.config.networks)
+        let groups = try await instance?.groups()
+        XCTAssertEqual(groups?.first?.current, "Tokyo")
+    }
+
+    func testReloadPreservesLastGoodProfileAndShowsGuestConnectionsOnly() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".yaml")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(subscriptionProfile.utf8).write(to: url)
+        let started = try await UTMFlClashNetwork.start(for: [adapter(url)])
+        let network = try XCTUnwrap(started)
+        let picks = ["Region": "Jakarta"]
+        try await network.reload(Data(subscriptionProfile.utf8), selections: picks)
+        for invalid in ["rules: [", "rules:\n  - MATCH,DIRECT", "rules:\n  - MATCH,missing"] {
+            do {
+                try await network.reload(Data(invalid.utf8), selections: picks)
+                XCTFail("An invalid or stale profile was installed")
+            } catch {}
+            let groups = try await network.groups()
+            XCTAssertEqual(groups.first?.current, "Jakarta")
+        }
+        let snapshot = try await network.connections()
+        XCTAssertTrue(snapshot.rows.isEmpty)
+        let count = try await network.disconnect(nil)
+        XCTAssertEqual(count, 0)
+        do {
+            _ = try await network.disconnect(0)
+            XCTFail("A single connection cannot use the all-flows identifier")
+        } catch {}
+    }
+
+    func testInvalidSubscriptionURLsAreNotFetched() throws {
+        for text in ["file:///tmp/config", "ftp://example.invalid/file", "https://user:password@example.invalid/x"] {
+            XCTAssertFalse(UTMFlClashSubscription.validAddress(try XCTUnwrap(URL(string: text))))
+        }
+    }
+}

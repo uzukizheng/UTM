@@ -23,6 +23,9 @@ struct VMConfigAppleNetworkingView: View {
     @EnvironmentObject private var data: UTMData
     @State private var newMacAddress: String?
     var vmName: String = ""
+    var vmID: UUID = UUID()
+    @State private var isManagingSubscriptions = false
+    @State private var subscriptionName: String?
     @State private var isChoosingProfile = false
     @State private var isChoosingNodes = false
     
@@ -52,11 +55,23 @@ struct VMConfigAppleNetworkingView: View {
                 Section(header: Text("FlClash")) {
                     HStack {
                         if let url = config.flClashProfileURL {
-                            Text(verbatim: url.lastPathComponent).lineLimit(1).help(url.path)
+                            if UTMFlClashSubscription.isManaged(url) {
+                                Label(subscriptionName ?? NSLocalizedString("Subscription", comment: "FlClash"), systemImage: "arrow.triangle.2.circlepath")
+                                    .lineLimit(1)
+                                    .task(id: url) {
+                                        subscriptionName = try? await UTMFlClashNetwork.background { try UTMFlClashSubscription.read(url).subscription.name }
+                                    }
+                            } else {
+                                Text(verbatim: url.lastPathComponent).lineLimit(1).help(url.path)
+                            }
                         } else {
                             Text("No profile selected").foregroundColor(.secondary)
                         }
                         Spacer()
+                        Button("Subscriptions…") { isManagingSubscriptions = true }
+                            .sheet(isPresented: $isManagingSubscriptions) {
+                                VMFlClashSubscriptionSheet(vmID: vmID, selection: $config, vmName: vmName)
+                            }
                         Button("Choose YAML…") {
                             isChoosingProfile = true
                         }

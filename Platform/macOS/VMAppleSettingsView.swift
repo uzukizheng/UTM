@@ -113,7 +113,7 @@ struct VMAppleSettingsView: View {
             }
             ForEach($config.networks) { $network in
                 NavigationLink {
-                    VMConfigAppleNetworkingView(config: $network, vmName: config.information.name)
+                    VMConfigAppleNetworkingView(config: $network, vmName: config.information.name, vmID: config.information.uuid)
                         .scrollable()
                         .settingsToolbar {
                             ToolbarItem(placement: .destructiveAction) {

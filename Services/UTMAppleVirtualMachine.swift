@@ -92,6 +92,14 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
         
         didSet {
             delegate?.virtualMachine(self, didTransitionToState: state)
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                if self.state == .started && self.config.usesFlClash {
+                    self.flClashProfiles.startMonitoring()
+                } else {
+                    self.profileManager?.stopMonitoring()
+                }
+            }
         }
     }
     
@@ -112,7 +120,8 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
     /// This variable MUST be synchronized by `vmQueue`
     private(set) var apple: VZVirtualMachine?
     private var flClashNetwork: UTMFlClashNetwork?
-    @MainActor private var isChoosingFlClashNode = false
+    @MainActor private var isChangingFlClash = false
+    @MainActor private var profileManager: UTMFlClashProfiles?
     
     private(set) var installProgress: Progress?
     
@@ -708,6 +717,9 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
             config.serials[i].interface = serialPort
         }
         let flClash = try await UTMFlClashNetwork.start(for: config.networks)
+        if let flClash = flClash {
+            flClashProfiles.prepareSession(flClash)
+        }
         let vzConfig = try config.appleVZConfiguration(disposableOverlayDirectoryURL: disposableOverlayDirectoryURL, flClash: flClash)
         var usbControllerDelegate: AnyObject?
         if #available(macOS 27, *), hasUsbRedirection {
@@ -1658,6 +1670,60 @@ extension UTMAppleVirtualMachineError: LocalizedError {
         return network
     }
 
+    var flClashProfiles: UTMFlClashProfiles {
+        if let manager = profileManager, manager.vmID == config.information.uuid { return manager }
+        profileManager?.stopMonitoring()
+        let manager = UTMFlClashProfiles(vmID: config.information.uuid, vm: self)
+        profileManager = manager
+        return manager
+    }
+
+    var currentFlClashProfile: URL? {
+        config.networks.first(where: { $0.mode == .flClash })?.flClashProfileURL
+    }
+
+    func flClashConnections() async throws -> UTMFlClashConnections {
+        try await activeFlClashNetwork().connections()
+    }
+
+    func disconnectFlClash(_ id: UInt64?) async throws {
+        _ = try await activeFlClashNetwork().disconnect(id)
+    }
+
+    func applyFlClashProfile(_ url: URL, data: Data, reset: Bool = false, staged: URL? = nil) async throws {
+        guard !isChangingFlClash else { throw UTMFlClashError.busy }
+        isChangingFlClash = true
+        defer { isChangingFlClash = false }
+        let network = try await activeFlClashNetwork()
+        guard let index = config.networks.firstIndex(where: { $0.mode == .flClash }) else {
+            throw UTMFlClashError.unavailable
+        }
+        let old = config.networks[index]
+        let picks = old.flClashProfileURL == url && !reset ? old.flClashSelections : [:]
+        let subscriptionID = UTMFlClashSubscription.identifier(url, for: config.information.uuid)
+        guard subscriptionID != nil || !UTMFlClashSubscription.isManaged(url) else { throw UTMFlClashError.missingProfile }
+        let local = subscriptionID == nil ? try UTMRegistryEntry.File(url: url, isReadOnly: true) : nil
+        try Task.checkCancellation()
+        try await network.reload(data, selections: picks)
+        if let staged = staged {
+            do {
+                try UTMFlClashSubscription.publish(staged, to: url)
+            } catch {
+                let previous = try await UTMFlClashNetwork.background { try UTMFlClashNetwork.readProfile(url) }
+                try await network.reload(previous, selections: old.flClashSelections)
+                throw UTMFlClashError.storage
+            }
+        }
+        guard try await activeFlClashNetwork() === network, config.networks.indices.contains(index) else {
+            throw UTMFlClashError.unavailable
+        }
+        config.networks[index].flClashProfileURL = local?.url ?? url
+        config.networks[index].flClashSelections = picks
+        registryEntry.flClashSubscriptionID = subscriptionID
+        registryEntry.flClashProfile = local
+        registryEntry.flClashSelections = picks
+    }
+
     func flClashGroups() async throws -> [UTMFlClashGroup] {
         try await activeFlClashNetwork().groups()
     }
@@ -1667,9 +1733,9 @@ extension UTMAppleVirtualMachineError: LocalizedError {
     }
 
     func selectFlClashNode(group: String, node: String, reconnect: Bool) async throws -> [UTMFlClashGroup] {
-        guard !isChoosingFlClashNode else { throw UTMFlClashError.unavailable }
-        isChoosingFlClashNode = true
-        defer { isChoosingFlClashNode = false }
+        guard !isChangingFlClash else { throw UTMFlClashError.busy }
+        isChangingFlClash = true
+        defer { isChangingFlClash = false }
         let network = try await activeFlClashNetwork()
         let groups = try await network.select(group: group, node: node, reconnect: reconnect)
         // A stopped session must never overwrite a new VM session's selection.
@@ -1694,10 +1760,14 @@ extension UTMAppleVirtualMachine {
         let configShares = config.sharedDirectories
         let configDrives = config.drives
         let network = config.networks.first(where: { $0.mode == .flClash })
-        let profile = try network?.flClashProfileURL.map {
-            try UTMRegistryEntry.File(url: $0, isReadOnly: true)
+        let subscriptionID = UTMFlClashSubscription.identifier(network?.flClashProfileURL, for: config.information.uuid)
+        let profile = try network?.flClashProfileURL.flatMap { url -> UTMRegistryEntry.File? in
+            guard subscriptionID == nil else { return nil }
+            guard !UTMFlClashSubscription.isManaged(url) else { throw UTMFlClashError.missingProfile }
+            return try UTMRegistryEntry.File(url: url, isReadOnly: true)
         }
         try await updateRegistryBasics()
+        registryEntry.flClashSubscriptionID = subscriptionID
         registryEntry.flClashProfile = profile
         registryEntry.flClashSelections = network?.flClashSelections ?? [:]
         registryEntry.sharedDirectories.removeAll(keepingCapacity: true)
@@ -1747,7 +1817,8 @@ extension UTMAppleVirtualMachine {
             }
         }
         for index in config.networks.indices where config.networks[index].mode == .flClash {
-            config.networks[index].flClashProfileURL = registryEntry.flClashProfile?.url
+            let subscription = registryEntry.flClashSubscriptionID.map { UTMFlClashSubscription.file($0, for: config.information.uuid) }
+            config.networks[index].flClashProfileURL = subscription ?? registryEntry.flClashProfile?.url
             config.networks[index].flClashSelections = registryEntry.flClashSelections
         }
         if let file = registryEntry.macRecoveryIpsw {

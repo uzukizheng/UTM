@@ -59,6 +59,7 @@
 		53A0BDD726D79FE40010EDC5 /* SavePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53A0BDD426D79FE40010EDC5 /* SavePanel.swift */; };
 		5A3966538C7644CE9E598CFE /* UTMAppleVmnetNetworkManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */; };
 		FADD9BC9F81C4A60BD98E423 /* UTMFlClashNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAA519BD3E834529A7324EDE /* UTMFlClashNetwork.swift */; };
+		3604F4A31DE241D688A596A8 /* UTMFlClashProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91A4EC7575D640469A3FEE22 /* UTMFlClashProfiles.swift */; };
 		63353664DA55B4F6AC8BD07B /* UTMQemuSnapshotBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7335781A3EBC95B7BE01C90 /* UTMQemuSnapshotBackend.swift */; };
 		6E14FA50A12736E32EA02200 /* UTMSnapshotBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE6FCF9E7BD060AB81411ABC /* UTMSnapshotBackend.swift */; };
 		738DDF2A88F46375A0D72177 /* UTMQemuSnapshotBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7335781A3EBC95B7BE01C90 /* UTMQemuSnapshotBackend.swift */; };
@@ -103,6 +104,7 @@
 		8401FDA0269D266E00265F0D /* VMConfigAppleBootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8401FD9F269D266E00265F0D /* VMConfigAppleBootView.swift */; };
 		8401FDA2269D3E2500265F0D /* VMConfigAppleNetworkingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8401FDA1269D3E2500265F0D /* VMConfigAppleNetworkingView.swift */; };
 		FD526D637EC44F24B19FA239 /* VMFlClashNodesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDC64C6597984A0DBCB544E1 /* VMFlClashNodesView.swift */; };
+		A57EDC5586064074B1350DB2 /* VMFlClashManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D1F799486344283BD220669 /* VMFlClashManagementView.swift */; };
 		8401FDA4269D43CF00265F0D /* VMConfigAppleDisplayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8401FDA3269D43CF00265F0D /* VMConfigAppleDisplayView.swift */; };
 		8401FDA6269D44E400265F0D /* VMConfigDisplayConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8401FDA5269D44E400265F0D /* VMConfigDisplayConsoleView.swift */; };
 		8401FDA8269D4A4100265F0D /* VMConfigAppleSharingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8401FDA7269D4A4100265F0D /* VMConfigAppleSharingView.swift */; };
@@ -1956,6 +1958,7 @@
 		4B224B9C279D4D8100B63CFF /* InListButtonStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InListButtonStyle.swift; sourceTree = "<group>"; };
 		4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMAppleVmnetNetworkManager.swift; sourceTree = "<group>"; };
 		FAA519BD3E834529A7324EDE /* UTMFlClashNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMFlClashNetwork.swift; sourceTree = "<group>"; };
+		91A4EC7575D640469A3FEE22 /* UTMFlClashProfiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMFlClashProfiles.swift; sourceTree = "<group>"; };
 		521F3EFA2414F73800130500 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		5286EC8E2437488E007E6CBC /* VMDisplayMetalViewController+Gamepad.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = "VMDisplayMetalViewController+Gamepad.h"; sourceTree = "<group>"; };
 		5286EC8F2437488E007E6CBC /* VMDisplayMetalViewController+Gamepad.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = "VMDisplayMetalViewController+Gamepad.m"; sourceTree = "<group>"; };
@@ -2003,6 +2006,7 @@
 		8401FD9F269D266E00265F0D /* VMConfigAppleBootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMConfigAppleBootView.swift; sourceTree = "<group>"; };
 		8401FDA1269D3E2500265F0D /* VMConfigAppleNetworkingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMConfigAppleNetworkingView.swift; sourceTree = "<group>"; };
 		FDC64C6597984A0DBCB544E1 /* VMFlClashNodesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMFlClashNodesView.swift; sourceTree = "<group>"; };
+		6D1F799486344283BD220669 /* VMFlClashManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMFlClashManagementView.swift; sourceTree = "<group>"; };
 		8401FDA3269D43CF00265F0D /* VMConfigAppleDisplayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMConfigAppleDisplayView.swift; sourceTree = "<group>"; };
 		8401FDA5269D44E400265F0D /* VMConfigDisplayConsoleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMConfigDisplayConsoleView.swift; sourceTree = "<group>"; };
 		8401FDA7269D4A4100265F0D /* VMConfigAppleSharingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMConfigAppleSharingView.swift; sourceTree = "<group>"; };
@@ -3286,6 +3290,7 @@
 				8401FDB1269E602000265F0D /* VMConfigAppleDriveDetailsView.swift */,
 				8401FDA1269D3E2500265F0D /* VMConfigAppleNetworkingView.swift */,
 				FDC64C6597984A0DBCB544E1 /* VMFlClashNodesView.swift */,
+				6D1F799486344283BD220669 /* VMFlClashManagementView.swift */,
 				848A98C928720CFB006F0550 /* VMConfigAppleSerialView.swift */,
 				8401FDA7269D4A4100265F0D /* VMConfigAppleSharingView.swift */,
 				84C584EA268FA6D1000FCABF /* VMConfigAppleSystemView.swift */,
@@ -3506,6 +3511,7 @@
 				60B0BFD4445735184E0A02A4 /* UTMKVMRemoteAudio.swift */,
 				4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */,
 				FAA519BD3E834529A7324EDE /* UTMFlClashNetwork.swift */,
+				91A4EC7575D640469A3FEE22 /* UTMFlClashProfiles.swift */,
 				841E999728AC817D003C6CB6 /* UTMQemuVirtualMachine.swift */,
 				CEF01DB12B6724A300725A0F /* UTMSpiceVirtualMachine.swift */,
 			);
@@ -5009,6 +5015,7 @@
 				848D99BA28630A780055C215 /* VMConfigSerialView.swift in Sources */,
 				8401FDA2269D3E2500265F0D /* VMConfigAppleNetworkingView.swift in Sources */,
 				FD526D637EC44F24B19FA239 /* VMFlClashNodesView.swift in Sources */,
+				A57EDC5586064074B1350DB2 /* VMFlClashManagementView.swift in Sources */,
 				CE9375A224BBDDD10074066F /* VMConfigDriveDetailsView.swift in Sources */,
 				CE2D955824AD4F980059923A /* VMConfigDisplayView.swift in Sources */,
 				CEC794BA294924E300121A9F /* UTMScriptingSerialPortImpl.swift in Sources */,
@@ -5079,6 +5086,7 @@
 				CE928C2A26ABE6690099F293 /* UTMAppleVirtualMachine.swift in Sources */,
 				5A3966538C7644CE9E598CFE /* UTMAppleVmnetNetworkManager.swift in Sources */,
 				FADD9BC9F81C4A60BD98E423 /* UTMFlClashNetwork.swift in Sources */,
+				3604F4A31DE241D688A596A8 /* UTMFlClashProfiles.swift in Sources */,
 				CE0B6CF524AD568400FE012D /* UTMLegacyQemuConfiguration+Miscellaneous.m in Sources */,
 				CE25125129C806AF000790AB /* UTMScriptingDeleteCommand.swift in Sources */,
 				CE0B6CFB24AD568400FE012D /* UTMLegacyQemuConfiguration+Networking.m in Sources */,

@@ -535,6 +535,8 @@ impl Engine {
         host_credential: Option<String>,
         on_committed: Option<OnCommitted>,
     ) -> Result<Vec<crate::views::WarningView>, Failure> {
+        let in_memory = matches!(&request.source, ProfileSource::InMemory(_));
+        let required = (in_memory && !request.selected.is_empty()).then(|| request.selected.clone());
         let (source, read_in) = self.read_source(ticket, request.source).await?;
         let state = self.admitted(ticket).await?;
         let mitm_term = self.mitm.snapshot_active()?;
@@ -548,7 +550,8 @@ impl Engine {
             selections.replace_all(request.selected);
         }
         let options = self.merge_options(&request.options);
-        let keep_running = standalone && state.is_some();
+        // An embedded packet tunnel must never install the empty DIRECT fallback.
+        let keep_running = in_memory || (standalone && state.is_some());
         let previous = state.as_ref();
         let Candidate {
             mut built,
@@ -558,6 +561,20 @@ impl Engine {
         } = self
             .candidate(&home, source, &selections, &options, previous, keep_running)
             .await?;
+        // Validate against the candidate's actual members before publishing it to any flow.
+        if let Some(picks) = required {
+            let views = built.outbounds.views();
+            for (name, node) in picks {
+                let valid = views.proxies.iter().any(|(_, view)| {
+                    matches!(view, concord_group::ProxyView::Group(g) if !g.hidden && g.name.as_ref() == name
+                        && g.all.as_ref().is_some_and(|list| list.iter().any(|item| item.as_ref() == node))
+                        && g.fixed.as_ref().or(g.now.as_ref()) == Some(&node))
+                });
+                if !valid {
+                    return Err(Failure::InvalidArguments("saved selection unavailable".into()));
+                }
+            }
+        }
         built.restore_selections &= standalone;
         let host_credential = host_credential.filter(|_| rejected.is_none());
         built.applied.inbound_tls = reconcile::InboundTls::from_trust(built.trust.clone());

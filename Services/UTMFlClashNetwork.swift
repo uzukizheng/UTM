@@ -10,6 +10,12 @@ enum UTMFlClashError: LocalizedError {
     case unavailable
     case staleSelection
     case rejectedSelection
+    case busy
+    case invalidSubscription
+    case download
+    case tooLarge
+    case storage
+    case inUse
 
     var errorDescription: String? {
         switch self {
@@ -23,6 +29,18 @@ enum UTMFlClashError: LocalizedError {
             return NSLocalizedString("A saved FlClash node is unavailable. Review the selection in Network settings.", comment: "FlClash")
         case .rejectedSelection:
             return NSLocalizedString("The node is no longer available. Refresh the list and try again.", comment: "FlClash")
+        case .busy:
+            return NSLocalizedString("Another network change is in progress.", comment: "FlClash")
+        case .invalidSubscription:
+            return NSLocalizedString("Enter a name and a valid HTTP or HTTPS subscription URL.", comment: "FlClash")
+        case .download:
+            return NSLocalizedString("Subscription download failed. Check the address and network.", comment: "FlClash")
+        case .tooLarge:
+            return NSLocalizedString("The subscription exceeds 16 MB.", comment: "FlClash")
+        case .inUse:
+            return NSLocalizedString("Switch profiles and save your changes before deleting this subscription.", comment: "FlClash")
+        case .storage:
+            return NSLocalizedString("Could not save the subscription on this Mac.", comment: "FlClash")
         case .unavailable:
             return NSLocalizedString("The FlClash network could not start. No other network was connected.", comment: "FlClash")
         }
@@ -47,10 +65,42 @@ struct UTMFlClashGroup: Decodable, Identifiable {
     var canSelect: Bool { kind == "Selector" || isAutomatic }
 }
 
+struct UTMFlClashConnections: Decodable {
+    struct Row: Identifiable, Decodable {
+        let id: UInt64
+        let network: String
+        let source: String
+        let host: String
+        let ip: String?
+        let port: Int
+        let rule: String
+        let payload: String
+        let chain: [String]
+        let started: TimeInterval
+        let upload: Int64
+        let download: Int64
+
+        var destination: String { "\(host.isEmpty ? ip ?? "–" : host):\(port)" }
+        var route: String { chain.joined(separator: " → ") }
+        var match: String { payload.isEmpty ? rule : "\(rule) · \(payload)" }
+    }
+
+    let rows: [Row]
+    let upload: Int64
+    let download: Int64
+}
+
 // The session is immutable after creation. Rust owns its worker until deinit.
 final class UTMFlClashNetwork: @unchecked Sendable {
     private let session: OpaquePointer
     private let fileHandle: FileHandle
+    let initialRevision: FileRevision?
+
+    struct FileRevision: Equatable, Sendable {
+        let modified: Date
+        let size: UInt64
+        let inode: UInt64
+    }
 
     @MainActor var attachment: VZFileHandleNetworkDeviceAttachment {
         VZFileHandleNetworkDeviceAttachment(fileHandle: fileHandle)
@@ -64,11 +114,16 @@ final class UTMFlClashNetwork: @unchecked Sendable {
             throw UTMFlClashError.missingProfile
         }
         return try await background {
-            try UTMFlClashNetwork(profile: readProfile(url), macAddress: network.macAddress, selections: network.flClashSelections)
+            let revision = fileRevision(url)
+            return try UTMFlClashNetwork(profile: readProfile(url), macAddress: network.macAddress,
+                                        selections: network.flClashSelections, revision: revision)
         }
     }
 
-    private static func readProfile(_ url: URL) throws -> Data {
+    static func readProfile(_ url: URL) throws -> Data {
+        if UTMFlClashSubscription.isManaged(url) {
+            return try UTMFlClashSubscription.read(url).content
+        }
         let scoped = url.startAccessingSecurityScopedResource()
         defer {
             if scoped {
@@ -81,8 +136,20 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         return data
     }
 
+    /// An editor may replace the file atomically, preserving its timestamp.
+    static func fileRevision(_ url: URL) -> FileRevision? {
+        guard !UTMFlClashSubscription.isManaged(url) else { return nil }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attributes[.modificationDate] as? Date,
+              let size = attributes[.size] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
+        return FileRevision(modified: modified, size: size.uint64Value, inode: inode.uint64Value)
+    }
+
     // Provider setup and a fallback group's health check can wait for network I/O.
-    private static func background<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    static func background<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .default).async(qos: .default, flags: .enforceQoS) {
                 continuation.resume(with: Result { try work() })
@@ -122,7 +189,47 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
     }
 
-    private init(profile: Data, macAddress: String, selections: [String: String]) throws {
+    static func normalizeSubscription(_ data: Data) async throws -> Data {
+        try await background {
+            let text: String = try data.withUnsafeBytes { bytes in
+                try decode(utm_flclash_subscription(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count), error: .invalidProfile)
+            }
+            return Data(text.utf8)
+        }
+    }
+
+    func reload(_ data: Data, selections: [String: String]) async throws {
+        try await Self.background { [self] in
+            let picks = String(decoding: try JSONEncoder().encode(selections), as: UTF8.self)
+            let result = data.withUnsafeBytes { bytes in
+                utm_flclash_reload(session, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, picks)
+            }
+            switch result {
+            case 0: return
+            case -1: throw UTMFlClashError.invalidProfile
+            case -3: throw UTMFlClashError.staleSelection
+            default: throw UTMFlClashError.unavailable
+            }
+        }
+    }
+
+    func connections() async throws -> UTMFlClashConnections {
+        try await Self.background { [self] in
+            try Self.decode(utm_flclash_connections(session), error: .unavailable)
+        }
+    }
+
+    func disconnect(_ id: UInt64?) async throws -> Int64 {
+        try await Self.background { [self] in
+            guard id != 0 else { throw UTMFlClashError.unavailable }
+            let count = utm_flclash_disconnect(session, id ?? 0)
+            guard count >= 0 else { throw UTMFlClashError.unavailable }
+            return count
+        }
+    }
+
+    private init(profile: Data, macAddress: String, selections: [String: String], revision: FileRevision?) throws {
+        initialRevision = revision
         let mac = macAddress.split(separator: ":").compactMap { UInt8($0, radix: 16) }
         guard mac.count == 6, VZMACAddress(string: macAddress) != nil else {
             throw UTMFlClashError.unavailable

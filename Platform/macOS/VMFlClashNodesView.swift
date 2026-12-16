@@ -14,6 +14,8 @@ struct VMFlClashNodesView: View {
     let vmName: String
     let close: () -> Void
 
+    private enum Tab { case nodes, profiles, connections }
+    @State private var tab: Tab = .nodes
     @State private var groups: [UTMFlClashGroup] = []
     @State private var draft: [String: String] = [:]
     @State private var selectedGroup: String?
@@ -55,8 +57,19 @@ struct VMFlClashNodesView: View {
                     .font(.title2)
                     .foregroundColor(.accentColor)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("FlClash Nodes").font(.headline)
+                    Text(running ? "FlClash" : "FlClash Nodes").font(.headline)
                     Text(verbatim: vmName).foregroundColor(.secondary).lineLimit(1)
+                }
+                Spacer()
+                if running {
+                    Picker("", selection: $tab) {
+                        Text("Nodes").tag(Tab.nodes)
+                        Text("Profiles").tag(Tab.profiles)
+                        Text("Connections").tag(Tab.connections)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 330)
+                    .disabled(busy || testing != nil)
                 }
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
@@ -65,43 +78,27 @@ struct VMFlClashNodesView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
+                .opacity(tab == .nodes ? 1 : 0)
+                .allowsHitTesting(tab == .nodes)
                 .help("Refresh")
                 .disabled(busy || testing != nil)
             }
             .padding(16)
             Divider()
-            if let group = group {
-                HStack(spacing: 0) {
-                    sidebar(group)
-                    Divider()
-                    choices(group)
-                }
+            if case .running(let vm) = source, tab == .connections {
+                VMFlClashConnectionsView(vm: vm)
+            } else if case .running(let vm) = source, tab == .profiles {
+                VMFlClashProfilesView(manager: vm.flClashProfiles, selection: nil)
             } else {
-                VStack(spacing: 10) {
-                    if busy {
-                        ProgressView()
-                    } else if error == nil {
-                        Image(systemName: "rectangle.stack").font(.title2)
-                        Text("No visible proxy groups in this profile.")
-                        Text("Add a select group to the YAML and reference it in your rules.")
-                            .foregroundColor(.secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            if let error = error {
-                Text(verbatim: error).foregroundColor(.red).frame(maxWidth: .infinity, alignment: .leading).padding(12)
-            } else if !running && needsReset {
-                Text("A saved node is missing. Choose a replacement or reset your selections.")
-                    .foregroundColor(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                nodePane
             }
             Divider()
             HStack(spacing: 12) {
-                if running {
+                if running && tab == .nodes {
                     Toggle("Disconnect this group’s old connections when switching", isOn: $reconnect)
                         .toggleStyle(.checkbox)
                         .help("By default, only new connections use the new node.")
-                } else {
+                } else if !running {
                     Button("Reset Selections") { draft.removeAll() }.disabled(draft.isEmpty || busy)
                     Spacer()
                     Button("Cancel", action: close).keyboardShortcut(.cancelAction)
@@ -118,9 +115,11 @@ struct VMFlClashNodesView: View {
             }
             .padding(14)
         }
-        .frame(width: 648, height: 468)
+        .frame(width: running ? 738 : 648, height: running ? 520 : 468)
         .background(Color(nsColor: .windowBackgroundColor))
-        .task {
+        .task(id: tab) {
+            guard tab == .nodes else { return }
+            if running { delays.removeAll() }
             if case .settings(let network) = source {
                 draft = network.wrappedValue.flClashSelections
             }
@@ -135,6 +134,34 @@ struct VMFlClashNodesView: View {
                     groups = latest
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var nodePane: some View {
+        if let group = group {
+            HStack(spacing: 0) {
+                sidebar(group)
+                Divider()
+                choices(group)
+            }
+        } else {
+            VStack(spacing: 10) {
+                if busy {
+                    ProgressView()
+                } else if error == nil {
+                    Image(systemName: "rectangle.stack").font(.title2)
+                    Text("No visible proxy groups in this profile.")
+                    Text("Add a select group to the YAML and reference it in your rules.")
+                        .foregroundColor(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        if let error = error {
+            Text(verbatim: error).foregroundColor(.red).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+        } else if !running && needsReset {
+            Text("A saved node is missing. Choose a replacement or reset your selections.")
+                .foregroundColor(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(12)
         }
     }
 

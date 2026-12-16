@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! An isolated Concord engine and Ethernet endpoint for each Apple VM.
 mod ethernet;
+mod management;
 mod nodes;
 
 use concord_common::{CoreOptions, NullSink};
@@ -69,6 +70,23 @@ fn profile(bytes: &[u8]) -> Result<RawConfig, i32> {
     Ok(raw)
 }
 
+async fn install(engine: &Arc<Engine>, raw: RawConfig, selected: nodes::Picks) -> Result<(), i32> {
+    engine
+        .setup(SetupRequest {
+            source: ProfileSource::InMemory(Box::new(raw)),
+            selected,
+            options: CoreOptions {
+                memory_watchdog: Some(false),
+                ..Default::default()
+            },
+        })
+        .await
+        .map_err(|error| match error {
+            concord_engine::Failure::InvalidArguments(_) => STALE_SELECTION,
+            _ => INVALID_PROFILE,
+        })
+}
+
 async fn serve(
     bytes: Vec<u8>,
     mac: [u8; 6],
@@ -94,32 +112,7 @@ async fn serve(
     });
     let configure = async {
         engine.init_async(path, 0).await.map_err(|_| START_FAILED)?;
-        engine
-            .setup(SetupRequest {
-                source: ProfileSource::InMemory(Box::new(raw)),
-                selected: selected.clone(),
-                options: CoreOptions {
-                    memory_watchdog: Some(false),
-                    ..Default::default()
-                },
-            })
-            .await
-            .map_err(|_| INVALID_PROFILE)?;
-        // A previously saved choice must never silently turn into the first
-        // node of a rewritten profile (which might be DIRECT).
-        if !selected.is_empty() {
-            let views = engine.proxy_views();
-            for (name, node) in &selected {
-                let valid = views.proxies.iter().any(|(_, view)| {
-                    matches!(view, concord_engine::ProxyView::Group(g) if !g.hidden && g.name.as_ref() == name
-                        && g.all.as_ref().is_some_and(|list| list.iter().any(|item| item.as_ref() == node))
-                        && (g.fixed.as_ref().or(g.now.as_ref()) == Some(node)))
-                });
-                if !valid {
-                    return Err(STALE_SELECTION);
-                }
-            }
-        }
+        install(&engine, raw, selected).await?;
         // Setup installs the tunnel. Do not call start_listeners, which would also
         // enable the host's network services and OS TUN.
         let tunnel = engine.packet_tunnel();

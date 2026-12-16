@@ -9,14 +9,41 @@
          Ok(match source {
 +            ProfileSource::InMemory(raw) => (apply::Source::InMemory(raw), None),
              ProfileSource::Working => (apply::Source::Working, None),
-@@ -651,2 +654,7 @@
-         })
-+    }
-+
+@@ -534,2 +537,4 @@
+     ) -> Result<Vec<crate::views::WarningView>, Failure> {
++        let in_memory = matches!(&request.source, ProfileSource::InMemory(_));
++        let required = (in_memory && !request.selected.is_empty()).then(|| request.selected.clone());
+         let (source, read_in) = self.read_source(ticket, request.source).await?;
+@@ -547,3 +552,4 @@
+         let options = self.merge_options(&request.options);
+-        let keep_running = standalone && state.is_some();
++        // An embedded packet tunnel must never install the empty DIRECT fallback.
++        let keep_running = in_memory || (standalone && state.is_some());
+         let previous = state.as_ref();
+@@ -557,2 +563,16 @@
+             .await?;
++        // Validate against the candidate's actual members before publishing it to any flow.
++        if let Some(picks) = required {
++            let views = built.outbounds.views();
++            for (name, node) in picks {
++                let valid = views.proxies.iter().any(|(_, view)| {
++                    matches!(view, concord_group::ProxyView::Group(g) if !g.hidden && g.name.as_ref() == name
++                        && g.all.as_ref().is_some_and(|list| list.iter().any(|item| item.as_ref() == node))
++                        && g.fixed.as_ref().or(g.now.as_ref()) == Some(&node))
++                });
++                if !valid {
++                    return Err(Failure::InvalidArguments("saved selection unavailable".into()));
++                }
++            }
++        }
+         built.restore_selections &= standalone;
+@@ -654,1 +674,6 @@
 +    /// Connect a host-owned packet device to this engine without starting OS listeners.
 +    pub fn packet_tunnel(&self) -> Tunnel {
 +        self.shared.tunnel.clone()
-     }
++    }
++
+     /// Where work the host starts for the engine runs, such as a delay run; shutdown stops it.
 --- a/crates/engine/src/apply/profile.rs
 +++ b/crates/engine/src/apply/profile.rs
 @@ -23,2 +23,3 @@

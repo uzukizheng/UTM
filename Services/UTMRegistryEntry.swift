@@ -45,6 +45,8 @@ import Combine
 
     @Published private var _flClashProfile: File?
 
+    @Published private var _flClashSubscriptionID: UUID?
+
     @Published private var _flClashSelections: [String: String] = [:]
     
     @Published private var _connectedUsbDevices: [USBDevice]
@@ -62,6 +64,7 @@ import Combine
         case hasMigratedConfig = "MigratedConfig"
         case macRecoveryIpsw = "MacRecoveryIpsw"
         case flClashProfile = "FlClashProfile"
+        case flClashSubscriptionID = "FlClashSubscriptionID"
         case flClashSelections = "FlClashSelections"
         case connectedUsbDevices = "ConnectedUsbDevices"
     }
@@ -106,8 +109,13 @@ import Combine
         _resolutionSettings = try container.decodeIfPresent([Int: Resolution].self, forKey: .resolutionSettings) ?? [:]
         _hasMigratedConfig = try container.decodeIfPresent(Bool.self, forKey: .hasMigratedConfig) ?? false
         _macRecoveryIpsw = try container.decodeIfPresent(File.self, forKey: .macRecoveryIpsw)
-        if let file = try container.decodeIfPresent(File.self, forKey: .flClashProfile), file.isValid {
+        let file = try container.decodeIfPresent(File.self, forKey: .flClashProfile)
+        let subscriptionID = try container.decodeIfPresent(UUID.self, forKey: .flClashSubscriptionID)
+        _flClashSubscriptionID = subscriptionID
+        if let file = file, file.isValid, subscriptionID == nil {
             _flClashProfile = file
+        }
+        if file?.isValid == true || subscriptionID != nil {
             _flClashSelections = try container.decodeIfPresent([String: String].self, forKey: .flClashSelections) ?? [:]
         }
         _connectedUsbDevices = try container.decodeIfPresent([USBDevice].self, forKey: .connectedUsbDevices) ?? []
@@ -129,7 +137,8 @@ import Combine
         }
         try container.encodeIfPresent(_macRecoveryIpsw, forKey: .macRecoveryIpsw)
         try container.encodeIfPresent(_flClashProfile, forKey: .flClashProfile)
-        if _flClashProfile != nil && !_flClashSelections.isEmpty {
+        try container.encodeIfPresent(_flClashSubscriptionID, forKey: .flClashSubscriptionID)
+        if (_flClashProfile != nil || _flClashSubscriptionID != nil) && !_flClashSelections.isEmpty {
             try container.encode(_flClashSelections, forKey: .flClashSelections)
         }
         if !_connectedUsbDevices.isEmpty {
@@ -250,6 +259,11 @@ extension UTMRegistryEntry: UTMRegistryEntryDecodable {}
         }
     }
     
+    var flClashSubscriptionID: UUID? {
+        get { _flClashSubscriptionID }
+        set { _flClashSubscriptionID = newValue }
+    }
+
     var flClashSelections: [String: String] {
         get { _flClashSelections }
         set { _flClashSelections = newValue }

@@ -275,7 +275,7 @@ class VMDisplayWindowController: NSWindowController, UTMVirtualMachineDelegate {
     private func setupToolbarIcons() {
         // FlClash VMs cannot attach host USB devices. Reuse that toolbar slot.
         if let apple = self as? VMDisplayAppleWindowController, apple.appleConfig.usesFlClash {
-            let title = NSLocalizedString("FlClash Nodes", comment: "VMDisplayWindowController")
+            let title = NSLocalizedString("FlClash…", comment: "VMDisplayWindowController")
             usbToolbarItem.label = title
             usbToolbarItem.paletteLabel = title
             usbToolbarItem.toolTip = title
@@ -650,7 +650,7 @@ extension VMDisplayWindowController {
         menu.addItem(keyboardShortcutMenuItem)
         menu.addItem(.separator())
         if let apple = self as? VMDisplayAppleWindowController, apple.appleConfig.usesFlClash {
-            usbMenuItem = NSMenuItem(title: NSLocalizedString("FlClash Nodes", comment: "VMDisplayWindowController"),
+            usbMenuItem = NSMenuItem(title: NSLocalizedString("FlClash…", comment: "VMDisplayWindowController"),
                                      action: #selector(VMDisplayAppleWindowController.showFlClashNodes), keyEquivalent: "")
             usbMenuItem.target = apple
         } else {

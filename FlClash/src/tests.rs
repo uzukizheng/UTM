@@ -477,3 +477,141 @@ fn reconnect_only_closes_existing_connections_of_the_switched_group() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
     ));
 }
+
+#[test]
+fn subscriptions_preserve_profiles_and_wrap_node_lists_in_a_proxy_only_group() {
+    assert_eq!(
+        management::subscription(GROUPS.as_bytes()).unwrap(),
+        GROUPS.trim()
+    );
+    for input in [
+        "proxies:\n  - {name: Tokyo, type: socks5, server: 127.0.0.1, port: 1080}",
+        "socks5://127.0.0.1:1080#Tokyo",
+        "c29ja3M1Oi8vMTI3LjAuMC4xOjEwODAjVG9reW8=",
+    ] {
+        let normalized = management::subscription(input.as_bytes()).unwrap();
+        let parsed = profile(normalized.as_bytes()).unwrap();
+        assert_eq!(
+            parsed.rules.iter().collect::<Vec<_>>(),
+            ["MATCH,PROXY", "MATCH,REJECT"]
+        );
+        let groups = nodes::preview(normalized.as_bytes()).unwrap();
+        assert_eq!(groups[0]["current"], "Tokyo");
+        assert_eq!(groups[0]["nodes"].as_array().unwrap().len(), 1);
+    }
+    for invalid in [
+        "",
+        "bad YAML",
+        "proxies: []",
+        "rules: [",
+        "<html>denied</html>",
+        "mode: direct\nrules: [MATCH,DIRECT]",
+    ] {
+        assert!(management::subscription(invalid.as_bytes()).is_none());
+    }
+}
+
+#[test]
+fn reload_rejects_broken_or_stale_profiles_without_overwriting_the_previous_route() {
+    use nodes::Request::*;
+    let guest = Guest::new(GROUPS);
+    let selected = nodes::Picks::from([("PROXY".into(), "Jakarta".into())]);
+    guest
+        .0
+        .request(Select("PROXY".into(), "Jakarta".into(), false))
+        .unwrap();
+    for invalid in [
+        "rules: [",
+        "mode: direct\nrules:\n  - MATCH,DIRECT",
+        "rules:\n  - MATCH,Removed",
+        &GROUPS.replace("Tokyo, Jakarta, DIRECT", "DIRECT"),
+    ] {
+        let result = guest
+            .0
+            .request(Reload(invalid.as_bytes().to_vec(), selected.clone()))
+            .unwrap();
+        assert!(result.as_i64().unwrap() < 0);
+        assert_eq!(guest.0.request(List).unwrap()[0]["current"], "Jakarta");
+    }
+    let valid = GROUPS.replace("Tokyo, Jakarta, DIRECT", "DIRECT, Jakarta, Tokyo");
+    assert_eq!(
+        guest
+            .0
+            .request(Reload(valid.as_bytes().to_vec(), selected))
+            .unwrap(),
+        0
+    );
+    let groups = guest.0.request(List).unwrap();
+    assert_eq!(groups[0]["current"], "Jakarta");
+    assert_eq!(groups[0]["nodes"][0]["name"], "DIRECT");
+}
+
+#[test]
+fn reload_routes_new_tcp_flows_without_replacing_the_nic_and_disconnect_is_vm_local() {
+    use nodes::Request::*;
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let yaml = GROUPS
+        .replace(
+            "port: 1, password: TOP_SECRET",
+            &format!("port: {}", a.local_addr().unwrap().port()),
+        )
+        .replace(
+            "port: 2}",
+            &format!("port: {}}}", b.local_addr().unwrap().port()),
+        );
+    let first = Guest::new(&yaml);
+    let other = Guest::new(&yaml);
+    let open = |guest: &Guest, port, proxy: &TcpListener| {
+        guest.connect(([192, 0, 2, 55], port).into());
+        let mut stream = accept(proxy);
+        let mut buf = [0; 10];
+        stream.read_exact(&mut buf[..3]).unwrap();
+        stream.write_all(&[5, 0]).unwrap();
+        stream.read_exact(&mut buf).unwrap();
+        stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        stream.read_exact(&mut buf[..5]).unwrap();
+        stream
+    };
+    let mut existing = open(&first, 8001, &a);
+    let mut unrelated = open(&other, 8001, &a);
+    let updated = yaml.replace("MATCH,PROXY", "MATCH,Jakarta");
+    assert_eq!(
+        first
+            .0
+            .request(Reload(updated.into_bytes(), nodes::Picks::new()))
+            .unwrap(),
+        0
+    );
+    let mut next = open(&first, 8002, &b);
+    let list = first.0.request(Connections).unwrap();
+    let rows = list["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["network"], "tcp");
+    assert_eq!(rows[0]["ip"], "192.0.2.55");
+    assert_eq!(rows[0]["port"], 8002);
+    assert_eq!(rows[0]["chain"][0], "Jakarta");
+    assert_eq!(rows[1]["chain"][0], "PROXY");
+    assert!(rows[0]["upload"].as_i64().unwrap() >= 5);
+    let id = rows[1]["id"].as_u64().unwrap();
+    assert_eq!(other.0.request(Disconnect(id)).unwrap(), 0);
+    assert_eq!(first.0.request(Disconnect(id)).unwrap(), 1);
+    let mut buf = [0];
+    assert_eq!(existing.read(&mut buf).unwrap(), 0);
+    assert_eq!(first.0.request(Disconnect(0)).unwrap(), 1);
+    assert_eq!(next.read(&mut buf).unwrap(), 0);
+    assert_eq!(
+        other.0.request(Connections).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    unrelated
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    assert!(matches!(
+        unrelated.read(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
+}

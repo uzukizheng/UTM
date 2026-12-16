@@ -16,3 +16,10 @@ void utm_flclash_stop(UTMFlClashSession *session);
 char *utm_flclash_preview(const uint8_t *profile, size_t size);
 char *utm_flclash_nodes(const UTMFlClashSession *session, const char *group, const char *node, bool reconnect, bool delay);
 void utm_flclash_free(char *result);
+
+// Validate/normalize subscription content without connecting. The caller frees the JSON string.
+char *utm_flclash_subscription(const uint8_t *bytes, size_t size);
+int32_t utm_flclash_reload(const UTMFlClashSession *session, const uint8_t *bytes, size_t size, const char *selections);
+char *utm_flclash_connections(const UTMFlClashSession *session);
+// Zero closes all guest connections of this session only.
+int64_t utm_flclash_disconnect(const UTMFlClashSession *session, uint64_t sequence);

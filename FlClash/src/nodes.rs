@@ -14,6 +14,9 @@ pub type Picks = BTreeMap<String, String>;
 
 pub enum Request {
     List,
+    Reload(Vec<u8>, Picks),
+    Connections,
+    Disconnect(u64),
     Select(String, String, bool),
     Delay(String, String),
 }
@@ -92,10 +95,22 @@ pub fn snapshot(engine: &Engine) -> Value {
     Value::Array(groups)
 }
 
-pub async fn control(engine: &Engine, mut receiver: channel::UnboundedReceiver<Message>) {
+pub async fn control(
+    engine: &std::sync::Arc<Engine>,
+    mut receiver: channel::UnboundedReceiver<Message>,
+) {
     while let Some((request, reply)) = receiver.recv().await {
         let answer = match request {
             Request::List => Some(snapshot(engine)),
+            Request::Connections => Some(crate::management::connections(engine)),
+            Request::Disconnect(seq) => Some(crate::management::disconnect(engine, seq).into()),
+            Request::Reload(bytes, picks) => {
+                let result = match profile(&bytes) {
+                    Ok(raw) => crate::install(engine, raw, picks).await,
+                    Err(error) => Err(error),
+                };
+                Some(result.err().unwrap_or(0).into())
+            }
             Request::Select(group, node, reconnect) => {
                 // Capture only pre-switch flows using this group. A connection established
                 // while a fallback probe runs may already be on the new node.
@@ -157,7 +172,9 @@ impl Session {
     }
 }
 
-fn response(call: impl FnOnce() -> Option<Value> + std::panic::UnwindSafe) -> *mut c_char {
+pub(crate) fn response(
+    call: impl FnOnce() -> Option<Value> + std::panic::UnwindSafe,
+) -> *mut c_char {
     std::panic::catch_unwind(call)
         .ok()
         .flatten()
