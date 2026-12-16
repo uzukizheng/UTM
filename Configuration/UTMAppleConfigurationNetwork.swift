@@ -21,12 +21,14 @@ import Virtualization
 struct UTMAppleConfigurationNetwork: Codable, Identifiable {
     enum NetworkMode: String, CaseIterable, QEMUConstant {
         case shared = "Shared"
+        case flClash = "FlClash"
         case natNetwork = "NATNetwork"
         case host = "Host"
         case bridged = "Bridged"
         
         var prettyValue: String {
             switch self {
+            case .flClash: return "FlClash"
             case .shared: return NSLocalizedString("Shared Network", comment: "UTMAppleConfigurationNetwork")
             case .natNetwork: return NSLocalizedString("NAT Network", comment: "UTMAppleConfigurationNetwork")
             case .host: return NSLocalizedString("Host Only", comment: "UTMAppleConfigurationNetwork")
@@ -50,6 +52,22 @@ struct UTMAppleConfigurationNetwork: Codable, Identifiable {
     
     var mode: NetworkMode = .shared
     
+    /// Resolved from the host registry, never exported in the VM package.
+    var flClashProfileURL: URL?
+
+    static func flClashAdapter(in networks: [Self]) throws -> Self? {
+        guard let adapter = networks.first(where: { $0.mode == .flClash }) else {
+            return nil
+        }
+        guard networks.count == 1 else {
+            throw UTMFlClashError.extraNetwork
+        }
+        guard adapter.flClashProfileURL != nil else {
+            throw UTMFlClashError.missingProfile
+        }
+        return adapter
+    }
+
     /// Unique MAC address.
     var macAddress: String = VZMACAddress.randomLocallyAdministered().string
     
@@ -104,13 +122,20 @@ struct UTMAppleConfigurationNetwork: Codable, Identifiable {
         }
     }
     
-    @MainActor func vzNetworking(forValidation: Bool) throws -> VZNetworkDeviceConfiguration? {
+    @MainActor func vzNetworking(forValidation: Bool, flClash: UTMFlClashNetwork? = nil) throws -> VZNetworkDeviceConfiguration? {
         let config = VZVirtioNetworkDeviceConfiguration()
         guard let macAddress = VZMACAddress(string: macAddress) else {
             return nil
         }
         config.macAddress = macAddress
         switch mode {
+        case .flClash:
+            if !forValidation {
+                guard let flClash = flClash else {
+                    throw UTMFlClashError.unavailable
+                }
+                config.attachment = flClash.attachment
+            }
         case .shared:
             let attachment = VZNATNetworkDeviceAttachment()
             config.attachment = attachment

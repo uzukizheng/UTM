@@ -904,6 +904,7 @@
         </record-type>
         
         <enumeration name="apple network mode" code="ApNm" description="Mode for networking device.">
+            <enumerator name="flclash" code="FlCl" description="Route through this virtual machine's FlClash profile."/>
             <enumerator name="shared" code="ShRd" description="NAT based sharing with the host."/>
             <enumerator name="nat network" code="NaNw" description="NAT based sharing with the host on a network common to other virtual machines (macOS 26+)."/>
             <enumerator name="host" code="HoSt" description="Network shared with the host and other virtual machines with no WAN routing (macOS 26+)."/>

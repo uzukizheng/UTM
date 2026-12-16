@@ -20,6 +20,9 @@
 MARKETING_VERSION = 5.0.9
 CURRENT_PROJECT_VERSION = 132
 
+// Keep this macOS fork's sandbox and app group separate from installed UTM.
+PRODUCT_BUNDLE_PREFIX[sdk=macosx*] = com.utmapp.flclash
+
 // Codesigning settings defined optionally, see Documentation/iOSDevelopment.md
 #include? "CodeSigning.xcconfig"
 

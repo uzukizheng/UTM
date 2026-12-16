@@ -147,6 +147,7 @@ import ScriptingBridge
 
 // MARK: UTMScriptingAppleNetworkMode
 @objc public enum UTMScriptingAppleNetworkMode : AEKeyword {
+    case flclash = 0x466c436c /* 'FlCl' */
     case shared = 0x53685264 /* 'ShRd' */
     case natNetwork = 0x4e614e77 /* 'NaNw' */
     case host = 0x486f5374 /* 'HoSt' */

@@ -36,6 +36,10 @@ final class UTMAppleConfiguration: UTMConfiguration {
     
     @Published private var _serials: [UTMAppleConfigurationSerial] = []
 
+    var usesFlClash: Bool {
+        _networks.contains { $0.mode == .flClash }
+    }
+
     var backend: UTMBackend {
         .apple
     }
@@ -266,7 +270,11 @@ extension UTMAppleConfiguration {
     }
 
     /// - Parameter disposableOverlayDirectoryURL: If set, guest writes go to ephemeral layers in this directory and nothing in the package is modified (macOS 27+)
-    func appleVZConfiguration(forValidation: Bool = false, disposableOverlayDirectoryURL: URL? = nil) throws -> VZVirtualMachineConfiguration {
+    func appleVZConfiguration(forValidation: Bool = false, disposableOverlayDirectoryURL: URL? = nil, flClash: UTMFlClashNetwork? = nil) throws -> VZVirtualMachineConfiguration {
+        let adapter = try UTMAppleConfigurationNetwork.flClashAdapter(in: networks)
+        if !forValidation && (adapter != nil) != (flClash != nil) {
+            throw UTMFlClashError.unavailable
+        }
         let vzconfig = VZVirtualMachineConfiguration()
         try system.fillVZConfiguration(vzconfig)
         if #available(macOS 27, *), let disposableOverlayDirectoryURL = disposableOverlayDirectoryURL {
@@ -299,7 +307,7 @@ extension UTMAppleConfiguration {
                 }
             }
         }
-        vzconfig.networkDevices.append(contentsOf: try networks.compactMap({ try $0.vzNetworking(forValidation: forValidation) }))
+        vzconfig.networkDevices.append(contentsOf: try networks.compactMap({ try $0.vzNetworking(forValidation: forValidation, flClash: flClash) }))
         vzconfig.serialPorts.append(contentsOf: serials.compactMap({ $0.vzSerial() }))
         // add remaining devices
         try virtualization.fillVZConfiguration(vzconfig, isMacOSGuest: system.boot.operatingSystem == .macOS)

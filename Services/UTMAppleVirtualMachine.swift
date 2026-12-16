@@ -111,6 +111,7 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
     
     /// This variable MUST be synchronized by `vmQueue`
     private(set) var apple: VZVirtualMachine?
+    private var flClashNetwork: UTMFlClashNetwork?
     
     private(set) var installProgress: Progress?
     
@@ -135,7 +136,8 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
     /// USB passthrough requires macOS 27
     var hasUsbRedirection: Bool {
         if #available(macOS 27, *) {
-            return true
+            // A USB NIC or tethered phone would provide an independent route out.
+            return !config.usesFlClash
         } else {
             return false
         }
@@ -287,7 +289,7 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
             await releaseFailedAppleVM()
             removeDisposableOverlayDirectory()
             state = .stopped
-            if !isDisposible {
+            if !isDisposible && !(error is UTMFlClashError) {
                 try? await deleteSnapshot()
                 // the layers of a snapshot below the disks may be gone
                 try? await UTMSnapshotService.identifyOrphanedSnapshots(on: self)
@@ -704,7 +706,8 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
             let serialPort = UTMSerialPort(portNamed: name, readFileHandle: slaveTtyHandle, writeFileHandle: slaveTtyHandle, terminalFileHandle: terminalTtyHandle)
             config.serials[i].interface = serialPort
         }
-        let vzConfig = try config.appleVZConfiguration(disposableOverlayDirectoryURL: disposableOverlayDirectoryURL)
+        let flClash = try await UTMFlClashNetwork.start(for: config.networks)
+        let vzConfig = try config.appleVZConfiguration(disposableOverlayDirectoryURL: disposableOverlayDirectoryURL, flClash: flClash)
         var usbControllerDelegate: AnyObject?
         if #available(macOS 27, *), hasUsbRedirection {
             if isRestoring {
@@ -713,6 +716,7 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
             usbControllerDelegate = usbState.controllerDelegate
         }
         vmQueue.async { [self] in
+            flClashNetwork = flClash
             apple = VZVirtualMachine(configuration: vzConfig, queue: vmQueue)
             apple!.delegate = self
             if #available(macOS 27, *), let usbControllerDelegate = usbControllerDelegate as? UTMAppleUSBControllerDelegate {
@@ -760,6 +764,7 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
                     return
                 }
                 apple = nil
+                flClashNetwork = nil
                 snapshotUnsupportedError = nil
                 continuation.resume(returning: true)
             }
@@ -991,6 +996,7 @@ extension UTMAppleVirtualMachine: VZVirtualMachineDelegate {
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         vmQueue.async { [self] in
             apple = nil
+            flClashNetwork = nil
             snapshotUnsupportedError = nil
         }
         removableDrives.removeAll()
@@ -1278,7 +1284,7 @@ extension UTMAppleVirtualMachine {
     ///   - takingOver: Disconnect the device from another virtual machine first
     func connectUsbDevice(_ device: UTMAppleUSBDevice, takingOver: Bool = false) async throws {
         // paused is allowed to reconnect devices after saving the state failed
-        guard state == .started || state == .paused || state == .saving else {
+        guard hasUsbRedirection, state == .started || state == .paused || state == .saving else {
             throw UTMAppleVirtualMachineError.operationNotAvailable
         }
         let manager = UTMAppleUSBManager.shared
@@ -1644,7 +1650,11 @@ extension UTMAppleVirtualMachine {
         // save a copy to not collide with updateConfigFromRegistry()
         let configShares = config.sharedDirectories
         let configDrives = config.drives
+        let profile = try config.networks.first(where: { $0.mode == .flClash })?.flClashProfileURL.map {
+            try UTMRegistryEntry.File(url: $0, isReadOnly: true)
+        }
         try await updateRegistryBasics()
+        registryEntry.flClashProfile = profile
         registryEntry.sharedDirectories.removeAll(keepingCapacity: true)
         for sharedDirectory in configShares {
             if let url = sharedDirectory.directoryURL {
@@ -1690,6 +1700,9 @@ extension UTMAppleVirtualMachine {
             if config.drives[i].isExternal {
                 config.drives[i].imageURL = registryEntry.externalDrives[id]?.url
             }
+        }
+        for index in config.networks.indices where config.networks[index].mode == .flClash {
+            config.networks[index].flClashProfileURL = registryEntry.flClashProfile?.url
         }
         if let file = registryEntry.macRecoveryIpsw {
             config.system.boot.macRecoveryIpswURL = file.url

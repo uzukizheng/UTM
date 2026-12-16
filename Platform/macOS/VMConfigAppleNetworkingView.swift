@@ -16,11 +16,13 @@
 
 import SwiftUI
 import Virtualization
+import UniformTypeIdentifiers
 
 struct VMConfigAppleNetworkingView: View {
     @Binding var config: UTMAppleConfigurationNetwork
     @EnvironmentObject private var data: UTMData
     @State private var newMacAddress: String?
+    @State private var isChoosingProfile = false
     
     var body: some View {
         Form {
@@ -44,6 +46,29 @@ struct VMConfigAppleNetworkingView: View {
                     commitMacAddress()
                 }
             }
+            if config.mode == .flClash {
+                Section(header: Text("FlClash")) {
+                    HStack {
+                        if let url = config.flClashProfileURL {
+                            Text(verbatim: url.lastPathComponent).lineLimit(1).help(url.path)
+                        } else {
+                            Text("No profile selected").foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button("Choose YAML…") {
+                            isChoosingProfile = true
+                        }
+                    }
+                    .fileImporter(isPresented: $isChoosingProfile, allowedContentTypes: [.yaml]) { result in
+                        do {
+                            let url = try result.get()
+                            config.flClashProfileURL = try UTMRegistryEntry.File(url: url, isReadOnly: true).url
+                        } catch {
+                            data.showErrorAlert(message: error.localizedDescription)
+                        }
+                    }
+                }
+            }
             if config.mode == .bridged {
                 Section(header: Text("Bridged Settings")) {
                     Picker("Interface", selection: $config.bridgeInterface) {
@@ -61,6 +86,7 @@ struct VMConfigAppleNetworkingView: View {
     
     private var modeDescription: LocalizedStringKey? {
         switch config.mode {
+        case .flClash: return "IPv4 traffic follows this virtual machine’s FlClash rules. Unmatched traffic is blocked. Other adapters and USB passthrough are disabled."
         case .natNetwork: return "Virtual machines using this mode in the same UTM app can connect to each other and access the internet through your Mac."
         case .host: return "Virtual machines using this mode in the same UTM app can connect to each other and your Mac. This network does not provide internet access."
         default: return nil

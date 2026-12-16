@@ -48,7 +48,7 @@ struct VMAppleSettingsAddDeviceMenuView: View {
                 config.networks.append(newNetwork)
             } label: {
                 Label("Network", systemImage: "network")
-            }
+            }.disabled(config.usesFlClash)
         } label: {
             Label("New…", systemImage: "plus")
         }.help("Add a new device.")

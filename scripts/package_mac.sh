@@ -37,7 +37,8 @@ RENDERER_ENTITLEMENTS="/tmp/renderer.$$.entitlements"
 HELPER_ENTITLEMENTS="/tmp/helper.$$.entitlements"
 CLI_ENTITLEMENTS="/tmp/cli.$$.entitlements"
 INPUT_COPY="/tmp/UTM.$$.xcarchive"
-PRODUCT_BUNDLE_PREFIX="com.utmapp"
+APP_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$INPUT/Products/Applications/UTM.app/Contents/Info.plist")
+PRODUCT_BUNDLE_PREFIX="${APP_ID%.UTM}"
 
 # an ad-hoc signature is identified by the hash of the code, so every rebuild looks like a new app to the system
 SIGNING_IDENTITY="-"
@@ -140,6 +141,12 @@ rm -rf "$INPUT_COPY"
 if [ "$MODE" == "app-store" ]; then
 	cp "$SIGNED/UTM.pkg" "$OUTPUT/UTM.pkg"
 else
+	if [ "$PRODUCT_BUNDLE_PREFIX" = "com.utmapp.flclash" ]; then
+		mv "$SIGNED/UTM.app" "$SIGNED/UTM FlClash.app"
+		hdiutil create -ov -fs HFS+ -srcfolder "$SIGNED/UTM FlClash.app" -volname "UTM FlClash" "$OUTPUT/UTM-FlClash.dmg"
+		rm -rf "$SIGNED"
+		exit 0
+	fi
 	rm -f "$OUTPUT/UTM.dmg"
 	if command -v appdmg >/dev/null 2>&1; then
 		RESOURCES="/tmp/resources.$$"

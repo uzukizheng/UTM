@@ -1,0 +1,29 @@
+--- a/crates/engine/src/engine.rs
++++ b/crates/engine/src/engine.rs
+@@ -98,2 +98,4 @@
+     Text(Vec<u8>),
++    /// A host-supplied profile that must not be persisted as a working file.
++    InMemory(Box<concord_config::RawConfig>),
+     /// As `Text`, from [`Engine::read_profile_file`] or [`Engine::read_started_file`].
+@@ -417,2 +419,3 @@
+         Ok(match source {
++            ProfileSource::InMemory(raw) => (apply::Source::InMemory(raw), None),
+             ProfileSource::Working => (apply::Source::Working, None),
+@@ -651,2 +654,7 @@
+         })
++    }
++
++    /// Connect a host-owned packet device to this engine without starting OS listeners.
++    pub fn packet_tunnel(&self) -> Tunnel {
++        self.shared.tunnel.clone()
+     }
+--- a/crates/engine/src/apply/profile.rs
++++ b/crates/engine/src/apply/profile.rs
+@@ -23,2 +23,3 @@
+     Replacement(Vec<u8>),
++    InMemory(Box<RawConfig>),
+ }
+@@ -65,2 +66,3 @@
+         let (staged, replaces) = match source {
++            Source::InMemory(raw) => (Ok((*raw, None)), true),
+             Source::Working => (working(&home, &path), false),

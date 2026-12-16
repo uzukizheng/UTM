@@ -310,6 +310,7 @@ extension UTMScriptingConfigImpl {
         switch mode {
         case .shared: return .shared
         case .natNetwork: return .natNetwork
+        case .flClash: return .flclash
         case .host: return .host
         case .bridged: return .bridged
         }
@@ -873,6 +874,7 @@ extension UTMScriptingConfigImpl {
         switch parsed {
         case .shared: return .shared
         case .natNetwork: return .natNetwork
+        case .flclash: return .flClash
         case .host: return .host
         case .bridged: return .bridged
         }

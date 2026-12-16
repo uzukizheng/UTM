@@ -1,0 +1,44 @@
+[package]
+name = "utm-flclash"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+concord-common = { path = "concord/crates/common" }
+concord-config = { path = "concord/crates/config" }
+concord-engine = { path = "concord/crates/engine" }
+concord-netstack = { path = "concord/crates/netstack" }
+socket2 = "0.6"
+concord-platform = { path = "concord/crates/platform" }
+concord-tun = { path = "concord/crates/tun" }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"
+
+[patch.crates-io]
+cpufeatures = { path = "concord/vendor/cpufeatures" }
+gotatun = { path = "concord/vendor/gotatun" }
+h3 = { path = "concord/vendor/h3" }
+h3-quinn = { path = "concord/vendor/h3-quinn" }
+boring = { path = "concord/vendor/boring" }
+h2 = { path = "concord/vendor/h2" }
+tun-rs = { path = "concord/vendor/tun-rs" }
+quinn = { path = "concord/vendor/quinn" }
+quinn-proto = { path = "concord/vendor/quinn-proto" }
+shadowsocks = { path = "concord/vendor/shadowsocks" }
+mio = { path = "concord/vendor/mio" }
+tokio = { path = "concord/vendor/tokio" }
+
+rustls = { path = "concord/vendor/rustls" }

@@ -42,6 +42,8 @@ import Combine
     @Published private var _hasMigratedConfig: Bool
     
     @Published private var _macRecoveryIpsw: File?
+
+    @Published private var _flClashProfile: File?
     
     @Published private var _connectedUsbDevices: [USBDevice]
     
@@ -57,6 +59,7 @@ import Combine
         case resolutionSettings = "ResolutionSettings"
         case hasMigratedConfig = "MigratedConfig"
         case macRecoveryIpsw = "MacRecoveryIpsw"
+        case flClashProfile = "FlClashProfile"
         case connectedUsbDevices = "ConnectedUsbDevices"
     }
     
@@ -100,6 +103,9 @@ import Combine
         _resolutionSettings = try container.decodeIfPresent([Int: Resolution].self, forKey: .resolutionSettings) ?? [:]
         _hasMigratedConfig = try container.decodeIfPresent(Bool.self, forKey: .hasMigratedConfig) ?? false
         _macRecoveryIpsw = try container.decodeIfPresent(File.self, forKey: .macRecoveryIpsw)
+        if let file = try container.decodeIfPresent(File.self, forKey: .flClashProfile), file.isValid {
+            _flClashProfile = file
+        }
         _connectedUsbDevices = try container.decodeIfPresent([USBDevice].self, forKey: .connectedUsbDevices) ?? []
     }
     
@@ -118,6 +124,7 @@ import Combine
             try container.encode(_hasMigratedConfig, forKey: .hasMigratedConfig)
         }
         try container.encodeIfPresent(_macRecoveryIpsw, forKey: .macRecoveryIpsw)
+        try container.encodeIfPresent(_flClashProfile, forKey: .flClashProfile)
         if !_connectedUsbDevices.isEmpty {
             try container.encode(_connectedUsbDevices, forKey: .connectedUsbDevices)
         }
@@ -236,6 +243,11 @@ extension UTMRegistryEntry: UTMRegistryEntryDecodable {}
         }
     }
     
+    var flClashProfile: File? {
+        get { _flClashProfile }
+        set { _flClashProfile = newValue }
+    }
+
     var macRecoveryIpsw: File? {
         get {
             _macRecoveryIpsw
@@ -295,6 +307,7 @@ extension UTMRegistryEntry: UTMRegistryEntryDecodable {}
         isSuspended = other.isSuspended
         externalDrives = other.externalDrives
         sharedDirectories = other.sharedDirectories
+        flClashProfile = other.flClashProfile
         windowSettings = other.windowSettings
         terminalSettings = other.terminalSettings
         resolutionSettings = other.resolutionSettings

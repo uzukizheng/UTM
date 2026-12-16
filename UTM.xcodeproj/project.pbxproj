@@ -58,6 +58,7 @@
 		5324DE20FD9339463499B17C /* VMConfigQEMUCommandLineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03AEFABA6F4DF195E96AD2D5 /* VMConfigQEMUCommandLineView.swift */; };
 		53A0BDD726D79FE40010EDC5 /* SavePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53A0BDD426D79FE40010EDC5 /* SavePanel.swift */; };
 		5A3966538C7644CE9E598CFE /* UTMAppleVmnetNetworkManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */; };
+		FADD9BC9F81C4A60BD98E423 /* UTMFlClashNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAA519BD3E834529A7324EDE /* UTMFlClashNetwork.swift */; };
 		63353664DA55B4F6AC8BD07B /* UTMQemuSnapshotBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7335781A3EBC95B7BE01C90 /* UTMQemuSnapshotBackend.swift */; };
 		6E14FA50A12736E32EA02200 /* UTMSnapshotBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE6FCF9E7BD060AB81411ABC /* UTMSnapshotBackend.swift */; };
 		738DDF2A88F46375A0D72177 /* UTMQemuSnapshotBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7335781A3EBC95B7BE01C90 /* UTMQemuSnapshotBackend.swift */; };
@@ -1483,6 +1484,7 @@
 		8E4C2B7A3D9F4A16B5E0C7D3 /* VMMetalViewKeyboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D2A9C4E1B8F4E7A9C3D5B21 /* VMMetalViewKeyboardTests.swift */; };
 		9C7E4A1B2D3F4C5E8B6A0F13 /* VMDisplayAppleScreenshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E3B9F2A1C4D4E7B8A5F0D21 /* VMDisplayAppleScreenshotTests.swift */; };
 		5C2E8F1A9D7B4C36B0A4E7D2 /* UTMAppleConfigurationAudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A4D1E7C3B6F4D58A2C8F0E1 /* UTMAppleConfigurationAudioTests.swift */; };
+		FA607B1BF75646F3B0A2053F /* UTMFlClashTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAFFEF28AE8F4E03949A6D5C /* UTMFlClashTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1952,6 +1954,7 @@
 		45D72A962B94CEF5000D16E9 /* pl */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = pl; path = "pl.lproj/Info-RemotePlist.strings"; sourceTree = "<group>"; };
 		4B224B9C279D4D8100B63CFF /* InListButtonStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InListButtonStyle.swift; sourceTree = "<group>"; };
 		4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMAppleVmnetNetworkManager.swift; sourceTree = "<group>"; };
+		FAA519BD3E834529A7324EDE /* UTMFlClashNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMFlClashNetwork.swift; sourceTree = "<group>"; };
 		521F3EFA2414F73800130500 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		5286EC8E2437488E007E6CBC /* VMDisplayMetalViewController+Gamepad.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = "VMDisplayMetalViewController+Gamepad.h"; sourceTree = "<group>"; };
 		5286EC8F2437488E007E6CBC /* VMDisplayMetalViewController+Gamepad.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = "VMDisplayMetalViewController+Gamepad.m"; sourceTree = "<group>"; };
@@ -2583,6 +2586,7 @@
 		6D2A9C4E1B8F4E7A9C3D5B21 /* VMMetalViewKeyboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMMetalViewKeyboardTests.swift; sourceTree = "<group>"; };
 		6E3B9F2A1C4D4E7B8A5F0D21 /* VMDisplayAppleScreenshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMDisplayAppleScreenshotTests.swift; sourceTree = "<group>"; };
 		9A4D1E7C3B6F4D58A2C8F0E1 /* UTMAppleConfigurationAudioTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMAppleConfigurationAudioTests.swift; sourceTree = "<group>"; };
+		FAFFEF28AE8F4E03949A6D5C /* UTMFlClashTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMFlClashTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -3498,6 +3502,7 @@
 				2DDAAC0B3EA5733A8FF3BDB1 /* UTMKVMRemoteDisplay.swift */,
 				60B0BFD4445735184E0A02A4 /* UTMKVMRemoteAudio.swift */,
 				4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */,
+				FAA519BD3E834529A7324EDE /* UTMFlClashNetwork.swift */,
 				841E999728AC817D003C6CB6 /* UTMQemuVirtualMachine.swift */,
 				CEF01DB12B6724A300725A0F /* UTMSpiceVirtualMachine.swift */,
 			);
@@ -3760,6 +3765,7 @@
 				3E9A6C2D8B4F4A17A5D0E6B9 /* UTMPasteboardTests.swift */,
 				280FAFB17047F83399BF1F5A /* UTMKVMTests.swift */,
 				9A4D1E7C3B6F4D58A2C8F0E1 /* UTMAppleConfigurationAudioTests.swift */,
+				FAFFEF28AE8F4E03949A6D5C /* UTMFlClashTests.swift */,
 				4F0B34177E894AFB81641614 /* VMLifecycleTests.swift */,
 				6D2A9C4E1B8F4E7A9C3D5B21 /* VMMetalViewKeyboardTests.swift */,
 				6E3B9F2A1C4D4E7B8A5F0D21 /* VMDisplayAppleScreenshotTests.swift */,
@@ -3995,6 +4001,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = CE2D952924AD48BF0059923A /* Build configuration list for PBXNativeTarget "macOS" */;
 			buildPhases = (
+				FA56CBCD4ED646D79DE51362 /* Build FlClash */,
 				CE2D951824AD48BE0059923A /* Sources */,
 				CE2D951924AD48BE0059923A /* Frameworks */,
 				CE2D951A24AD48BE0059923A /* Resources */,
@@ -4484,6 +4491,20 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		FA56CBCD4ED646D79DE51362 /* Build FlClash */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			name = "Build FlClash";
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/libutm_flclash.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "exec \"$SRCROOT/scripts/build_flclash.sh\"";
+		};
 		CE11C03B2BD46F7600E103A0 /* Generate Info.plist */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
@@ -4643,6 +4664,7 @@
 				A424F286AA854F7688955447 /* AppleVMInstallErrorTests.swift in Sources */,
 				7B1D0A6E5C3F4E2A9D8C1F04 /* UTMPasteboardTests.swift in Sources */,
 				5C2E8F1A9D7B4C36B0A4E7D2 /* UTMAppleConfigurationAudioTests.swift in Sources */,
+				FA607B1BF75646F3B0A2053F /* UTMFlClashTests.swift in Sources */,
 				FE7624D79C054783853776EF /* VMLifecycleTests.swift in Sources */,
 				8E4C2B7A3D9F4A16B5E0C7D3 /* VMMetalViewKeyboardTests.swift in Sources */,
 				9C7E4A1B2D3F4C5E8B6A0F13 /* VMDisplayAppleScreenshotTests.swift in Sources */,
@@ -5052,6 +5074,7 @@
 				CE88A15A2E247D0100EAA28E /* UTMActionIntent.swift in Sources */,
 				CE928C2A26ABE6690099F293 /* UTMAppleVirtualMachine.swift in Sources */,
 				5A3966538C7644CE9E598CFE /* UTMAppleVmnetNetworkManager.swift in Sources */,
+				FADD9BC9F81C4A60BD98E423 /* UTMFlClashNetwork.swift in Sources */,
 				CE0B6CF524AD568400FE012D /* UTMLegacyQemuConfiguration+Miscellaneous.m in Sources */,
 				CE25125129C806AF000790AB /* UTMScriptingDeleteCommand.swift in Sources */,
 				CE0B6CFB24AD568400FE012D /* UTMLegacyQemuConfiguration+Networking.m in Sources */,
@@ -6208,6 +6231,14 @@
 					"$(inherited)",
 				);
 				INFOPLIST_FILE = Platform/macOS/Info.plist;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"$(DERIVED_FILE_DIR)/libutm_flclash.a",
+					"-lc++",
+					"$(SDKROOT)/usr/lib/libiconv.tbd",
+					"-Wl,-framework,SystemConfiguration",
+					"-Wl,-framework,Security",
+				);
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -6243,6 +6274,14 @@
 					"$(inherited)",
 				);
 				INFOPLIST_FILE = Platform/macOS/Info.plist;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"$(DERIVED_FILE_DIR)/libutm_flclash.a",
+					"-lc++",
+					"$(SDKROOT)/usr/lib/libiconv.tbd",
+					"-Wl,-framework,SystemConfiguration",
+					"-Wl,-framework,Security",
+				);
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",

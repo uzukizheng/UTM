@@ -18,7 +18,6 @@ usage () {
     exit 1
 }
 
-PRODUCT_BUNDLE_PREFIX="com.utmapp"
 TEAM_IDENTIFIER=
 ARCH=arm64
 OUTPUT=$PWD
@@ -109,6 +108,8 @@ if [ "$SDK" == "iphoneos" ]; then
 fi
 find "$BUILT_PATH" -type d -path '*/Frameworks/*.framework' -exec codesign --force --sign - --timestamp=none \{\} \;
 if [ "$SDK" == "macosx" ]; then
+    APP_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$BUILT_PATH/Contents/Info.plist")
+    PRODUCT_BUNDLE_PREFIX="${APP_ID%.UTM}"
     # always build with vm entitlements, package_mac.sh can strip it later
     # this way we can import into Xcode and re-sign from there
     UTM_ENTITLEMENTS="/tmp/utm.$$.entitlements"
