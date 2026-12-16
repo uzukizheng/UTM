@@ -3304,3 +3304,24 @@ VMWizardOSMacView */
 "Select a readable FlClash YAML profile in Network settings." = "请在网络设置中选择可读取的 FlClash YAML 配置文件。";
 "FlClash could not load this profile. Check the YAML, rule mode, rules and proxy names." = "FlClash 无法加载配置。请检查 YAML 格式、规则模式、分流规则和代理名称。";
 "The FlClash network could not start. No other network was connected." = "FlClash 网络无法启动，虚拟机未接入其他网络。";
+
+/* Per-VM FlClash proxy groups */
+"FlClash Nodes" = "FlClash 节点";
+"Choose Nodes…" = "选择节点…";
+"Profile defaults" = "沿用配置文件的默认选择";
+"Proxy Groups" = "代理组";
+"Search nodes" = "搜索节点名称或协议";
+"No matching nodes" = "没有匹配的节点";
+"Reset Selections" = "恢复默认选择";
+"Test latency through this node" = "测试此节点的延迟";
+"Disconnect this group’s old connections when switching" = "切换时断开该组的旧连接";
+"By default, only new connections use the new node." = "默认仅新连接使用新节点。";
+"No visible proxy groups in this profile." = "配置中没有可见的代理组。";
+"Add a select group to the YAML and reference it in your rules." = "请在 YAML 中添加 select 代理组，并在分流规则中引用它。";
+"A saved node is missing. Choose a replacement or reset your selections." = "已保存的节点已失效，请重新选择或恢复默认选择。";
+"This group balances traffic automatically." = "此组自动分配流量，无法手动指定节点。";
+"Automatic selection is active. Pick a node to pin it." = "当前为自动选择，点击节点可固定使用。";
+"Provider nodes are available in the running virtual machine." = "订阅节点加载后，可在虚拟机运行窗口中选择。";
+"A saved FlClash node is unavailable. Review the selection in Network settings." = "已保存的 FlClash 节点不可用，请在网络设置中重新选择。";
+"The node is no longer available. Refresh the list and try again." = "节点已不可用，请刷新列表后重试。";
+"Failed" = "失败";

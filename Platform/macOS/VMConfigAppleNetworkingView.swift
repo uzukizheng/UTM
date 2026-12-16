@@ -22,7 +22,9 @@ struct VMConfigAppleNetworkingView: View {
     @Binding var config: UTMAppleConfigurationNetwork
     @EnvironmentObject private var data: UTMData
     @State private var newMacAddress: String?
+    var vmName: String = ""
     @State private var isChoosingProfile = false
+    @State private var isChoosingNodes = false
     
     var body: some View {
         Form {
@@ -62,9 +64,28 @@ struct VMConfigAppleNetworkingView: View {
                     .fileImporter(isPresented: $isChoosingProfile, allowedContentTypes: [.yaml]) { result in
                         do {
                             let url = try result.get()
-                            config.flClashProfileURL = try UTMRegistryEntry.File(url: url, isReadOnly: true).url
+                            config.setFlClashProfile(try UTMRegistryEntry.File(url: url, isReadOnly: true).url)
                         } catch {
                             data.showErrorAlert(message: error.localizedDescription)
+                        }
+                    }
+                    if config.flClashProfileURL != nil {
+                        HStack {
+                            if config.flClashSelections.isEmpty {
+                                Text("Profile defaults").foregroundColor(.secondary)
+                            } else {
+                                let summary = config.flClashSelections.keys.sorted().compactMap { group in
+                                    config.flClashSelections[group].map { "\(group) → \($0)" }
+                                }.joined(separator: "  ·  ")
+                                Text(verbatim: summary).lineLimit(1).help(summary)
+                            }
+                            Spacer()
+                            Button("Choose Nodes…") { isChoosingNodes = true }
+                        }
+                        .sheet(isPresented: $isChoosingNodes) {
+                            VMFlClashNodesView(source: .settings($config), vmName: vmName) {
+                                isChoosingNodes = false
+                            }
                         }
                     }
                 }

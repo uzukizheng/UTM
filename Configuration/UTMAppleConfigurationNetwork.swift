@@ -54,6 +54,14 @@ struct UTMAppleConfigurationNetwork: Codable, Identifiable {
     
     /// Resolved from the host registry, never exported in the VM package.
     var flClashProfileURL: URL?
+    var flClashSelections: [String: String] = [:]
+
+    mutating func setFlClashProfile(_ url: URL) {
+        if flClashProfileURL != url {
+            flClashSelections.removeAll()
+        }
+        flClashProfileURL = url
+    }
 
     static func flClashAdapter(in networks: [Self]) throws -> Self? {
         guard let adapter = networks.first(where: { $0.mode == .flClash }) else {

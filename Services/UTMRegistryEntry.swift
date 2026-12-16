@@ -44,6 +44,8 @@ import Combine
     @Published private var _macRecoveryIpsw: File?
 
     @Published private var _flClashProfile: File?
+
+    @Published private var _flClashSelections: [String: String] = [:]
     
     @Published private var _connectedUsbDevices: [USBDevice]
     
@@ -60,6 +62,7 @@ import Combine
         case hasMigratedConfig = "MigratedConfig"
         case macRecoveryIpsw = "MacRecoveryIpsw"
         case flClashProfile = "FlClashProfile"
+        case flClashSelections = "FlClashSelections"
         case connectedUsbDevices = "ConnectedUsbDevices"
     }
     
@@ -105,6 +108,7 @@ import Combine
         _macRecoveryIpsw = try container.decodeIfPresent(File.self, forKey: .macRecoveryIpsw)
         if let file = try container.decodeIfPresent(File.self, forKey: .flClashProfile), file.isValid {
             _flClashProfile = file
+            _flClashSelections = try container.decodeIfPresent([String: String].self, forKey: .flClashSelections) ?? [:]
         }
         _connectedUsbDevices = try container.decodeIfPresent([USBDevice].self, forKey: .connectedUsbDevices) ?? []
     }
@@ -125,6 +129,9 @@ import Combine
         }
         try container.encodeIfPresent(_macRecoveryIpsw, forKey: .macRecoveryIpsw)
         try container.encodeIfPresent(_flClashProfile, forKey: .flClashProfile)
+        if _flClashProfile != nil && !_flClashSelections.isEmpty {
+            try container.encode(_flClashSelections, forKey: .flClashSelections)
+        }
         if !_connectedUsbDevices.isEmpty {
             try container.encode(_connectedUsbDevices, forKey: .connectedUsbDevices)
         }
@@ -243,6 +250,11 @@ extension UTMRegistryEntry: UTMRegistryEntryDecodable {}
         }
     }
     
+    var flClashSelections: [String: String] {
+        get { _flClashSelections }
+        set { _flClashSelections = newValue }
+    }
+
     var flClashProfile: File? {
         get { _flClashProfile }
         set { _flClashProfile = newValue }
@@ -308,6 +320,7 @@ extension UTMRegistryEntry: UTMRegistryEntryDecodable {}
         externalDrives = other.externalDrives
         sharedDirectories = other.sharedDirectories
         flClashProfile = other.flClashProfile
+        flClashSelections = other.flClashSelections
         windowSettings = other.windowSettings
         terminalSettings = other.terminalSettings
         resolutionSettings = other.resolutionSettings

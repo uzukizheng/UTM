@@ -112,6 +112,7 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
     /// This variable MUST be synchronized by `vmQueue`
     private(set) var apple: VZVirtualMachine?
     private var flClashNetwork: UTMFlClashNetwork?
+    @MainActor private var isChoosingFlClashNode = false
     
     private(set) var installProgress: Progress?
     
@@ -1644,17 +1645,61 @@ extension UTMAppleVirtualMachineError: LocalizedError {
     }
 }
 
+// MARK: - FlClash
+
+@MainActor extension UTMAppleVirtualMachine {
+    private func activeFlClashNetwork() async throws -> UTMFlClashNetwork {
+        let network = await withCheckedContinuation { continuation in
+            vmQueue.async { [self] in
+                continuation.resume(returning: flClashNetwork)
+            }
+        }
+        guard state == .started, let network = network else { throw UTMFlClashError.unavailable }
+        return network
+    }
+
+    func flClashGroups() async throws -> [UTMFlClashGroup] {
+        try await activeFlClashNetwork().groups()
+    }
+
+    func flClashDelay(group: String, node: String) async throws -> Int {
+        try await activeFlClashNetwork().delay(group: group, node: node)
+    }
+
+    func selectFlClashNode(group: String, node: String, reconnect: Bool) async throws -> [UTMFlClashGroup] {
+        guard !isChoosingFlClashNode else { throw UTMFlClashError.unavailable }
+        isChoosingFlClashNode = true
+        defer { isChoosingFlClashNode = false }
+        let network = try await activeFlClashNetwork()
+        let groups = try await network.select(group: group, node: node, reconnect: reconnect)
+        // A stopped session must never overwrite a new VM session's selection.
+        guard try await activeFlClashNetwork() === network,
+              let index = config.networks.firstIndex(where: { $0.mode == .flClash }),
+              let result = groups.first(where: { $0.name == group }) else {
+            throw UTMFlClashError.unavailable
+        }
+        let accepted = result.isAutomatic ? result.fixed : result.current
+        guard node.isEmpty || accepted == node else { throw UTMFlClashError.rejectedSelection }
+        let saved = node.isEmpty ? nil : node
+        config.networks[index].flClashSelections[group] = saved
+        registryEntry.flClashSelections[group] = saved
+        return groups
+    }
+}
+
 // MARK: - Registry access
 extension UTMAppleVirtualMachine {
     @MainActor func updateRegistryFromConfig() async throws {
         // save a copy to not collide with updateConfigFromRegistry()
         let configShares = config.sharedDirectories
         let configDrives = config.drives
-        let profile = try config.networks.first(where: { $0.mode == .flClash })?.flClashProfileURL.map {
+        let network = config.networks.first(where: { $0.mode == .flClash })
+        let profile = try network?.flClashProfileURL.map {
             try UTMRegistryEntry.File(url: $0, isReadOnly: true)
         }
         try await updateRegistryBasics()
         registryEntry.flClashProfile = profile
+        registryEntry.flClashSelections = network?.flClashSelections ?? [:]
         registryEntry.sharedDirectories.removeAll(keepingCapacity: true)
         for sharedDirectory in configShares {
             if let url = sharedDirectory.directoryURL {
@@ -1703,6 +1748,7 @@ extension UTMAppleVirtualMachine {
         }
         for index in config.networks.indices where config.networks[index].mode == .flClash {
             config.networks[index].flClashProfileURL = registryEntry.flClashProfile?.url
+            config.networks[index].flClashSelections = registryEntry.flClashSelections
         }
         if let file = registryEntry.macRecoveryIpsw {
             config.system.boot.macRecoveryIpswURL = file.url

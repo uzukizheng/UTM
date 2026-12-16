@@ -273,10 +273,27 @@ class VMDisplayWindowController: NSWindowController, UTMVirtualMachineDelegate {
     }
 
     private func setupToolbarIcons() {
-        // cable.connector ships in SF Symbols 3, so the USB toolbar item
-        // visually matches the surrounding system symbols.
-        usbToolbarItem.image = NSImage(systemSymbolName: "cable.connector",
-                                       accessibilityDescription: usbToolbarItem.label)
+        // FlClash VMs cannot attach host USB devices. Reuse that toolbar slot.
+        if let apple = self as? VMDisplayAppleWindowController, apple.appleConfig.usesFlClash {
+            let title = NSLocalizedString("FlClash Nodes", comment: "VMDisplayWindowController")
+            usbToolbarItem.label = title
+            usbToolbarItem.paletteLabel = title
+            usbToolbarItem.toolTip = title
+            let image = NSImage(systemSymbolName: "network", accessibilityDescription: title)
+            usbToolbarItem.image = image
+            usbToolbarItem.target = apple
+            usbToolbarItem.action = #selector(VMDisplayAppleWindowController.showFlClashNodes)
+            if let button = usbToolbarItem.view as? NSButton {
+                button.target = apple
+                button.action = usbToolbarItem.action
+                button.image = image
+                button.toolTip = title
+                button.setAccessibilityLabel(title)
+            }
+        } else {
+            usbToolbarItem.image = NSImage(systemSymbolName: "cable.connector",
+                                           accessibilityDescription: usbToolbarItem.label)
+        }
         // segments have no label for VoiceOver to read, only their image
         let stopDescription = NSLocalizedString("Stop", comment: "VMDisplayWindowController")
         powerSegmentedControl.setImage(NSImage(systemSymbolName: "power", accessibilityDescription: stopDescription),
@@ -632,8 +649,14 @@ extension VMDisplayWindowController {
         keyboardShortcutMenuItem.title = NSLocalizedString("Send Key", comment: "VMDisplayWindowController")
         menu.addItem(keyboardShortcutMenuItem)
         menu.addItem(.separator())
-        usbMenuItem = LazyMenuItem { [weak self] in self?.updateUsbMenu($0) }
-        usbMenuItem.title = NSLocalizedString("USB Devices", comment: "VMDisplayWindowController")
+        if let apple = self as? VMDisplayAppleWindowController, apple.appleConfig.usesFlClash {
+            usbMenuItem = NSMenuItem(title: NSLocalizedString("FlClash Nodes", comment: "VMDisplayWindowController"),
+                                     action: #selector(VMDisplayAppleWindowController.showFlClashNodes), keyEquivalent: "")
+            usbMenuItem.target = apple
+        } else {
+            usbMenuItem = LazyMenuItem { [weak self] in self?.updateUsbMenu($0) }
+            usbMenuItem.title = NSLocalizedString("USB Devices", comment: "VMDisplayWindowController")
+        }
         menu.addItem(usbMenuItem)
         drivesMenuItem = LazyMenuItem { [weak self] in self?.updateDrivesMenu($0) }
         drivesMenuItem.title = NSLocalizedString("Drives", comment: "VMDisplayWindowController")

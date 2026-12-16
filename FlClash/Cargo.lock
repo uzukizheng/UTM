@@ -5341,6 +5341,7 @@ dependencies = [
  "concord-netstack",
  "concord-platform",
  "concord-tun",
+ "serde_json",
  "socket2",
  "tempfile",
  "tokio",

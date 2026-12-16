@@ -24,11 +24,13 @@ final class UTMFlClashTests: XCTestCase {
     }
 
     func testProfileStaysOutOfExportedConfiguration() throws {
-        let network = adapter(URL(fileURLWithPath: "/private/profile.yaml"))
+        var network = adapter(URL(fileURLWithPath: "/private/profile.yaml"))
+        network.flClashSelections = ["Region": "Tokyo"]
         let data = try PropertyListEncoder().encode(network)
         let restored = try PropertyListDecoder().decode(UTMAppleConfigurationNetwork.self, from: data)
         XCTAssertEqual(restored.mode, .flClash)
         XCTAssertNil(restored.flClashProfileURL)
+        XCTAssertTrue(restored.flClashSelections.isEmpty)
         XCTAssertThrowsError(try UTMAppleConfigurationNetwork.flClashAdapter(in: [restored]))
     }
 
@@ -77,6 +79,7 @@ final class UTMFlClashTests: XCTestCase {
         config.information.name = "test"
         config.system.boot = try UTMAppleConfigurationBoot(for: .linux)
         config.networks = [adapter(profile)]
+        config.networks[0].flClashSelections = ["Region": "Tokyo"]
         let vm = try UTMAppleVirtualMachine(packageUrl: package, configuration: config)
         defer {
             UTMRegistry.shared.remove(entry: vm.registryEntry)
@@ -87,13 +90,70 @@ final class UTMFlClashTests: XCTestCase {
         XCTAssertFalse(vm.hasUsbRedirection)
         XCTAssertTrue(vm.registryEntry.flClashProfile?.isReadOnly == true)
         XCTAssertEqual(vm.config.networks.first?.flClashProfileURL?.lastPathComponent, "test.yaml")
+        XCTAssertEqual(vm.config.networks.first?.flClashSelections, ["Region": "Tokyo"])
+        XCTAssertEqual(vm.registryEntry.flClashSelections, ["Region": "Tokyo"])
         vm.config.networks.append(.init())
         XCTAssertThrowsError(try vm.config.appleVZConfiguration(forValidation: true))
         vm.config.networks = [.init()]
         try await vm.save()
         XCTAssertNil(vm.registryEntry.flClashProfile)
+        XCTAssertTrue(vm.registryEntry.flClashSelections.isEmpty)
         if #available(macOS 27, *) {
             XCTAssertTrue(vm.hasUsbRedirection)
+        }
+    }
+
+    func testPreviewAndLiveSwitchArePerVM() async throws {
+        let yaml = """
+        proxies:
+          - {name: Tokyo, type: socks5, server: 127.0.0.1, port: 18081}
+          - {name: 雅加达, type: socks5, server: 127.0.0.1, port: 18082}
+        proxy-groups:
+          - {name: Region, type: select, proxies: [Tokyo, 雅加达, DIRECT]}
+          - {name: Media, type: select, proxies: [Region, REJECT]}
+        rules:
+          - MATCH,Region
+        """
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".yaml")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(yaml.utf8).write(to: url)
+        let groups = try await UTMFlClashNetwork.preview(url)
+        XCTAssertEqual(groups.map(\.name), ["Region", "Media"])
+        XCTAssertEqual(groups.first?.nodes.map(\.name), ["Tokyo", "雅加达", "DIRECT"])
+        var a = adapter(url)
+        a.flClashSelections["Region"] = "雅加达"
+        let first = try await UTMFlClashNetwork.start(for: [a])
+        let second = try await UTMFlClashNetwork.start(for: [adapter(url)])
+        let before = try await first?.groups()
+        XCTAssertEqual(before?.first?.current, "雅加达")
+        let updated = try await first?.select(group: "Region", node: "DIRECT", reconnect: false)
+        XCTAssertEqual(updated?.first?.current, "DIRECT")
+        let other = try await second?.groups()
+        XCTAssertEqual(other?.first?.current, "Tokyo")
+        do {
+            _ = try await first?.select(group: "Region", node: "invalid", reconnect: true)
+            XCTFail("Invalid selection should fail")
+        } catch let error as UTMFlClashError {
+            XCTAssertEqual(error, .rejectedSelection)
+        }
+        let after = try await first?.groups()
+        XCTAssertEqual(after?.first?.current, "DIRECT")
+        XCTAssertEqual(try Data(contentsOf: url), Data(yaml.utf8))
+        a.setFlClashProfile(url.appendingPathExtension("other"))
+        XCTAssertTrue(a.flClashSelections.isEmpty)
+    }
+
+    func testMissingSavedNodeCannotSilentlySelectDirect() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".yaml")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("proxy-groups:\n  - {name: Region, type: select, proxies: [DIRECT]}\nrules:\n  - MATCH,Region".utf8).write(to: url)
+        var network = adapter(url)
+        network.flClashSelections = ["Region": "removed"]
+        do {
+            _ = try await UTMFlClashNetwork.start(for: [network])
+            XCTFail("Do not fall back to the first group member")
+        } catch let error as UTMFlClashError {
+            XCTAssertEqual(error, .staleSelection)
         }
     }
 }

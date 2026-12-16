@@ -19,7 +19,7 @@ impl Drop for Guest {
 
 impl Guest {
     fn new(yaml: &str) -> Self {
-        let (handle, guest) = start(yaml.as_bytes().to_vec(), MAC).unwrap();
+        let (handle, guest) = start(yaml.as_bytes().to_vec(), MAC, Default::default()).unwrap();
         guest.set_read_timeout(Some(WAIT)).unwrap();
         Self(handle, guest)
     }
@@ -80,12 +80,21 @@ impl Guest {
 
     fn connect(&self, dst: SocketAddr) {
         self.tcp(dst, 100, 0, FLAG_SYN, &[]);
-        let reply = self.receive();
-        let ip = parse_ip(&reply[14..]).unwrap();
-        let tcp = parse_tcp(ip.l4).unwrap();
-        assert!(tcp.has(FLAG_SYN) && tcp.has(FLAG_ACK));
-        assert_eq!(tcp.ack, 101);
-        self.tcp(dst, 101, tcp.seq.wrapping_add(1), FLAG_ACK, b"hello");
+        // Another flow on the same NIC can still deliver ACKs during a node switch.
+        let deadline = Instant::now() + WAIT;
+        loop {
+            assert!(Instant::now() < deadline);
+            let reply = self.receive();
+            let ip = parse_ip(&reply[14..]).unwrap();
+            let tcp = parse_tcp(ip.l4).unwrap();
+            if tcp.src_port != dst.port() {
+                continue;
+            }
+            assert!(tcp.has(FLAG_SYN) && tcp.has(FLAG_ACK));
+            assert_eq!(tcp.ack, 101);
+            self.tcp(dst, 101, tcp.seq.wrapping_add(1), FLAG_ACK, b"hello");
+            return;
+        }
     }
 }
 
@@ -100,7 +109,7 @@ fn rejects_missing_rules_direct_mode_and_bad_nodes() {
         "rules:\n  - NOT-A-RULE,foo,DIRECT",
     ] {
         assert_eq!(
-            start(bytes.as_bytes().to_vec(), MAC).err(),
+            start(bytes.as_bytes().to_vec(), MAC, Default::default()).err(),
             Some(INVALID_PROFILE)
         );
     }
@@ -271,7 +280,7 @@ fn host_listeners_and_tun_are_disabled() {
     assert_eq!(parsed.tun["enable"], false);
     assert_eq!(parsed.general["mixed-port"], 0);
     assert_eq!(parsed.general["external-controller"], "");
-    let (session, guest) = start(yaml.into_bytes(), MAC).unwrap();
+    let (session, guest) = start(yaml.into_bytes(), MAC, Default::default()).unwrap();
     let _tcp = TcpListener::bind(("127.0.0.1", port)).unwrap();
     let _udp = UdpSocket::bind(("127.0.0.1", port)).unwrap();
     session.stop.cancel();
@@ -308,4 +317,163 @@ fn udp_via_socks_relay() {
     let response = parse_udp(&ip).unwrap();
     assert_eq!(response.src_port, 443);
     assert_eq!(response.payload, b"payload");
+}
+
+const GROUPS: &str = r#"
+proxies:
+  - {name: Tokyo, type: socks5, server: 127.0.0.1, port: 1, password: TOP_SECRET}
+  - {name: Jakarta, type: socks5, server: 127.0.0.1, port: 2}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [Tokyo, Jakarta, DIRECT]}
+  - {name: Video, type: select, proxies: [PROXY, REJECT]}
+  - {name: Hidden, type: select, proxies: [DIRECT], hidden: true}
+rules:
+  - MATCH,PROXY
+"#;
+
+#[test]
+fn offline_groups_match_live_and_are_redacted() {
+    let groups = nodes::preview(GROUPS.as_bytes()).unwrap();
+    let guest = Guest::new(GROUPS);
+    let live = guest.0.request(nodes::Request::List).unwrap();
+    for view in [groups, live] {
+        assert!(!view.to_string().contains("TOP_SECRET"));
+        assert!(!view.to_string().contains("127.0.0.1"));
+        assert_eq!(view.as_array().unwrap().len(), 2);
+        assert_eq!(view[0]["name"], "PROXY");
+        assert_eq!(view[0]["current"], "Tokyo");
+        assert_eq!(view[0]["nodes"][1]["name"], "Jakarta");
+        assert_eq!(view[1]["nodes"][0]["name"], "PROXY");
+    }
+}
+
+#[test]
+fn picks_are_local_to_each_session_and_restore_before_the_first_packet() {
+    let a = Guest::new(GROUPS);
+    let b = Guest::new(GROUPS);
+    let select = |node: &str| {
+        a.0.request(nodes::Request::Select("PROXY".into(), node.into(), true))
+    };
+    assert_eq!(select("Jakarta").unwrap()[0]["current"], "Jakarta");
+    assert_eq!(
+        b.0.request(nodes::Request::List).unwrap()[0]["current"],
+        "Tokyo"
+    );
+    assert!(select("Missing").is_none());
+    assert_eq!(
+        a.0.request(nodes::Request::List).unwrap()[0]["current"],
+        "Jakarta"
+    );
+    assert_eq!(select("DIRECT").unwrap()[0]["current"], "DIRECT");
+    let saved = nodes::Picks::from([("PROXY".into(), "Jakarta".into())]);
+    let (session, _socket) = start(GROUPS.as_bytes().to_vec(), MAC, saved.clone()).unwrap();
+    assert_eq!(
+        session.request(nodes::Request::List).unwrap()[0]["current"],
+        "Jakarta"
+    );
+    session.stop.cancel();
+    session.thread.join().unwrap();
+    let removed = GROUPS.replace("Tokyo, Jakarta, DIRECT", "DIRECT");
+    assert_eq!(start(removed.into_bytes(), MAC, saved).err(), Some(-3));
+}
+
+#[test]
+fn live_switch_moves_new_flows_between_two_local_socks_servers() {
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let yaml = GROUPS
+        .replace(
+            "port: 1,",
+            &format!("port: {},", a.local_addr().unwrap().port()),
+        )
+        .replace(
+            "port: 2}",
+            &format!("port: {}}}", b.local_addr().unwrap().port()),
+        )
+        .replace(", password: TOP_SECRET", "");
+    let guest = Guest::new(&yaml);
+    let send = |port, listener: &TcpListener| {
+        guest.connect(([192, 0, 2, 8], port).into());
+        let mut stream = accept(listener);
+        let mut buf = [0; 3];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [5, 1, 0]);
+        stream
+    };
+    let _first = send(8001, &a);
+    guest
+        .0
+        .request(nodes::Request::Select(
+            "PROXY".into(),
+            "Jakarta".into(),
+            false,
+        ))
+        .unwrap();
+    let _second = send(8002, &b);
+}
+
+#[test]
+fn automatic_groups_can_be_pinned_and_released_but_balancers_cannot() {
+    let yaml = GROUPS
+        .replace(
+            "name: PROXY, type: select",
+            "name: PROXY, type: url-test, url: http://127.0.0.1:1, interval: 300",
+        )
+        .replace(
+            "name: Video, type: select",
+            "name: Video, type: load-balance, url: http://127.0.0.1:1, interval: 300",
+        );
+    let guest = Guest::new(&yaml);
+    let select = |group: &str, node: &str| {
+        guest
+            .0
+            .request(nodes::Request::Select(group.into(), node.into(), false))
+    };
+    assert_eq!(select("PROXY", "Jakarta").unwrap()[0]["fixed"], "Jakarta");
+    assert!(select("PROXY", "").unwrap()[0]["fixed"].is_null());
+    assert!(select("Video", "REJECT").is_none());
+}
+
+#[test]
+fn reconnect_only_closes_existing_connections_of_the_switched_group() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let yaml = GROUPS
+        .replace("port: 1, password: TOP_SECRET", &format!("port: {port}"))
+        .replace("proxies: [PROXY, REJECT]", "proxies: [Tokyo, REJECT]")
+        .replace(
+            "  - MATCH,PROXY",
+            "  - DST-PORT,8002,Video\n  - MATCH,PROXY",
+        );
+    let guest = Guest::new(&yaml);
+    let open = |port| {
+        guest.connect(([192, 0, 2, 8], port).into());
+        let mut stream = accept(&proxy);
+        let mut buf = [0; 10];
+        stream.read_exact(&mut buf[..3]).unwrap();
+        stream.write_all(&[5, 0]).unwrap();
+        stream.read_exact(&mut buf).unwrap();
+        stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        stream.read_exact(&mut buf[..5]).unwrap();
+        stream
+    };
+    let mut affected = open(8001);
+    let mut unrelated = open(8002);
+    guest
+        .0
+        .request(nodes::Request::Select(
+            "PROXY".into(),
+            "Jakarta".into(),
+            true,
+        ))
+        .unwrap();
+    let mut byte = [0];
+    assert_eq!(affected.read(&mut byte).unwrap(), 0);
+    unrelated
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    assert!(matches!(
+        unrelated.read(&mut byte).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
 }

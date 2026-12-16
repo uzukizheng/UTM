@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! An isolated Concord engine and Ethernet endpoint for each Apple VM.
 mod ethernet;
+mod nodes;
 
 use concord_common::{CoreOptions, NullSink};
 use concord_config::RawConfig;
@@ -17,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 const INVALID_PROFILE: i32 = -1;
 const START_FAILED: i32 = -2;
+const STALE_SELECTION: i32 = -3;
 
 fn profile(bytes: &[u8]) -> Result<RawConfig, i32> {
     let mut raw = concord_config::parse_raw(bytes).map_err(|_| INVALID_PROFILE)?;
@@ -72,6 +74,8 @@ async fn serve(
     mac: [u8; 6],
     stop: CancellationToken,
     ready: mpsc::SyncSender<Result<UnixDatagram, i32>>,
+    selected: nodes::Picks,
+    commands: tokio::sync::mpsc::UnboundedReceiver<nodes::Message>,
 ) {
     let Ok(raw) = profile(&bytes) else {
         let _ = ready.send(Err(INVALID_PROFILE));
@@ -93,7 +97,7 @@ async fn serve(
         engine
             .setup(SetupRequest {
                 source: ProfileSource::InMemory(Box::new(raw)),
-                selected: Default::default(),
+                selected: selected.clone(),
                 options: CoreOptions {
                     memory_watchdog: Some(false),
                     ..Default::default()
@@ -101,6 +105,21 @@ async fn serve(
             })
             .await
             .map_err(|_| INVALID_PROFILE)?;
+        // A previously saved choice must never silently turn into the first
+        // node of a rewritten profile (which might be DIRECT).
+        if !selected.is_empty() {
+            let views = engine.proxy_views();
+            for (name, node) in &selected {
+                let valid = views.proxies.iter().any(|(_, view)| {
+                    matches!(view, concord_engine::ProxyView::Group(g) if !g.hidden && g.name.as_ref() == name
+                        && g.all.as_ref().is_some_and(|list| list.iter().any(|item| item.as_ref() == node))
+                        && (g.fixed.as_ref().or(g.now.as_ref()) == Some(node)))
+                });
+                if !valid {
+                    return Err(STALE_SELECTION);
+                }
+            }
+        }
         // Setup installs the tunnel. Do not call start_listeners, which would also
         // enable the host's network services and OS TUN.
         let tunnel = engine.packet_tunnel();
@@ -130,7 +149,10 @@ async fn serve(
     match tokio::time::timeout(Duration::from_secs(45), configure).await {
         Ok(Ok((guest, run))) => {
             if ready.send(Ok(guest)).is_ok() {
-                let _ = run.await;
+                tokio::select! {
+                    _ = run => {}
+                    _ = nodes::control(&engine, commands) => {}
+                }
             }
         }
         Ok(Err(code)) => {
@@ -144,11 +166,17 @@ async fn serve(
 }
 
 pub struct Session {
+    commands: tokio::sync::mpsc::UnboundedSender<nodes::Message>,
     stop: CancellationToken,
     thread: std::thread::JoinHandle<()>,
 }
 
-fn start(bytes: Vec<u8>, mac: [u8; 6]) -> Result<(Session, UnixDatagram), i32> {
+fn start(
+    bytes: Vec<u8>,
+    mac: [u8; 6],
+    selected: nodes::Picks,
+) -> Result<(Session, UnixDatagram), i32> {
+    let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
     let stop = CancellationToken::new();
     let token = stop.clone();
     let (send, receive) = mpsc::sync_channel(1);
@@ -160,22 +188,30 @@ fn start(bytes: Vec<u8>, mac: [u8; 6]) -> Result<(Session, UnixDatagram), i32> {
                 .enable_all()
                 .build()
             {
-                runtime.block_on(serve(bytes, mac, token, send));
+                runtime.block_on(serve(bytes, mac, token, send, selected, receiver));
                 runtime.shutdown_timeout(Duration::from_secs(2));
             }
         })
         .map_err(|_| START_FAILED)?;
     let socket = receive.recv().map_err(|_| START_FAILED)??;
-    Ok((Session { stop, thread }, socket))
+    Ok((
+        Session {
+            commands,
+            stop,
+            thread,
+        },
+        socket,
+    ))
 }
 
 /// # Safety
-/// The caller supplies a readable profile, six MAC bytes and a writable session slot.
+/// Supply a readable profile, six MAC bytes, optional NUL-terminated JSON picks and a writable session slot.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn utm_flclash_start(
     bytes: *const u8,
     size: usize,
     mac: *const u8,
+    selected: *const std::ffi::c_char,
     session: *mut *mut Session,
 ) -> i32 {
     if bytes.is_null() || size == 0 || mac.is_null() || session.is_null() {
@@ -189,7 +225,14 @@ pub unsafe extern "C" fn utm_flclash_start(
                 *mac.cast::<[u8; 6]>(),
             )
         };
-        start(bytes, mac)
+        let picks = if selected.is_null() {
+            nodes::Picks::new()
+        } else {
+            // SAFETY: selected is a JSON C string borrowed from Swift for this call.
+            let data = unsafe { std::ffi::CStr::from_ptr(selected) };
+            serde_json::from_slice(data.to_bytes()).map_err(|_| INVALID_PROFILE)?
+        };
+        start(bytes, mac, picks)
     })
     .unwrap_or(Err(START_FAILED))
     .map_or_else(
