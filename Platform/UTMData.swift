@@ -1403,6 +1403,7 @@ struct UTMCapabilities: OptionSet, Codable {
 
     /// If set, a display's keys can be sent several at once (`SendDisplayKeys`), as a UTM Server on a Mac does.
     static let hasDisplayKeySequences = Self(rawValue: 1 << 5)
+    static let hasFlClashControls = Self(rawValue: 1 << 6)
 
     static internal(set) var current: Self = {
         var current = Self()
@@ -1419,6 +1420,7 @@ struct UTMCapabilities: OptionSet, Codable {
             current.insert(.hasVmnetEntitlement)
         }
         current.insert(.hasDisplayKeySequences)
+        current.insert(.hasFlClashControls)
         #endif
         #if arch(arm64)
         current.insert(.isAarch64)

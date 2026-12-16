@@ -146,9 +146,25 @@ extension UTMSpiceVirtualMachine {
 extension UTMSpiceVirtualMachine {
     @MainActor func updateRegistryFromConfig() async throws {
         // save a copy to not collide with updateConfigFromRegistry()
+        #if os(macOS)
+        let settings = (self as? UTMQemuVirtualMachine)?.flClashSettings
+        let subscriptionID = UTMFlClashSubscription.identifier(settings?.flClashProfileURL, for: config.information.uuid)
+        let profile = try settings?.flClashProfileURL.flatMap { url -> UTMRegistryEntry.File? in
+            guard subscriptionID == nil else { return nil }
+            guard !UTMFlClashSubscription.isManaged(url) else { throw UTMFlClashError.missingProfile }
+            return try UTMRegistryEntry.File(url: url, isReadOnly: true)
+        }
+        #endif
         let configShare = config.sharing.directoryShareUrl
         let configDrives = config.drives
         try await updateRegistryBasics()
+        #if os(macOS)
+        if self is UTMQemuVirtualMachine {
+            registryEntry.flClashProfile = profile
+            registryEntry.flClashSubscriptionID = subscriptionID
+            registryEntry.flClashSelections = settings?.flClashSelections ?? [:]
+        }
+        #endif
         for drive in configDrives {
             if drive.isExternal, let url = drive.imageURL {
                 try await changeMedium(drive, to: url)
@@ -168,6 +184,13 @@ extension UTMSpiceVirtualMachine {
     }
 
     @MainActor func updateConfigFromRegistry() {
+        #if os(macOS)
+        if let vm = self as? UTMQemuVirtualMachine, config.usesFlClash {
+            let sub = registryEntry.flClashSubscriptionID.map { UTMFlClashSubscription.file($0, for: config.information.uuid) }
+            vm.flClashSettings = .init(flClashProfileURL: sub ?? registryEntry.flClashProfile?.url,
+                                       flClashSelections: registryEntry.flClashSelections)
+        }
+        #endif
         config.sharing.directoryShareUrl = sharedDirectoryURL
         for i in config.drives.indices {
             let id = config.drives[i].id

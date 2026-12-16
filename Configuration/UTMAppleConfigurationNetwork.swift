@@ -53,14 +53,18 @@ struct UTMAppleConfigurationNetwork: Codable, Identifiable {
     var mode: NetworkMode = .shared
     
     /// Resolved from the host registry, never exported in the VM package.
-    var flClashProfileURL: URL?
-    var flClashSelections: [String: String] = [:]
+    var flClashSettings = UTMFlClashSettings()
+    var flClashProfileURL: URL? {
+        get { flClashSettings.flClashProfileURL }
+        set { flClashSettings.flClashProfileURL = newValue }
+    }
+    var flClashSelections: [String: String] {
+        get { flClashSettings.flClashSelections }
+        set { flClashSettings.flClashSelections = newValue }
+    }
 
     mutating func setFlClashProfile(_ url: URL) {
-        if flClashProfileURL != url {
-            flClashSelections.removeAll()
-        }
-        flClashProfileURL = url
+        flClashSettings.setFlClashProfile(url)
     }
 
     static func flClashAdapter(in networks: [Self]) throws -> Self? {

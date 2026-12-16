@@ -186,6 +186,7 @@ extension UTMScriptingConfigImpl {
     
     private func qemuNetworkMode(from mode: QEMUNetworkMode) -> UTMScriptingQemuNetworkMode {
         switch mode {
+        case .flClash: return .flclash
         case .emulated: return .emulated
         case .shared: return .shared
         case .host: return .host
@@ -592,6 +593,7 @@ extension UTMScriptingConfigImpl {
             return Optional.none
         }
         switch parsed {
+        case .flclash: return .flClash
         case .emulated: return .emulated
         case .shared: return .shared
         case .host: return .host

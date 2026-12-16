@@ -60,7 +60,7 @@ class VMDisplayQemuWindowController: VMDisplayWindowController {
         }
         setControl(.drives, isEnabled: vmQemuConfig.drives.count > 0)
         setControl(.sharedFolder, isEnabled: vmQemuConfig.sharing.directoryShareMode == .webdav) // virtfs cannot dynamically change
-        setControl(.usb, isEnabled: qemuVM.hasUsbRedirection)
+        setControl(.usb, isEnabled: vmQemuConfig.usesFlClash || qemuVM.hasUsbRedirection)
         window!.title = defaultTitle
         window!.subtitle = defaultSubtitle
         super.enterLive()
@@ -280,6 +280,7 @@ extension VMDisplayQemuWindowController: UTMSpiceIODelegate {
     }
     
     func spiceDidChangeUsbManager(_ usbManager: CSUSBManager?) {
+        guard !vmQemuConfig.usesFlClash else { return }
         if usbManager != vmUsbManager {
             connectedUsbDevices.removeAll()
             allUsbDevices.removeAll()

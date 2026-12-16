@@ -203,6 +203,15 @@ import Virtualization // for getting network interfaces
         return list
     }
 
+    #if os(macOS)
+    // Let direct-boot Linux guests supply a command line without allowing a
+    // second network backend, a monitor, or a file of extra QEMU options.
+    var allowsFlClashArguments: Bool {
+        let args = parsedUserArguments
+        return args.isEmpty || (args.count == 2 && args.first == "-append")
+    }
+    #endif
+
     @QEMUArgumentBuilder private var userArguments: [QEMUArgument] {
         for arg in parsedUserArguments {
             f(arg)
@@ -1121,7 +1130,11 @@ import Virtualization // for getting network interfaces
             f("usb-kbd,bus=usb-bus.0")
         }
         #if WITH_USB
+        #if os(macOS)
+        let maxDevices = usesFlClash ? 0 : input.maximumUsbShare
+        #else
         let maxDevices = input.maximumUsbShare
+        #endif
         let buses = (maxDevices + 2) / 3
         if input.usbBusSupport == .usb3_0 {
             var controller = "qemu-xhci"
@@ -1231,7 +1244,13 @@ import Virtualization // for getting network interfaces
             f("-netdev")
             let useVMnet = networks[i].isVmnet
             #if os(macOS)
-            if networks[i].mode == .shared {
+            if networks[i].mode == .flClash {
+                // The XPC helper gives this process its private datagram socket as stdin.
+                "dgram"
+                "id=net\(i)"
+                "local.type=fd"
+                "local.str=0"
+            } else if networks[i].mode == .shared {
                 "vmnet-shared"
                 "id=net\(i)"
             } else if networks[i].mode == .bridged {
@@ -1252,7 +1271,7 @@ import Virtualization // for getting network interfaces
             "user"
             "id=net\(i)"
             #endif
-            if networks[i].isIsolateFromHost {
+            if networks[i].isIsolateFromHost && !networks[i].usesFlClash {
                 if useVMnet {
                     "isolated=on"
                 } else {
@@ -1268,7 +1287,7 @@ import Virtualization // for getting network interfaces
                 if let nat66prefix = networks[i].vlanGuestAddressIPv6 {
                     "nat66-prefix=\(nat66prefix)"
                 }
-            } else {
+            } else if !networks[i].usesFlClash {
                 if let guestAddress = networks[i].vlanGuestAddress {
                     "net=\(guestAddress)"
                 }

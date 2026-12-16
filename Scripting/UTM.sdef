@@ -729,6 +729,7 @@
         </record-type>
         
         <enumeration name="qemu network mode" code="QeNm" description="Mode for networking device.">
+            <enumerator name="flclash" code="FlCl" description="Route through this virtual machine's FlClash profile."/>
             <enumerator name="emulated" code="EmUd" description="Emulate a VLAN."/>
             <enumerator name="shared" code="ShRd" description="NAT based sharing with the host."/>
             <enumerator name="host" code="HoSt" description="NAT based sharing with no WAN routing."/>

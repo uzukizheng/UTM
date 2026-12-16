@@ -85,6 +85,12 @@ final class UTMQemuVirtualMachine: UTMSpiceVirtualMachine {
         }
     }
     
+    #if os(macOS)
+    @MainActor var flClashNetwork: UTMFlClashNetwork?
+    @MainActor var isChangingFlClash = false
+    @MainActor var profileManager: UTMFlClashProfiles?
+    #endif
+
     private(set) var state: UTMVirtualMachineState = .stopped {
         willSet {
             onStateChange?()
@@ -92,6 +98,17 @@ final class UTMQemuVirtualMachine: UTMSpiceVirtualMachine {
         
         didSet {
             delegate?.virtualMachine(self, didTransitionToState: state)
+            #if os(macOS)
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                if self.state == .started && self.flClashNetwork != nil {
+                    self.flClashProfiles.startMonitoring()
+                } else {
+                    self.profileManager?.stopMonitoring()
+                    if self.state == .stopped { self.flClashNetwork = nil }
+                }
+            }
+            #endif
         }
     }
     
@@ -385,12 +402,18 @@ extension UTMQemuVirtualMachine {
             self.swtpm = swtpm
         }
 
+        #if os(macOS)
+        let networkSocket = try await prepareFlClash()
+        #endif
         let allArguments = await config.allArguments
         let arguments = allArguments.map({ $0.string })
         let resources = allArguments.compactMap({ $0.fileUrls }).flatMap({ $0 })
         let remoteBookmarks = await remoteBookmarks
 
         let system = await UTMQemuSystem(arguments: arguments, architecture: config.system.architecture.rawValue)
+        #if os(macOS)
+        system.networkSocket = networkSocket
+        #endif
         system.resources = resources
         system.currentDirectoryUrl = await config.socketURL
         system.remoteBookmarks = remoteBookmarks

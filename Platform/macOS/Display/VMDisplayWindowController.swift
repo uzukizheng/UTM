@@ -15,6 +15,7 @@
 //
 
 import IOKit.pwr_mgt
+import SwiftUI
 
 class VMDisplayWindowController: NSWindowController, UTMVirtualMachineDelegate {
     enum Control {
@@ -274,17 +275,17 @@ class VMDisplayWindowController: NSWindowController, UTMVirtualMachineDelegate {
 
     private func setupToolbarIcons() {
         // FlClash VMs cannot attach host USB devices. Reuse that toolbar slot.
-        if let apple = self as? VMDisplayAppleWindowController, apple.appleConfig.usesFlClash {
+        if flClashVM != nil || remoteFlClashServer != nil {
             let title = NSLocalizedString("FlClash…", comment: "VMDisplayWindowController")
             usbToolbarItem.label = title
             usbToolbarItem.paletteLabel = title
             usbToolbarItem.toolTip = title
             let image = NSImage(systemSymbolName: "network", accessibilityDescription: title)
             usbToolbarItem.image = image
-            usbToolbarItem.target = apple
-            usbToolbarItem.action = #selector(VMDisplayAppleWindowController.showFlClashNodes)
+            usbToolbarItem.target = self
+            usbToolbarItem.action = #selector(VMDisplayWindowController.showFlClashNodes)
             if let button = usbToolbarItem.view as? NSButton {
-                button.target = apple
+                button.target = self
                 button.action = usbToolbarItem.action
                 button.image = image
                 button.toolTip = title
@@ -337,7 +338,40 @@ class VMDisplayWindowController: NSWindowController, UTMVirtualMachineDelegate {
         }
     }
     
+    private weak var flClashSheet: NSWindow?
+
+    private var flClashVM: (any UTMFlClashMachine)? {
+        guard let machine = vm as? any UTMFlClashMachine, machine.flClashSettings != nil else { return nil }
+        return machine
+    }
+
+    var remoteFlClashServer: UTMRemoteClient.Remote? {
+        guard let machine = vm as? any UTMRemoteVirtualMachine,
+              machine.server.capabilities?.contains(.hasFlClashControls) == true else { return nil }
+        return machine.server
+    }
+
+    @objc func showFlClashNodes() {
+        guard let window = window, window.attachedSheet == nil, vm.state == .started else { return }
+        let close = { [weak window] in
+            if let sheet = window?.attachedSheet { window?.endSheet(sheet) }
+        }
+        let controller: NSViewController
+        if let machine = flClashVM {
+            controller = NSHostingController(rootView: VMFlClashNodesView(source: .running(machine), vmName: machine.name, close: close))
+        } else if let server = remoteFlClashServer {
+            controller = NSHostingController(rootView: UTMRemoteFlClash(server: server, id: vm.id, name: vm.name, close: close))
+        } else { return }
+        let sheet = NSWindow(contentViewController: controller)
+        sheet.setContentSize(controller.view.fittingSize)
+        flClashSheet = sheet
+        window.beginSheet(sheet)
+    }
+
     func enterSuspended(isBusy busy: Bool) {
+        if let sheet = flClashSheet, window?.attachedSheet === sheet {
+            window?.endSheet(sheet)
+        }
         overlayView.isHidden = false
         let playDescription = NSLocalizedString("Start", comment: "VMDisplayWindowController")
         let stopped = vm.state == .stopped
@@ -649,10 +683,10 @@ extension VMDisplayWindowController {
         keyboardShortcutMenuItem.title = NSLocalizedString("Send Key", comment: "VMDisplayWindowController")
         menu.addItem(keyboardShortcutMenuItem)
         menu.addItem(.separator())
-        if let apple = self as? VMDisplayAppleWindowController, apple.appleConfig.usesFlClash {
+        if flClashVM != nil || remoteFlClashServer != nil {
             usbMenuItem = NSMenuItem(title: NSLocalizedString("FlClash…", comment: "VMDisplayWindowController"),
-                                     action: #selector(VMDisplayAppleWindowController.showFlClashNodes), keyEquivalent: "")
-            usbMenuItem.target = apple
+                                     action: #selector(VMDisplayWindowController.showFlClashNodes), keyEquivalent: "")
+            usbMenuItem.target = self
         } else {
             usbMenuItem = LazyMenuItem { [weak self] in self?.updateUsbMenu($0) }
             usbMenuItem.title = NSLocalizedString("USB Devices", comment: "VMDisplayWindowController")

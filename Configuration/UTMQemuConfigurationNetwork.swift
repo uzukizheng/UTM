@@ -20,6 +20,9 @@ import Foundation
 struct UTMQemuConfigurationNetwork: Codable, Identifiable {
     /// Operating mode of this adapter
     var mode: QEMUNetworkMode = .emulated
+    #if os(macOS)
+    var flClashSettings = UTMFlClashSettings()
+    #endif
     
     /// Hardware model to emulate.
     var hardware: any QEMUNetworkDevice = QEMUNetworkDevice_x86_64.e1000
@@ -161,10 +164,18 @@ struct UTMQemuConfigurationNetwork: Codable, Identifiable {
 // MARK: - Backend
 
 extension UTMQemuConfigurationNetwork {
+    var usesFlClash: Bool {
+        #if os(macOS)
+        return mode == .flClash
+        #else
+        return false
+        #endif
+    }
+
     /// Shared, host-only and bridged networks use vmnet, which needs an entitlement
     var isVmnet: Bool {
         #if os(macOS)
-        return mode != .emulated
+        return mode != .emulated && mode != .flClash
         #else
         return false
         #endif

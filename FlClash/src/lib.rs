@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! An isolated Concord engine and Ethernet endpoint for each Apple VM.
 mod ethernet;
+mod logs;
 mod management;
+mod monitor;
 mod nodes;
+mod overrides;
 
-use concord_common::{CoreOptions, NullSink};
+use concord_common::CoreOptions;
 use concord_config::RawConfig;
 use concord_engine::{Engine, EngineConfig, ProfileSource, SetupRequest};
 use concord_platform::NativePlatform;
@@ -22,7 +25,16 @@ const START_FAILED: i32 = -2;
 const STALE_SELECTION: i32 = -3;
 
 fn profile(bytes: &[u8]) -> Result<RawConfig, i32> {
-    let mut raw = concord_config::parse_raw(bytes).map_err(|_| INVALID_PROFILE)?;
+    let plain = concord_config::crypt::decrypt_config(bytes, &[]).map_err(|_| INVALID_PROFILE)?;
+    let text = std::str::from_utf8(&plain).map_err(|_| INVALID_PROFILE)?;
+    let doc = concord_config::yaml::parse_document(text.trim_start_matches('\u{feff}'))
+        .map_err(|_| INVALID_PROFILE)?;
+    let ipv6 = doc
+        .root
+        .get("ipv6")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut raw = RawConfig::from_document(doc).map_err(|_| INVALID_PROFILE)?;
     if raw.rules.is_empty()
         || !raw
             .general
@@ -50,8 +62,10 @@ fn profile(bytes: &[u8]) -> Result<RawConfig, i32> {
             .insert(key.into(), defaults.general[key].clone());
     }
     raw.general.insert("find-process-mode".into(), "off".into());
-    raw.general.insert("ipv6".into(), false.into());
-    raw.dns.insert("ipv6".into(), false.into());
+    raw.general.insert("ipv6".into(), ipv6.into());
+    if !ipv6 {
+        raw.dns.insert("ipv6".into(), false.into());
+    }
     raw.dns.insert("listen".into(), "".into());
     raw.tun = defaults.tun;
     raw.mesh.clear();
@@ -105,14 +119,19 @@ async fn serve(
     let Some(path) = home.path().to_str() else {
         return;
     };
+    let monitor = Arc::new(monitor::Monitor::default());
+    monitor.set_level(&raw);
+    let _subscriber = tracing::subscriber::set_default(logs::GuestLog(monitor.clone()));
     let engine = Engine::new(EngineConfig {
         platform: Arc::new(NativePlatform::new()),
         android: false,
-        sink: Arc::new(NullSink),
+        sink: monitor.clone(),
     });
+    let (ipv6, enabled) = tokio::sync::watch::channel(raw.general["ipv6"] == true);
     let configure = async {
         engine.init_async(path, 0).await.map_err(|_| START_FAILED)?;
         install(&engine, raw, selected).await?;
+        engine.set_rule_stats_enabled(true);
         // Setup installs the tunnel. Do not call start_listeners, which would also
         // enable the host's network services and OS TUN.
         let tunnel = engine.packet_tunnel();
@@ -120,9 +139,12 @@ async fn serve(
         options.disable_icmp_forwarding = true;
         options.dns = Some(Arc::new(DnsConfig {
             matcher: DnsMatcher::parse(["any:53"]).map_err(|_| START_FAILED)?,
-            handler: tunnel.live_dns(),
+            handler: Arc::new(monitor::GuestDns {
+                inner: tunnel.live_dns(),
+                monitor: monitor.clone(),
+            }),
         }));
-        let sink = HandlerSink::new(Arc::new(tunnel), "UTM", options.tasks.clone());
+        let sink = HandlerSink::new(Arc::new(tunnel.clone()), "UTM", options.tasks.clone());
         let (guest, host) = UnixDatagram::pair().map_err(|_| START_FAILED)?;
         for socket in [&guest, &host] {
             let socket = SockRef::from(socket);
@@ -133,18 +155,21 @@ async fn serve(
                 .set_recv_buffer_size(256 * 1024)
                 .map_err(|_| START_FAILED)?;
         }
-        let device = Ethernet::new(host, mac).map_err(|_| START_FAILED)?;
+        let device = Ethernet::new(host, mac, tunnel, enabled).map_err(|_| START_FAILED)?;
         Ok((
             guest,
+            device.clone(),
             NetStack::new(options).run(device, Arc::new(sink), stop.clone()),
         ))
     };
     match tokio::time::timeout(Duration::from_secs(45), configure).await {
-        Ok(Ok((guest, run))) => {
+        Ok(Ok((guest, device, run))) => {
             if ready.send(Ok(guest)).is_ok() {
                 tokio::select! {
                     _ = run => {}
-                    _ = nodes::control(&engine, commands) => {}
+                    _ = nodes::control(&engine, commands, &monitor, &ipv6) => {}
+                    _ = device.advertise() => {}
+                    _ = monitor.sample(&engine) => {}
                 }
             }
         }

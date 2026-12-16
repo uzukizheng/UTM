@@ -953,6 +953,8 @@ extension UTMRemoteServer {
                 return try await _pasteDisplayClipboard(parameters: .decode(data)).encode()
             case .copyDisplayClipboard:
                 return try await _copyDisplayClipboard(parameters: .decode(data)).encode()
+            case .flClashControl:
+                return try await _flClash(parameters: .decode(data)).encode()
             case .sendDisplayKeys:
                 return try await _sendDisplayKeys(parameters: .decode(data)).encode()
             }
@@ -1153,6 +1155,14 @@ extension UTMRemoteServer {
             }
             try await wrapped.changeInputTablet(parameters.isTabletMode)
             return .init()
+        }
+
+        @MainActor
+        private func _flClash(parameters: M.FlClashControl.Request) async throws -> M.FlClashControl.Reply {
+            let item = try findVM(withId: parameters.id)
+            guard let machine = item.wrapped as? any UTMFlClashMachine,
+                  machine.state == .started, machine.flClashSettings != nil else { throw ServerError.invalidBackend }
+            return try await machine.flClashControl(parameters.action)
         }
 
         private func _openDisplay(parameters: M.OpenDisplay.Request) async throws -> M.OpenDisplay.Reply {

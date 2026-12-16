@@ -47,7 +47,6 @@ class VMDisplayAppleWindowController: VMDisplayWindowController {
     }
     
     private var isSharePathAlertShownOnce = false
-    private weak var flClashSheet: NSWindow?
     
     // MARK: - User preferences
     
@@ -115,22 +114,7 @@ class VMDisplayAppleWindowController: VMDisplayWindowController {
         }
     }
     
-    @objc func showFlClashNodes() {
-        guard let window = window, window.attachedSheet == nil, appleConfig.usesFlClash, appleVM.state == .started else { return }
-        let view = VMFlClashNodesView(source: .running(appleVM), vmName: appleConfig.information.name) { [weak window] in
-            if let sheet = window?.attachedSheet { window?.endSheet(sheet) }
-        }
-        let controller = NSHostingController(rootView: view)
-        let sheet = NSWindow(contentViewController: controller)
-        sheet.setContentSize(controller.view.fittingSize)
-        flClashSheet = sheet
-        window.beginSheet(sheet)
-    }
-
     override func enterSuspended(isBusy busy: Bool) {
-        if let sheet = flClashSheet, window?.attachedSheet === sheet {
-            window?.endSheet(sheet)
-        }
         super.enterSuspended(isBusy: busy)
     }
     

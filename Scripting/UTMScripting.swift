@@ -127,6 +127,7 @@ import ScriptingBridge
 
 // MARK: UTMScriptingQemuNetworkMode
 @objc public enum UTMScriptingQemuNetworkMode : AEKeyword {
+    case flclash = 0x466c436c /* 'FlCl' */
     case emulated = 0x456d5564 /* 'EmUd' */
     case shared = 0x53685264 /* 'ShRd' */
     case host = 0x486f5374 /* 'HoSt' */

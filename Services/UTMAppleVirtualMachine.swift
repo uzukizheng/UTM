@@ -120,8 +120,8 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
     /// This variable MUST be synchronized by `vmQueue`
     private(set) var apple: VZVirtualMachine?
     private var flClashNetwork: UTMFlClashNetwork?
-    @MainActor private var isChangingFlClash = false
-    @MainActor private var profileManager: UTMFlClashProfiles?
+    @MainActor var isChangingFlClash = false
+    @MainActor var profileManager: UTMFlClashProfiles?
     
     private(set) var installProgress: Progress?
     
@@ -716,7 +716,7 @@ final class UTMAppleVirtualMachine: UTMVirtualMachine {
             let serialPort = UTMSerialPort(portNamed: name, readFileHandle: slaveTtyHandle, writeFileHandle: slaveTtyHandle, terminalFileHandle: terminalTtyHandle)
             config.serials[i].interface = serialPort
         }
-        let flClash = try await UTMFlClashNetwork.start(for: config.networks)
+        let flClash = try await UTMFlClashNetwork.start(for: config.networks, vmID: config.information.uuid)
         if let flClash = flClash {
             flClashProfiles.prepareSession(flClash)
         }
@@ -1659,8 +1659,8 @@ extension UTMAppleVirtualMachineError: LocalizedError {
 
 // MARK: - FlClash
 
-@MainActor extension UTMAppleVirtualMachine {
-    private func activeFlClashNetwork() async throws -> UTMFlClashNetwork {
+extension UTMAppleVirtualMachine: UTMFlClashMachine {
+    @MainActor func activeFlClashNetwork() async throws -> UTMFlClashNetwork {
         let network = await withCheckedContinuation { continuation in
             vmQueue.async { [self] in
                 continuation.resume(returning: flClashNetwork)
@@ -1670,86 +1670,13 @@ extension UTMAppleVirtualMachineError: LocalizedError {
         return network
     }
 
-    var flClashProfiles: UTMFlClashProfiles {
-        if let manager = profileManager, manager.vmID == config.information.uuid { return manager }
-        profileManager?.stopMonitoring()
-        let manager = UTMFlClashProfiles(vmID: config.information.uuid, vm: self)
-        profileManager = manager
-        return manager
-    }
-
-    var currentFlClashProfile: URL? {
-        config.networks.first(where: { $0.mode == .flClash })?.flClashProfileURL
-    }
-
-    func flClashConnections() async throws -> UTMFlClashConnections {
-        try await activeFlClashNetwork().connections()
-    }
-
-    func disconnectFlClash(_ id: UInt64?) async throws {
-        _ = try await activeFlClashNetwork().disconnect(id)
-    }
-
-    func applyFlClashProfile(_ url: URL, data: Data, reset: Bool = false, staged: URL? = nil) async throws {
-        guard !isChangingFlClash else { throw UTMFlClashError.busy }
-        isChangingFlClash = true
-        defer { isChangingFlClash = false }
-        let network = try await activeFlClashNetwork()
-        guard let index = config.networks.firstIndex(where: { $0.mode == .flClash }) else {
-            throw UTMFlClashError.unavailable
-        }
-        let old = config.networks[index]
-        let picks = old.flClashProfileURL == url && !reset ? old.flClashSelections : [:]
-        let subscriptionID = UTMFlClashSubscription.identifier(url, for: config.information.uuid)
-        guard subscriptionID != nil || !UTMFlClashSubscription.isManaged(url) else { throw UTMFlClashError.missingProfile }
-        let local = subscriptionID == nil ? try UTMRegistryEntry.File(url: url, isReadOnly: true) : nil
-        try Task.checkCancellation()
-        try await network.reload(data, selections: picks)
-        if let staged = staged {
-            do {
-                try UTMFlClashSubscription.publish(staged, to: url)
-            } catch {
-                let previous = try await UTMFlClashNetwork.background { try UTMFlClashNetwork.readProfile(url) }
-                try await network.reload(previous, selections: old.flClashSelections)
-                throw UTMFlClashError.storage
+    @MainActor var flClashSettings: UTMFlClashSettings? {
+        get { config.networks.first(where: { $0.mode == .flClash })?.flClashSettings }
+        set {
+            if let index = config.networks.firstIndex(where: { $0.mode == .flClash }), let value = newValue {
+                config.networks[index].flClashSettings = value
             }
         }
-        guard try await activeFlClashNetwork() === network, config.networks.indices.contains(index) else {
-            throw UTMFlClashError.unavailable
-        }
-        config.networks[index].flClashProfileURL = local?.url ?? url
-        config.networks[index].flClashSelections = picks
-        registryEntry.flClashSubscriptionID = subscriptionID
-        registryEntry.flClashProfile = local
-        registryEntry.flClashSelections = picks
-    }
-
-    func flClashGroups() async throws -> [UTMFlClashGroup] {
-        try await activeFlClashNetwork().groups()
-    }
-
-    func flClashDelay(group: String, node: String) async throws -> Int {
-        try await activeFlClashNetwork().delay(group: group, node: node)
-    }
-
-    func selectFlClashNode(group: String, node: String, reconnect: Bool) async throws -> [UTMFlClashGroup] {
-        guard !isChangingFlClash else { throw UTMFlClashError.busy }
-        isChangingFlClash = true
-        defer { isChangingFlClash = false }
-        let network = try await activeFlClashNetwork()
-        let groups = try await network.select(group: group, node: node, reconnect: reconnect)
-        // A stopped session must never overwrite a new VM session's selection.
-        guard try await activeFlClashNetwork() === network,
-              let index = config.networks.firstIndex(where: { $0.mode == .flClash }),
-              let result = groups.first(where: { $0.name == group }) else {
-            throw UTMFlClashError.unavailable
-        }
-        let accepted = result.isAutomatic ? result.fixed : result.current
-        guard node.isEmpty || accepted == node else { throw UTMFlClashError.rejectedSelection }
-        let saved = node.isEmpty ? nil : node
-        config.networks[index].flClashSelections[group] = saved
-        registryEntry.flClashSelections[group] = saved
-        return groups
     }
 }
 

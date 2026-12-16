@@ -6,15 +6,16 @@ import SwiftUI
 @MainActor
 struct VMFlClashNodesView: View {
     enum Source {
-        case settings(Binding<UTMAppleConfigurationNetwork>)
-        case running(UTMAppleVirtualMachine)
+        case settings(Binding<UTMFlClashSettings>, UUID)
+        case running(any UTMFlClashMachine)
     }
 
     let source: Source
     let vmName: String
     let close: () -> Void
 
-    private enum Tab { case nodes, profiles, connections }
+    private enum Tab { case nodes, profiles, connections, monitor }
+    @State private var editingOverrides = false
     @State private var tab: Tab = .nodes
     @State private var groups: [UTMFlClashGroup] = []
     @State private var draft: [String: String] = [:]
@@ -23,6 +24,10 @@ struct VMFlClashNodesView: View {
     @State private var reconnect = false
     @State private var busy = false
     @State private var error: String?
+    private enum Sort { case original, name, delay }
+    @State private var sort = Sort.original
+    @State private var batch: Task<Void, Never>?
+    @State private var probing: Set<String> = []
     @State private var testing: String?
     @State private var delays: [String: [String: Int]] = [:]
 
@@ -66,9 +71,10 @@ struct VMFlClashNodesView: View {
                         Text("Nodes").tag(Tab.nodes)
                         Text("Profiles").tag(Tab.profiles)
                         Text("Connections").tag(Tab.connections)
+                        Text("Monitor").tag(Tab.monitor)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 330)
+                    .frame(width: 416)
                     .disabled(busy || testing != nil)
                 }
                 Spacer()
@@ -87,6 +93,8 @@ struct VMFlClashNodesView: View {
             Divider()
             if case .running(let vm) = source, tab == .connections {
                 VMFlClashConnectionsView(vm: vm)
+            } else if case .running(let vm) = source, tab == .monitor {
+                VMFlClashMonitorView(vm: vm)
             } else if case .running(let vm) = source, tab == .profiles {
                 VMFlClashProfilesView(manager: vm.flClashProfiles, selection: nil)
             } else {
@@ -103,9 +111,18 @@ struct VMFlClashNodesView: View {
                     Spacer()
                     Button("Cancel", action: close).keyboardShortcut(.cancelAction)
                 }
-                if running { Spacer() }
+                if case .running(let vm) = source, let url = vm.currentFlClashProfile {
+                    Spacer()
+                    Button("VM Overrides…") { editingOverrides = true }
+                        .disabled(busy || testing != nil)
+                        .sheet(isPresented: $editingOverrides, onDismiss: {
+                            if tab == .nodes { Task { await refresh() } }
+                        }) {
+                            VMFlClashOverridesView(manager: vm.flClashProfiles, source: url)
+                        }
+                }
                 Button("Done") {
-                    if case .settings(let network) = source {
+                    if case .settings(let network, _) = source {
                         network.wrappedValue.flClashSelections = draft
                     }
                     close()
@@ -117,10 +134,12 @@ struct VMFlClashNodesView: View {
         }
         .frame(width: running ? 738 : 648, height: running ? 520 : 468)
         .background(Color(nsColor: .windowBackgroundColor))
+        .onDisappear { batch?.cancel() }
         .task(id: tab) {
+            batch?.cancel()
             guard tab == .nodes else { return }
             if running { delays.removeAll() }
-            if case .settings(let network) = source {
+            if case .settings(let network, _) = source {
                 draft = network.wrappedValue.flClashSelections
             }
             await refresh()
@@ -205,12 +224,33 @@ struct VMFlClashNodesView: View {
     }
 
     private func choices(_ group: UTMFlClashGroup) -> some View {
-        let filtered = group.nodes.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.kind.localizedCaseInsensitiveContains(query) }
+        var filtered = group.nodes.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.kind.localizedCaseInsensitiveContains(query) }
+        if sort == .name {
+            filtered.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        } else if sort == .delay {
+            let values = delays[group.name] ?? [:]
+            func latency(_ node: UTMFlClashGroup.Node) -> Int {
+                guard let n = values[node.name] else { return Int.max - 1 }
+                return n >= 0 ? n : Int.max
+            }
+            filtered.sort { latency($0) < latency($1) }
+        }
+        let visible = filtered
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(verbatim: group.name).font(.headline).lineLimit(1)
                 Text(verbatim: group.kind).font(.caption).foregroundColor(.secondary)
                 Spacer()
+                Picker("", selection: $sort) {
+                    Text("Original").tag(Sort.original)
+                    Text("Name").tag(Sort.name)
+                    if running { Text("Latency").tag(Sort.delay) }
+                }.labelsHidden().frame(width: 103)
+                if running {
+                    Button(batch == nil ? "Test All" : "Stop") {
+                        if let task = batch { task.cancel() } else { testAll(group, nodes: visible) }
+                    }.disabled(busy || testing != nil || visible.isEmpty)
+                }
                 if group.isAutomatic {
                     Button("Automatic") { choose(group, node: "") }
                         .disabled(isAutomatic(group) || busy || testing != nil)
@@ -234,17 +274,18 @@ struct VMFlClashNodesView: View {
                 Text("Provider nodes are available in the running virtual machine.").font(.caption).foregroundColor(.secondary)
             }
             ScrollView {
-                if filtered.isEmpty {
+                if visible.isEmpty {
                     Text("No matching nodes").foregroundColor(.secondary).padding()
                 }
                 LazyVGrid(columns: [.init(.flexible(), spacing: 10), .init(.flexible())], spacing: 10) {
-                    ForEach(filtered) { node in
+                    ForEach(visible) { node in
                         card(group, node: node)
                     }
                 }
                 .padding(1)
             }
             .id(group.id)
+            .onChange(of: group.id) { _ in batch?.cancel() }
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -272,7 +313,7 @@ struct VMFlClashNodesView: View {
             .help(node.name)
             if running && !["REJECT", "REJECT-DROP", "PASS"].contains(node.name) {
                 Button { test(group, node: node) } label: {
-                    if testing == node.name {
+                    if testing == node.name || probing.contains(node.name) {
                         ProgressView().controlSize(.small)
                     } else if let delay = delays[group.name]?[node.name] {
                         if delay >= 0 {
@@ -287,7 +328,7 @@ struct VMFlClashNodesView: View {
                 .font(.caption)
                 .buttonStyle(.borderless)
                 .help("Test latency through this node")
-                .disabled(busy || testing != nil)
+                .disabled(busy || testing != nil || batch != nil)
             }
         }
         .padding(10)
@@ -303,9 +344,9 @@ struct VMFlClashNodesView: View {
             switch source {
             case .running(let vm):
                 groups = try await vm.flClashGroups()
-            case .settings(let network):
+            case .settings(let network, let id):
                 guard let url = network.wrappedValue.flClashProfileURL else { throw UTMFlClashError.missingProfile }
-                groups = try await UTMFlClashNetwork.preview(url)
+                groups = try await UTMFlClashNetwork.preview(url, vmID: id)
             }
             error = nil
         } catch {
@@ -328,6 +369,31 @@ struct VMFlClashNodesView: View {
                 } catch {
                     self.error = error.localizedDescription
                     if let latest = try? await vm.flClashGroups() { groups = latest }
+                }
+            }
+        }
+    }
+
+    private func testAll(_ group: UTMFlClashGroup, nodes: [UTMFlClashGroup.Node]) {
+        guard case .running(let vm) = source, batch == nil else { return }
+        let names = nodes.map(\.name).filter { !["REJECT", "REJECT-DROP", "PASS"].contains($0) }
+        batch = Task {
+            defer { batch = nil; probing.removeAll() }
+            for start in stride(from: 0, to: names.count, by: 4) {
+                guard !Task.isCancelled else { return }
+                let slice = names[start..<min(start + 4, names.count)]
+                probing = Set(slice)
+                await withTaskGroup(of: (String, Int).self) { jobs in
+                    for name in slice {
+                        jobs.addTask {
+                            let value = try? await vm.flClashDelay(group: group.name, node: name)
+                            return (name, value ?? -1)
+                        }
+                    }
+                    for await (name, value) in jobs where !Task.isCancelled {
+                        delays[group.name, default: [:]][name] = value
+                        probing.remove(name)
+                    }
                 }
             }
         }

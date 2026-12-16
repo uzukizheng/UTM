@@ -191,12 +191,18 @@ enum QEMUUSBBus: String, CaseIterable, QEMUConstant {
 
 enum QEMUNetworkMode: String, CaseIterable, QEMUConstant {
     case emulated = "Emulated"
+    #if os(macOS) || WITH_REMOTE
+    case flClash = "FlClash"
+    #endif
     case shared = "Shared"
     case host = "Host"
     case bridged = "Bridged"
     
     var prettyValue: String {
         switch self {
+        #if os(macOS) || WITH_REMOTE
+        case .flClash: return "FlClash"
+        #endif
         case .emulated: return NSLocalizedString("Emulated VLAN", comment: "UTMQemuConstants")
         case .shared: return NSLocalizedString("Shared Network", comment: "UTMQemuConstants")
         case .host: return NSLocalizedString("Host Only", comment: "UTMQemuConstants")

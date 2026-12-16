@@ -754,6 +754,11 @@ extension UTMRemoteClient {
             try await _restoreSnapshotVirtualMachine(parameters: .init(id: id, name: name))
         }
 
+        func flClash(id: UUID, action: M.FlClashControl.Action) async throws -> M.FlClashControl.Reply {
+            guard capabilities?.contains(.hasFlClashControls) == true else { throw ClientError.versionMismatch }
+            return try await send(M.FlClashControl.self, .init(id: id, action: action))
+        }
+
         func changePointerTypeVirtualMachine(id: UUID, toTabletMode tablet: Bool) async throws {
             try await _changePointerTypeVirtualMachine(parameters: .init(id: id, isTabletMode: tablet))
         }

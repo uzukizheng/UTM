@@ -10,15 +10,21 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
+async-trait = "0.1"
+hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
 concord-common = { path = "concord/crates/common" }
 concord-config = { path = "concord/crates/config" }
 concord-engine = { path = "concord/crates/engine" }
+concord-net = { path = "concord/crates/net" }
+concord-tunnel = { path = "concord/crates/tunnel" }
 concord-netstack = { path = "concord/crates/netstack" }
 socket2 = "0.6"
 serde_json = "1"
+rquickjs = "0.14"
 concord-platform = { path = "concord/crates/platform" }
 concord-tun = { path = "concord/crates/tun" }
 tempfile = "3"
+tracing = "0.1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 

@@ -128,7 +128,7 @@ struct VMQEMUSettingsView: View {
             }
             ForEach($config.networks) { $network in
                 NavigationLink {
-                    VMConfigNetworkView(config: $network, system: $config.system)
+                    VMConfigNetworkView(config: $network, system: $config.system, vmName: config.information.name, vmID: config.information.uuid)
                         .scrollable()
                         .settingsToolbar {
                             ToolbarItem(placement: .destructiveAction) {

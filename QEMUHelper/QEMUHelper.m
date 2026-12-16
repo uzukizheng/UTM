@@ -100,7 +100,7 @@ static const int64_t kProcessTerminateTimeoutSeconds = 1;
     NSLog(@"Cannot find '%@' in existing scoped access.", path);
 }
 
-- (void)startQemu:(NSString *)binName standardOutput:(NSFileHandle *)standardOutput standardError:(NSFileHandle *)standardError libraryBookmark:(NSData *)libBookmark argv:(NSArray<NSString *> *)argv completion:(void(^)(BOOL,NSString *))completion {
+- (void)startQemu:(NSString *)binName networkSocket:(NSFileHandle * _Nullable)networkSocket standardOutput:(NSFileHandle *)standardOutput standardError:(NSFileHandle *)standardError libraryBookmark:(NSData *)libBookmark argv:(NSArray<NSString *> *)argv completion:(void(^)(BOOL,NSString *))completion {
     NSError *err;
     NSURL *libraryPath = [NSURL URLByResolvingBookmarkData:libBookmark
                                                    options:0
@@ -113,10 +113,10 @@ static const int64_t kProcessTerminateTimeoutSeconds = 1;
         return;
     }
     
-    [self startQemuTask:binName standardOutput:standardOutput standardError:standardError libraryPath:libraryPath argv:argv completion:completion];
+    [self startQemuTask:binName networkSocket:networkSocket standardOutput:standardOutput standardError:standardError libraryPath:libraryPath argv:argv completion:completion];
 }
 
-- (void)startQemuTask:(NSString *)binName standardOutput:(NSFileHandle *)standardOutput standardError:(NSFileHandle *)standardError libraryPath:(NSURL *)libraryPath argv:(NSArray<NSString *> *)argv completion:(void(^)(BOOL,NSString *))completion {
+- (void)startQemuTask:(NSString *)binName networkSocket:(NSFileHandle * _Nullable)networkSocket standardOutput:(NSFileHandle *)standardOutput standardError:(NSFileHandle *)standardError libraryPath:(NSURL *)libraryPath argv:(NSArray<NSString *> *)argv completion:(void(^)(BOOL,NSString *))completion {
     NSError *err;
     NSTask *task = [NSTask new];
     NSMutableArray<NSString *> *newArgv = [argv mutableCopy];
@@ -125,6 +125,9 @@ static const int64_t kProcessTerminateTimeoutSeconds = 1;
     [newArgv insertObject:path atIndex:0];
     task.executableURL = [[[NSBundle mainBundle] URLForAuxiliaryExecutable:@"QEMULauncher.app"] URLByAppendingPathComponent:@"Contents/MacOS/QEMULauncher"];
     task.arguments = newArgv;
+    if (networkSocket) {
+        task.standardInput = networkSocket;
+    }
     task.standardOutput = standardOutput;
     task.standardError = standardError;
     NSMutableDictionary<NSString *, NSString *> *environment = [NSMutableDictionary dictionary];

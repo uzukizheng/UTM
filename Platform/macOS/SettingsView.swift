@@ -142,6 +142,8 @@ struct ApplicationSettingsView: View {
     @AppStorage("KeepRunningAfterLastWindowClosed") var isKeepRunningAfterLastWindowClosed = false
     @AppStorage("HideDockIcon") var isDockIconHidden = false
     @AppStorage("ShowMenuIcon") var isMenuIconShown = false
+    @AppStorage("FlClashGlobalShortcut") private var flClashShortcut = false
+    @State private var keyUnavailable = false
     @AppStorage("PreventIdleSleep") var isPreventIdleSleep = false
     @AppStorage("NoQuitConfirmation") var isNoQuitConfirmation = false
     @AppStorage("NoUsbPrompt") var isNoUsbPrompt = false
@@ -167,6 +169,16 @@ struct ApplicationSettingsView: View {
                     Text("Show menu bar icon")
                 }).disabled(isDockIconHidden)
             }
+            Toggle("Open FlClash with ⌃⌥⌘F from any app", isOn: $flClashShortcut)
+                .onChange(of: flClashShortcut) { enabled in
+                    if !VMFlClashShortcuts.shared.enable(enabled) {
+                        flClashShortcut = false
+                        keyUnavailable = true
+                    }
+                }
+                .alert("The FlClash keyboard shortcut is unavailable.", isPresented: $keyUnavailable) {
+                    Button("OK") {}
+                }
             Toggle(isOn: $isPreventIdleSleep, label: {
                 Text("Prevent system from sleeping when any VM is running")
             })

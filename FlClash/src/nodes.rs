@@ -14,6 +14,7 @@ pub type Picks = BTreeMap<String, String>;
 
 pub enum Request {
     List,
+    Monitor(Value),
     Reload(Vec<u8>, Picks),
     Connections,
     Disconnect(u64),
@@ -98,6 +99,8 @@ pub fn snapshot(engine: &Engine) -> Value {
 pub async fn control(
     engine: &std::sync::Arc<Engine>,
     mut receiver: channel::UnboundedReceiver<Message>,
+    monitor: &std::sync::Arc<crate::monitor::Monitor>,
+    ipv6: &tokio::sync::watch::Sender<bool>,
 ) {
     while let Some((request, reply)) = receiver.recv().await {
         let answer = match request {
@@ -106,7 +109,18 @@ pub async fn control(
             Request::Disconnect(seq) => Some(crate::management::disconnect(engine, seq).into()),
             Request::Reload(bytes, picks) => {
                 let result = match profile(&bytes) {
-                    Ok(raw) => crate::install(engine, raw, picks).await,
+                    Ok(raw) => {
+                        let enabled = raw.general["ipv6"] == true;
+                        let level = crate::monitor::Monitor::profile_level(&raw);
+                        let result = crate::install(engine, raw, picks).await;
+                        if result.is_ok() {
+                            monitor.update_level(level);
+                        }
+                        if result.is_ok() && *ipv6.borrow() != enabled {
+                            ipv6.send_replace(enabled);
+                        }
+                        result
+                    }
                     Err(error) => Err(error),
                 };
                 Some(result.err().unwrap_or(0).into())
@@ -135,7 +149,28 @@ pub async fn control(
                     snapshot(engine)
                 })
             }
-            Request::Delay(group, node) => measure(engine, &group, &node).await.map(Value::from),
+            Request::Delay(group, node) => {
+                let engine = engine.clone();
+                tokio::spawn(async move {
+                    let _ = reply.send(measure(&engine, &group, &node).await.map(Value::from));
+                });
+                continue;
+            }
+            Request::Monitor(command) => {
+                let engine = engine.clone();
+                let monitor = monitor.clone();
+                tokio::spawn(async move {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(45),
+                        monitor.inspect(&engine, &command),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    let _ = reply.send(result);
+                });
+                continue;
+            }
         };
         let _ = reply.send(answer);
     }

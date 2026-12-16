@@ -165,7 +165,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private var lastFrameTime: UInt64 = 0
 
     /// The connection to the Mac.
-    private var server: UTMRemoteClient.Remote {
+    var server: UTMRemoteClient.Remote {
         connectionLock.lock()
         defer {
             connectionLock.unlock()

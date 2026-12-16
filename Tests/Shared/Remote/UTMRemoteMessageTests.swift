@@ -24,6 +24,32 @@ import XCTest
 ///
 /// The server side exists only in the macOS app, so the iOS bundle leaves this out.
 final class UTMRemoteMessageTests: XCTestCase {
+    func testFlClashCommandsAreAppendedAndContainOnlyPresentationFields() throws {
+        typealias Control = UTMRemoteMessageServer.FlClashControl
+        XCTAssertEqual(UTMRemoteMessageServer.sendDisplayKeys.rawValue, 29)
+        XCTAssertEqual(Control.id.rawValue, 30)
+        XCTAssertTrue(UTMCapabilities.current.contains(.hasFlClashControls))
+        let id = UUID()
+        for action: Control.Action in [.groups, .delay(group: "Region", node: "Tokyo"),
+                                      .select(group: "Region", node: "Tokyo", reconnect: true),
+                                      .connections, .disconnect(3), .profiles, .use(id), .reload, .update(id)] {
+            let request = Control.Request(id: id, action: action)
+            let decoded = try Control.Request.decode(try request.encode())
+            XCTAssertEqual(decoded.id, id)
+            XCTAssertEqual(String(describing: decoded.action), String(describing: action))
+        }
+        let group = UTMFlClashGroup(name: "Region", kind: "Selector", current: "Tokyo", fixed: nil, providers: false,
+                                     nodes: [.init(name: "Tokyo", kind: "Socks5")])
+        let reply = Control.Reply(groups: [group], delay: 35,
+                                  profiles: [.init(id: id, name: "Example", active: true, canUpdate: true)],
+                                  connections: .init(rows: [], upload: 5, download: 20))
+        let result = try Control.Reply.decode(try reply.encode())
+        XCTAssertEqual(result.profiles?.first?.id, id)
+        XCTAssertEqual(result.groups?.first?.current, "Tokyo")
+        XCTAssertEqual(result.delay, 35)
+        XCTAssertEqual(result.connections?.download, 20)
+    }
+
     func testServerHandshakeRoundTrips() throws {
         let request = UTMRemoteMessageServer.ServerHandshake.Request(version: 1, password: "secret")
         let decodedRequest = try UTMRemoteMessageServer.ServerHandshake.Request.decode(try request.encode())

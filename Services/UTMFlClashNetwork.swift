@@ -4,6 +4,11 @@ import Foundation
 import Virtualization
 
 enum UTMFlClashError: LocalizedError {
+    case backup
+    case webDAV
+    case diagnostics
+    case invalidOverrides
+    case customArguments
     case extraNetwork
     case missingProfile
     case invalidProfile
@@ -19,6 +24,16 @@ enum UTMFlClashError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .backup:
+            return NSLocalizedString("Check the backup password and file. Backups must be under 64 MB.", comment: "FlClash")
+        case .webDAV:
+            return NSLocalizedString("WebDAV transfer failed. Check the HTTPS file URL, account and permissions.", comment: "FlClash")
+        case .diagnostics:
+            return NSLocalizedString("FlClash could not complete this request. Check the active profile and try again.", comment: "FlClash")
+        case .invalidOverrides:
+            return NSLocalizedString("Check the custom rules, YAML sections, script and target names. The changes were not applied.", comment: "FlClash")
+        case .customArguments:
+            return NSLocalizedString("FlClash allows only the Linux kernel command line (-append) in custom QEMU arguments. Remove other arguments that could add network adapters.", comment: "FlClash")
         case .extraNetwork:
             return NSLocalizedString("FlClash requires a single network adapter. Remove the other adapters before saving.", comment: "FlClash")
         case .missingProfile:
@@ -47,53 +62,10 @@ enum UTMFlClashError: LocalizedError {
     }
 }
 
-struct UTMFlClashGroup: Decodable, Identifiable {
-    struct Node: Decodable, Identifiable {
-        let name: String
-        let kind: String
-        var id: String { name }
-    }
-
-    let name: String
-    let kind: String
-    let current: String?
-    let fixed: String?
-    let providers: Bool
-    let nodes: [Node]
-    var id: String { name }
-    var isAutomatic: Bool { ["URLTest", "Fallback", "Smart"].contains(kind) }
-    var canSelect: Bool { kind == "Selector" || isAutomatic }
-}
-
-struct UTMFlClashConnections: Decodable {
-    struct Row: Identifiable, Decodable {
-        let id: UInt64
-        let network: String
-        let source: String
-        let host: String
-        let ip: String?
-        let port: Int
-        let rule: String
-        let payload: String
-        let chain: [String]
-        let started: TimeInterval
-        let upload: Int64
-        let download: Int64
-
-        var destination: String { "\(host.isEmpty ? ip ?? "–" : host):\(port)" }
-        var route: String { chain.joined(separator: " → ") }
-        var match: String { payload.isEmpty ? rule : "\(rule) · \(payload)" }
-    }
-
-    let rows: [Row]
-    let upload: Int64
-    let download: Int64
-}
-
 // The session is immutable after creation. Rust owns its worker until deinit.
 final class UTMFlClashNetwork: @unchecked Sendable {
     private let session: OpaquePointer
-    private let fileHandle: FileHandle
+    let fileHandle: FileHandle
     let initialRevision: FileRevision?
 
     struct FileRevision: Equatable, Sendable {
@@ -106,17 +78,22 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         VZFileHandleNetworkDeviceAttachment(fileHandle: fileHandle)
     }
 
-    static func start(for networks: [UTMAppleConfigurationNetwork]) async throws -> UTMFlClashNetwork? {
+    static func start(for networks: [UTMAppleConfigurationNetwork], vmID: UUID? = nil) async throws -> UTMFlClashNetwork? {
         guard let network = try UTMAppleConfigurationNetwork.flClashAdapter(in: networks) else {
             return nil
         }
-        guard let url = network.flClashProfileURL else {
+        return try await start(settings: network.flClashSettings, macAddress: network.macAddress, vmID: vmID)
+    }
+
+    static func start(settings: UTMFlClashSettings, macAddress: String, vmID: UUID?) async throws -> UTMFlClashNetwork {
+        guard let url = settings.flClashProfileURL else {
             throw UTMFlClashError.missingProfile
         }
         return try await background {
             let revision = fileRevision(url)
-            return try UTMFlClashNetwork(profile: readProfile(url), macAddress: network.macAddress,
-                                        selections: network.flClashSelections, revision: revision)
+            let edits = try vmID.map(UTMFlClashOverrides.read) ?? .init()
+            return try UTMFlClashNetwork(profile: edits.applying(to: readProfile(url)), macAddress: macAddress,
+                                        selections: settings.flClashSelections, revision: revision)
         }
     }
 
@@ -157,15 +134,16 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
     }
 
-    private static func decode<T: Decodable>(_ result: UnsafeMutablePointer<CChar>?, error: UTMFlClashError) throws -> T {
+    static func decode<T: Decodable>(_ result: UnsafeMutablePointer<CChar>?, error: UTMFlClashError) throws -> T {
         guard let result = result else { throw error }
         defer { utm_flclash_free(result) }
         return try JSONDecoder().decode(T.self, from: Data(bytes: result, count: strlen(result)))
     }
 
-    static func preview(_ url: URL) async throws -> [UTMFlClashGroup] {
+    static func preview(_ url: URL, vmID: UUID? = nil) async throws -> [UTMFlClashGroup] {
         try await background {
-            try readProfile(url).withUnsafeBytes { bytes in
+            let edits = try vmID.map(UTMFlClashOverrides.read) ?? .init()
+            return try edits.applying(to: readProfile(url)).withUnsafeBytes { bytes in
                 try decode(utm_flclash_preview(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count), error: .invalidProfile)
             }
         }
@@ -210,6 +188,14 @@ final class UTMFlClashNetwork: @unchecked Sendable {
             case -3: throw UTMFlClashError.staleSelection
             default: throw UTMFlClashError.unavailable
             }
+        }
+    }
+
+    func inspect<T: Decodable & Sendable>(_ action: String, name: String = "", kind: String = "") async throws -> T {
+        try await Self.background { [self] in
+            let command = ["action": action, "name": name, "kind": kind]
+            let text = String(decoding: try JSONEncoder().encode(command), as: UTF8.self)
+            return try Self.decode(utm_flclash_monitor(session, text), error: .diagnostics)
         }
     }
 

@@ -4,11 +4,29 @@ This fork links the Rust core from [FlClash 0.9.6](https://github.com/concord-ne
 
 ## 使用
 
-1. 使用独立的 **UTM FlClash.app**，应用标识为 `com.utmapp.flclash.UTM`。首次测试请新建 Apple 虚拟机，或使用关机后的虚拟机副本。打开原来的同一个 `.utm` 包会共用它的磁盘和设置。
-2. 关机后选择「编辑 → 网络 → 网络模式 → FlClash」，只保留一张网卡。点「选择 YAML…」选择可信的本地配置，或在「订阅管理…」里下载订阅并点「使用」，保存后启动。客机使用 DHCP，测试时请停用客机内的其他代理。
+1. 使用独立的 **UTM FlClash.app**，应用标识为 `com.utmapp.flclash.UTM`。首次测试请新建 Apple 或 QEMU 虚拟机，或使用关机后的虚拟机副本。打开原来的同一个 `.utm` 包会共用它的磁盘和设置。
+2. 关机后选择「编辑 → 网络 → 网络模式 → FlClash」，只保留一张网卡。点「选择 YAML…」选择可信的本地配置，或在「配置管理…」里下载订阅或新建 YAML 并点「使用」，保存后启动。客机使用 DHCP，测试时请停用客机内的其他代理。
 3. 每台虚拟机独立保存 YAML 的只读书签和节点选择。两台虚拟机可以共用一份 YAML，互相切换不会改变对方的出口，也不会修改 YAML。重新启动时读取文件和本机选择，导出到另一台 Mac 后需要重新选择。配置丢失、解析失败、已选节点失效或多网卡都会阻止启动。
 4. 使用 `mode: rule` 和非空 `rules`，未指定模式时默认为 rule。显式 `DIRECT` 和代理组内的直连选项仍然有效。没有匹配规则的连接会被拒绝。代理节点不可用时不会切换到共享网络。切换节点只影响分流规则引用的代理组。
-5. 当前支持 Apple Virtualization 的 IPv4 TCP 和 UDP，包括经 Concord 处理的 UDP/TCP 53 端口 DNS。DNS 上游由配置决定，使用域名规则时建议在 YAML 中开启 DNS。外部 ICMP 和 IPv6 不转发。为避免通过 USB 网卡或手机共享绕过规则，此模式禁止 USB 直通。QEMU 及其他模式保留原行为。
+5. Apple Virtualization 与 QEMU 都使用每台虚拟机独立的引擎，处理 IPv4 TCP、UDP 和端口 53 的 DNS。两种后端都禁用 USB 转发。QEMU 自定义参数只允许一对 `-append` 和 Linux 内核参数，避免另加网络后端。已保存的共享网络、端口转发等参数不会传给 FlClash 网卡。
+6. 在源配置或高级覆写里明确写入 `ipv6: true` 才会启用 IPv6。客机通过路由通告自动获得 `fd75:746d:127:1::/64` 内的地址，DNS 地址为 `fd75:746d:127:1::1`，IPv6 TCP 和 UDP 同样经过当前核心。返回 IPv6 DNS 结果还受 `dns.ipv6` 控制。关闭 IPv6 时撤回路由通告，立即停止转发 IPv6 数据。
+7. 网关只回答本链路的 ping。对于外部 IP，Concord 没有单独的 ICMP 规则类型，因此仅在 TCP、UDP 两种评估都明确命中 IP 或 MATCH 直连规则时，使用 Concord 的 ICMP 套接字等待目标应答。代理组、端口规则、Fake IP 和未匹配目标不会获得模拟成功响应。代理节点的 TCP 连接是否可用请通过节点测速判断。
+
+## 给一台虚拟机添加直连 IP
+
+1. 运行中打开地球图标，点「虚拟机覆写…」。关机时在「编辑 → 网络」中也能打开。确认模式为「规则」。
+2. 点「添加规则…」，选 `IP-CIDR`，填单个 IP（如 `192.0.2.42`）或带前缀长度的网段，目标选 `DIRECT`，保留 `no-resolve`。单个 IP 会自动补成 `/32`，IPv6 选 `IP-CIDR6` 自动补 `/128`。
+3. 点「完成」，按需用上下箭头调整优先级。自定义规则从上往下优先匹配，随后才会使用原配置中的规则。「预览」可查看合并结果，其中可能包含凭据。点「应用」保存到该虚拟机的本机设置。运行中对新连接立即生效，已有连接可以到「连接」断开。
+4. 在「监控 → 工具」中输入 IP 和端口，点「检查 TCP 路由」查看此刻会命中的规则。规则检查按该 IP 或域名和端口推演，真实连接的嗅探结果和源端口可能不同。实际分流可在「请求」和「连接」核对。
+
+## 覆写和完整编辑
+
+- 覆写保存为每台虚拟机私有的 `Overrides.plist`，权限为 `0600`，不进入虚拟机包。更新订阅或切换配置后仍然生效。关机状态的「应用」也会立即保存覆写。保存前请确认目标节点在新配置中存在。清空覆写后点「应用」可以恢复源配置。
+- 「节点」「代理组」可以用表单添加，也可以编辑完整的 `proxies` 或 `proxy-groups` YAML 段。同名条目替换原项，`{name: Tokyo, remove: true}` 移除原项。引用已删除节点的规则和组也需要调整。若旧节点选择失效，勾选「重置节点选择」后重新应用。
+- 「DNS」输入以 `dns:` 开头的段。「高级」支持 hosts、sniffer、ipv6、proxy-providers、rule-providers、log-level 等配置。映射按键合并，列表整体替换，`null` 移除原键。未指定的域名专用 DNS 策略会保留。
+- 可选的 JavaScript 覆写需要定义同步的 `function main(config) { return config; }`。它首先处理源配置，然后应用 YAML 覆写、优先规则和模式。每次使用新的 QuickJS 环境，限制 64 MiB 和约一秒执行时间，没有文件和网络接口。脚本可改变所有分流行为，请只使用可信代码。订阅内容不会自动当作覆写脚本执行。
+- 「全局代理」指定出口节点或组，「直连」确认后写入明确的 `MATCH,DIRECT`。这两种模式会暂时替换规则列表，切回「规则」可恢复。仍由同一虚拟机核心执行，最后保留拒绝兜底。原配置需使用规则模式。
+- 「配置 → 编辑副本…」可完整编辑本地 YAML 或订阅缓存，保存为独立本地配置，点「使用」启用。编辑已保存的本地副本会更新该副本。支持「新建 YAML…」。外部文件和原订阅始终保持独立。
 
 ## 订阅管理和热加载
 
@@ -20,11 +38,20 @@ This fork links the Rust core from [FlClash 0.9.6](https://github.com/concord-ne
 4. 「更新并应用」会重新下载。「重新加载」会重读本地文件或订阅缓存。使用本地 YAML 时约每 3 秒检查一次文件修改时间、大小和文件标识。配置生效后，新连接使用新规则，不会主动断开原有连接。
 5. 同一来源更新时会保留已选节点。下载失败、配置无效或已选节点消失时，运行中的核心继续使用原配置。需要更换选择时，可先在「节点」中选择仍然存在的节点，或从「配置」的更多菜单清除已选节点并重载，再更新订阅。切换到其他来源时使用新配置的默认节点。
 
+「全部更新」逐个刷新订阅，跳过本地副本。单个失败不妨碍其他订阅更新。服务器返回 Subscription-Userinfo 时，列表可显示已用流量、总量和到期日。
+
 订阅下载由宿主 Mac 发起，使用系统网络。请使用可信的 HTTPS 链接。地址和订阅内容存放在融合版沙盒的 `Application Support/FlClash/Subscriptions/<VM UUID>/`，文件权限为 `0600`，没有额外加密。虚拟机包不包含订阅地址或缓存。订阅库的添加、编辑和删除即时保存在本机，关机设置中的来源选择随虚拟机设置一起保存。
 
 ## 连接
 
 打开「连接」可查看此虚拟机的活动 TCP 和 UDP 连接，每秒刷新一次。可按协议筛选，或搜索域名、IP、节点和规则。选中一行可查看来源、目标、代理链和命中规则。「断开连接」只影响选中项。「全部断开…」确认后会关闭当前虚拟机的所有客机连接，包括筛选隐藏的行。应用可能自动重连。顶部为该核心会话的累计上传和下载量，表格内为单条连接的流量。关闭面板后停止刷新，不持久化连接历史。
+
+## 监控和备份
+
+- 「监控」显示累计流量、代理流量和最近十分钟速率。请求、DNS、日志共保留最近 1,000 条，停止该虚拟机后释放。DNS 记录中 VM 表示返回客机的答案，可能另有上游解析记录。可手动查询、清空缓存，查看规则命中和资源状态、刷新代理和规则提供者。日志遵循 log-level 并过滤常见敏感字段。记录仍可能包含私人域名和 IP。
+- 「工具」的出口 IP 检查会访问 ipify，服务测试会访问 Concord 内置服务。两者都只在点击时运行。选「规则」或指定代理组。结果仅代表该次测试。地理数据更新异步执行，当前使用每个核心会话的临时目录。
+- 在「配置」里点磁盘图标，选择「本地文件」或 WebDAV，输入独立的备份密码。备份包括这台虚拟机的订阅、缓存、本地配置、节点选择和覆写。外部 YAML 会以内容快照保存。不会导出书签、连接历史和 WebDAV 账号。使用融合版自己的 .utmfc 格式，PBKDF2-HMAC-SHA256 600,000 轮和 AES-GCM，最大 64 MiB。密码丢失无法找回。
+- WebDAV 需要完整 HTTPS 文件地址，使用 GET 和 PUT，不跟随重定向。请先在服务端建好父目录。恢复需确认信任来源，会导入为新副本并替换该 VM 的覆写和选择，旧配置仍在列表中。恢复的脚本和订阅会影响后续联网。
 
 ## 选择节点
 
@@ -43,9 +70,13 @@ rules:
   - MATCH,PROXY
 ```
 
+- 可以按名称、原始顺序或延迟排序。「批量测速」对当前组中搜索匹配的节点分批发起请求，每批最多 4 个。点「停止」不再开始下一批。
+- macOS 可使用已有的 UTM 菜单栏图标进入运行中的 VM。可在应用设置开启全局快捷键 ⌃⌥⌘F。多台虚拟机运行时先选择具体虚拟机。默认不会注册快捷键。
+- 兼容的 Mac 和 iOS Remote 客户端可通过已配对的服务器连接切换节点、测速、使用或更新已有配置、重载、查看和断开单个连接。iOS 远程显示使用工具栏菜单，远程 QEMU 使用详情工具栏。本地文件编辑、脚本和备份留在服务端。远程控制消息不发送订阅链接或原始配置。需要两端都更新才能使用新入口。
+
 ## Integration
 
-The Apple VM receives a single VZFileHandleNetworkDeviceAttachment backed by a private datagram socket pair. Each instance serves ARP and DHCP on its own link, assigning 192.168.127.2/30 with gateway and DNS 192.168.127.1. Ethernet frames become IP packets for Concord's NetStack. The engine receives DNS queries and makes all outbound routing decisions. Sessions have separate runtimes, temporary homes, DNS mappings and connection tables. Local provider paths relative to the original profile are unavailable inside that temporary home. Host listeners, system TUN, Tailscale and MITM are disabled.
+The Apple VM receives a single VZFileHandleNetworkDeviceAttachment backed by a private datagram socket pair. Each instance serves ARP and DHCP on its own link, assigning 192.168.127.2/30 with gateway and DNS 192.168.127.1. QEMU receives the same private socket via NSFileHandle and the existing XPC helper, as its datagram backend's inherited descriptor 0. Ethernet frames become IP packets for Concord's NetStack. The engine receives DNS queries and makes all outbound routing decisions. Sessions have separate runtimes, temporary homes, DNS mappings and connection tables. Local provider paths relative to the original profile are unavailable inside that temporary home. Host listeners, system TUN, Tailscale and MITM are disabled.
 
 The source snapshot under `concord/` comes from [Concord 1a5fa60](https://github.com/concord-net/concord/tree/1a5fa60285bc2a864a5cd539c55a81f13b31eba0), the submodule pinned by that FlClash release. It includes the Cargo workspace, locked dependencies, upstream vendor patches and notices. The small engine patch in [patches/concord-packet-tunnel.patch](../patches/concord-packet-tunnel.patch) is already applied. It exposes the per-engine tunnel and accepts an in-memory profile without persisting the YAML. The host adapter lives in `src/`. The picker uses the same per-session Concord engine for group snapshots, selection and latency checks. No controller port is opened. In-memory reload checks the candidate’s actual group members before installing it. Errors keep the previous runtime in place. Connection snapshots and disconnect requests are limited to guest flows on the current VM’s packet interface. See [Concord's license](concord/LICENSE) and [third-party notices](concord/THIRD_PARTY_NOTICES.md).
 

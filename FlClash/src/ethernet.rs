@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One point-to-point Ethernet segment. Only ARP and DHCP terminate here.
+//! One point-to-point Ethernet segment with private DHCP and IPv6 neighbor discovery.
+mod echo;
+mod ipv6;
 use concord_netstack::wire::{L4Checksum, build_udp};
 use concord_tun::Device;
+use concord_tunnel::Tunnel;
 use std::io;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use tokio::io::ReadBuf;
 use tokio::net::UnixDatagram;
+use tokio::sync::{Semaphore, watch};
 
 pub(super) const ROUTER: [u8; 4] = [192, 168, 127, 1];
 pub(super) const CLIENT: [u8; 4] = [192, 168, 127, 2];
@@ -13,20 +18,32 @@ const ETHERNET: usize = 14;
 const MTU: usize = 1500;
 const BROADCAST: [u8; 6] = [255; 6];
 
+#[derive(Clone)]
 pub(super) struct Ethernet {
-    socket: UnixDatagram,
+    socket: Arc<UnixDatagram>,
+    tunnel: Tunnel,
+    ipv6: watch::Receiver<bool>,
+    probes: Arc<Semaphore>,
     client: [u8; 6],
     router: [u8; 6],
 }
 
 impl Ethernet {
-    pub fn new(socket: std::os::unix::net::UnixDatagram, client: [u8; 6]) -> io::Result<Self> {
+    pub fn new(
+        socket: std::os::unix::net::UnixDatagram,
+        client: [u8; 6],
+        tunnel: Tunnel,
+        ipv6: watch::Receiver<bool>,
+    ) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         let mut router = client;
         router[0] |= 2;
         router[5] ^= 1;
         Ok(Self {
-            socket: UnixDatagram::from_std(socket)?,
+            socket: Arc::new(UnixDatagram::from_std(socket)?),
+            tunnel,
+            ipv6,
+            probes: Arc::new(Semaphore::new(16)),
             client,
             router,
         })
@@ -126,13 +143,19 @@ impl Ethernet {
     }
 
     fn input<'a>(&self, frame: &'a [u8]) -> Option<&'a [u8]> {
-        if frame.len() > MTU + ETHERNET
+        if frame.len() < ETHERNET
+            || frame.len() > MTU + ETHERNET
             || frame.get(6..12)? != self.client
-            || (frame[..6] != self.router && frame[..6] != BROADCAST)
         {
             return None;
         }
         let ip = frame.get(ETHERNET..)?;
+        if frame[12..14] == [0x86, 0xdd] {
+            return self.input_v6(frame, ip);
+        }
+        if frame[..6] != self.router && frame[..6] != BROADCAST {
+            return None;
+        }
         if frame[12..14] == [8, 6] {
             self.arp(ip);
             return None;
@@ -154,7 +177,13 @@ impl Ethernet {
             self.dhcp(&ip[header..]);
             return None;
         }
-        if frame[..6] != self.router || ip[12..16] != CLIENT || !matches!(ip[9], 6 | 17) {
+        if frame[..6] != self.router || ip[12..16] != CLIENT {
+            return None;
+        }
+        if ip[9] == 1 {
+            self.echo(ip);
+        }
+        if !matches!(ip[9], 6 | 17) {
             return None;
         }
         Some(ip)
@@ -181,7 +210,11 @@ impl Device for Ethernet {
             return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
         }
         let mut frame = [0; MTU + ETHERNET];
-        self.header(&mut frame, self.client, 0x0800);
+        let v6 = packet.first().is_some_and(|v| v >> 4 == 6);
+        if v6 && !*self.ipv6.borrow() {
+            return Poll::Ready(Ok(packet.len()));
+        }
+        self.header(&mut frame, self.client, if v6 { 0x86dd } else { 0x0800 });
         let end = ETHERNET + packet.len();
         frame[ETHERNET..end].copy_from_slice(packet);
         ready!(self.socket.poll_send(cx, &frame[..end]))?;

@@ -211,12 +211,31 @@ private struct RemoteLibraryRow: View {
 
 private struct RemoteLibraryDetail: View {
     @ObservedObject var vm: VMData
+    @State private var showingFlClash = false
+
+    private var flClashServer: UTMRemoteClient.Remote? {
+        if let spice = vm.wrapped as? UTMRemoteSpiceVirtualMachine,
+           spice.config.networks.contains(where: { $0.mode == .flClash }) {
+            return spice.server
+        }
+        return nil
+    }
 
     var body: some View {
         if vm.isLoaded {
             NavigationView {
                 VMDetailsView(vm: vm)
                     .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        if vm.state == .started, flClashServer?.capabilities?.contains(.hasFlClashControls) == true {
+                            Button { showingFlClash = true } label: { Label("FlClash…", systemImage: "network") }
+                        }
+                    }
+                    .sheet(isPresented: $showingFlClash) {
+                        if let server = flClashServer {
+                            UTMRemoteFlClash(server: server, id: vm.id, name: vm.config?.information.name ?? "FlClash") { showingFlClash = false }
+                        }
+                    }
             }
             .navigationViewStyle(.stack)
         } else {

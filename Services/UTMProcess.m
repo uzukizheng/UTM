@@ -273,7 +273,7 @@ static int defaultEntry(UTMProcess *self, int argc, const char *argv[], const ch
         } else {
             [_self processHasExited:error.code message:error.localizedDescription];
         }
-    }] startQemu:name standardOutput:standardOutput standardError:standardError libraryBookmark:libBookmark argv:self.argv completion:^(BOOL success, NSString *msg){
+    }] startQemu:name networkSocket:self.networkSocket standardOutput:standardOutput standardError:standardError libraryBookmark:libBookmark argv:self.argv completion:^(BOOL success, NSString *msg){
         if (!success) {
             completion([self errorWithMessage:msg]);
         } else {

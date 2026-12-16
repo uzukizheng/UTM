@@ -6,11 +6,11 @@ import UniformTypeIdentifiers
 @MainActor
 struct VMFlClashSubscriptionSheet: View {
     @StateObject private var manager: UTMFlClashProfiles
-    @Binding var selection: UTMAppleConfigurationNetwork
+    @Binding var selection: UTMFlClashSettings
     let vmName: String
     @Environment(\.dismiss) private var dismiss
 
-    init(vmID: UUID, selection: Binding<UTMAppleConfigurationNetwork>, vmName: String) {
+    init(vmID: UUID, selection: Binding<UTMFlClashSettings>, vmName: String) {
         _manager = StateObject(wrappedValue: UTMFlClashProfiles(vmID: vmID))
         _selection = selection
         self.vmName = vmName
@@ -19,7 +19,7 @@ struct VMFlClashSubscriptionSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Subscriptions").font(.headline)
+                Text("Profiles").font(.headline)
                 Text(verbatim: vmName).foregroundColor(.secondary)
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(manager.working)
@@ -35,11 +35,19 @@ struct VMFlClashSubscriptionSheet: View {
 @MainActor
 struct VMFlClashProfilesView: View {
     @ObservedObject var manager: UTMFlClashProfiles
-    let selection: Binding<UTMAppleConfigurationNetwork>?
+    let selection: Binding<UTMFlClashSettings>?
+    @State private var backup = false
     @State private var editing: Editor?
+    @State private var document: Document?
     @State private var deleting: UTMFlClashSubscription?
     @State private var importing = false
     @State private var resetting = false
+
+    private struct Document: Identifiable {
+        let id = UUID()
+        let source: URL?
+        var original: UTMFlClashSubscription?
+    }
 
     private struct Editor: Identifiable {
         let id = UUID()
@@ -69,6 +77,7 @@ struct VMFlClashProfilesView: View {
                         }
                     }
                     Spacer()
+                    Button("Edit Copy…") { document = Document(source: active) }
                     Button("Choose YAML…") { importing = true }
                     Button("Reload") { use(active) }
                     Menu {
@@ -91,19 +100,26 @@ struct VMFlClashProfilesView: View {
                         Task { await manager.perform { try await manager.apply(active, reset: true) } }
                     }
                 } message: { Text("This VM will use the default nodes in the active profile.") }
-                if UTMFlClashSubscription.isManaged(active) {
+                if manager.items.contains(where: { manager.file($0) == active && $0.address != nil }) {
                     Text("Reload uses the cached profile. Update and Apply downloads a fresh copy.")
                         .font(.caption).foregroundColor(.secondary)
-                } else {
+                } else if !UTMFlClashSubscription.isManaged(active) {
                     Text("Local YAML changes are applied automatically. Reloading affects new connections.")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 Divider()
             }
             HStack {
-                Text("Subscriptions").font(.headline)
+                Text("Profiles").font(.headline)
                 if manager.working { ProgressView().controlSize(.small) }
                 Spacer()
+                Button { backup = true } label: {
+                    Image(systemName: "externaldrive")
+                }.help("Backup and Restore")
+                Button("Update All") {
+                    Task { await manager.perform { try await manager.updateAll() } }
+                }.disabled(!manager.items.contains { $0.address != nil })
+                Button("New YAML…") { document = Document(source: nil) }
                 Button { editing = Editor(item: nil) } label: {
                     Label("Add Subscription…", systemImage: "plus")
                 }
@@ -111,7 +127,7 @@ struct VMFlClashProfilesView: View {
             if manager.items.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "arrow.triangle.2.circlepath").font(.title)
-                    Text("No subscriptions for this VM")
+                    Text("No subscriptions or local copies")
                     Text("Import a Clash YAML or node subscription URL.").foregroundColor(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -141,10 +157,16 @@ struct VMFlClashProfilesView: View {
         .padding(18)
         .disabled(manager.working)
         .task { await manager.load() }
+        .sheet(isPresented: $backup) {
+            VMFlClashBackupView(manager: manager, selection: selection)
+        }
         .sheet(item: $editing) { editor in
             VMFlClashSubscriptionEditor(manager: manager, original: editor.item)
         }
-        .alert("Delete this subscription?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { item in
+        .sheet(item: $document) { doc in
+            VMFlClashYAMLEditor(manager: manager, source: doc.source, original: doc.original)
+        }
+        .alert("Delete this profile?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { item in
             Button("Cancel", role: .cancel) {}
             Button("Delete", role: .destructive) {
                 Task { await manager.perform { try manager.remove(item, active: active) } }
@@ -161,23 +183,46 @@ struct VMFlClashProfilesView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: item.name).fontWeight(.medium).lineLimit(1)
                 HStack(spacing: 5) {
-                    Text(verbatim: item.address.host ?? "").lineLimit(1)
-                    Text("·")
-                    if item.intervalHours == 0 { Text("Manual") } else { Text("Every \(item.intervalHours) hours") }
+                    if let address = item.address {
+                        Text(verbatim: address.host ?? "").lineLimit(1)
+                        Text("·")
+                        if item.intervalHours == 0 { Text("Manual") } else { Text("Every \(item.intervalHours) hours") }
+                    } else {
+                        Text("Local Copy")
+                    }
                     Text("·")
                     Text("Updated")
                     Text(item.updated, format: .dateTime.month().day().hour().minute())
                 }.foregroundColor(.secondary).font(.caption)
+                if let usage = item.usage {
+                    HStack {
+                        Text(verbatim: ByteCountFormatter.string(fromByteCount: usage.used, countStyle: .file))
+                        if let total = usage.total {
+                            Text(verbatim: "/ " + ByteCountFormatter.string(fromByteCount: total, countStyle: .file))
+                        }
+                        if let date = usage.expires {
+                            Text("Expires")
+                            Text(date, style: .date).foregroundColor(date < Date() ? .red : .secondary)
+                        }
+                    }.font(.caption).foregroundColor(.secondary)
+                }
             }
             Spacer()
             if !chosen {
                 Button("Use") { use(url) }
             }
-            Button(chosen && selection == nil ? "Update and Apply" : "Update") {
-                Task { await manager.perform { try await manager.update(item) } }
+            if item.address != nil {
+                Button(chosen && selection == nil ? "Update and Apply" : "Update") {
+                    Task { await manager.perform { try await manager.update(item) } }
+                }
+            } else {
+                Button("Edit…") { document = Document(source: url, original: item) }
             }
             Menu {
-                Button("Edit…") { editing = Editor(item: item) }
+                if item.address != nil {
+                    Button("Edit…") { editing = Editor(item: item) }
+                }
+                Button("Edit Copy…") { document = Document(source: url) }
                 Button("Delete", role: .destructive) { deleting = item }.disabled(chosen)
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -224,7 +269,7 @@ private struct VMFlClashSubscriptionEditor: View {
         .onAppear {
             if let item = original {
                 name = item.name
-                address = item.address.absoluteString
+                address = item.address?.absoluteString ?? ""
                 interval = item.intervalHours
             }
         }
@@ -251,7 +296,7 @@ private struct VMFlClashSubscriptionEditor: View {
 @MainActor
 struct VMFlClashConnectionsView: View {
     typealias Row = UTMFlClashConnections.Row
-    let vm: UTMAppleVirtualMachine
+    let vm: any UTMFlClashMachine
     @State private var snapshot = UTMFlClashConnections(rows: [], upload: 0, download: 0)
     @State private var query = ""
     @State private var network = ""
@@ -375,6 +420,72 @@ struct VMFlClashConnectionsView: View {
             await refresh()
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+}
+
+@MainActor
+private struct VMFlClashYAMLEditor: View {
+    @ObservedObject var manager: UTMFlClashProfiles
+    let source: URL?
+    let original: UTMFlClashSubscription?
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var yaml = ""
+    @State private var loaded = false
+    @State private var message: String?
+    @State private var valid = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("YAML").font(.headline)
+                TextField("Name", text: $name)
+                if manager.working { ProgressView().controlSize(.small) }
+            }
+            Text("This editor saves a private copy. Choose Use to activate a new copy. YAML may include credentials.")
+                .font(.caption).foregroundColor(.secondary)
+            TextEditor(text: $yaml).font(.system(.body, design: .monospaced)).padding(6)
+                .background(Color(nsColor: .textBackgroundColor)).cornerRadius(6)
+                .onChange(of: yaml) { _ in valid = false; message = nil }
+            if let message = message { Text(verbatim: message).foregroundColor(.red).font(.caption) }
+            HStack {
+                Button("Check") {
+                    Task {
+                        let data = Data(yaml.utf8)
+                        valid = await manager.perform { _ = try await UTMFlClashNetwork.normalizeSubscription(data) }
+                        message = manager.error
+                    }
+                }
+                if valid { Image(systemName: "checkmark.circle.fill").foregroundColor(.green) }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") { save() }.keyboardShortcut(.defaultAction).disabled(!loaded || name.isEmpty || yaml.isEmpty)
+            }
+        }
+        .padding(18).frame(width: 674, height: 468).disabled(manager.working).interactiveDismissDisabled()
+        .task {
+            do {
+                if let source = source {
+                    let data = try await UTMFlClashNetwork.background { try UTMFlClashNetwork.readProfile(source) }
+                    guard let text = String(data: data, encoding: .utf8) else { throw UTMFlClashError.invalidProfile }
+                    yaml = text
+                    name = original?.name ?? manager.items.first(where: { manager.file($0) == source }).map { $0.name + " (2)" } ?? source.lastPathComponent
+                } else {
+                    yaml = "mode: rule\nrules:\n  - MATCH,REJECT\n"
+                }
+                loaded = true
+            } catch { message = error.localizedDescription }
+        }
+    }
+
+    private func save() {
+        let local = UTMFlClashSubscription(id: original?.id ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                           address: nil, intervalHours: 0, updated: Date())
+        Task {
+            if await manager.perform({ try await manager.save(local, data: Data(yaml.utf8)) }) {
+                dismiss()
+            } else { message = manager.error }
         }
     }
 }

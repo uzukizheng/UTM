@@ -30,6 +30,7 @@ struct UTMApp: App {
         // set here rather than when the home window appears: AppleScript (and utmctl)
         // must see the VMs even if UTM is relaunched hidden with its window closed
         appDelegate.data = data
+        VMFlClashShortcuts.shared.attach(to: data)
     }
 
     @ViewBuilder

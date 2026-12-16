@@ -24,6 +24,8 @@ struct VMConfigNetworkView: View {
     @Binding var config: UTMQemuConfigurationNetwork
     @Binding var system: UTMQemuConfigurationSystem
     @State private var hostNetworks: [UTMConfigurationHostNetwork] = []
+    var vmName: String = ""
+    var vmID: UUID = UUID()
     @State private var showAdvanced: Bool = false
     
     private func loadData() {
@@ -70,13 +72,22 @@ struct VMConfigNetworkView: View {
                     }
                 }
 
-                Toggle(isOn: $showAdvanced.animation(), label: {
-                    Text("Show Advanced Settings")
-                })
+                #if os(macOS)
+                if config.usesFlClash {
+                    VMFlClashNetworkSection(config: $config.flClashSettings, vmName: vmName, vmID: vmID)
+                    Text("Traffic follows this virtual machine’s FlClash rules. Unmatched traffic is blocked. Other adapters and USB passthrough are disabled.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                #endif
+                if !config.usesFlClash {
+                    Toggle(isOn: $showAdvanced.animation(), label: {
+                        Text("Show Advanced Settings")
+                    })
 
-                if showAdvanced {
-                    Section(header: Text("IP Configuration")) {
-                        IPConfigurationSection(config: $config).multilineTextAlignment(.trailing)
+                    if showAdvanced {
+                        Section(header: Text("IP Configuration")) {
+                            IPConfigurationSection(config: $config).multilineTextAlignment(.trailing)
+                        }
                     }
                 }
 

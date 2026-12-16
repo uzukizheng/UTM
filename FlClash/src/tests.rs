@@ -40,23 +40,39 @@ impl Guest {
         frame
     }
 
+    fn source(dst: SocketAddr, port: u16) -> SocketAddr {
+        if dst.is_ipv4() {
+            (CLIENT, port).into()
+        } else {
+            (
+                std::net::Ipv6Addr::new(0xfd75, 0x746d, 0x127, 1, 0, 0, 0, 2),
+                port,
+            )
+                .into()
+        }
+    }
+
     fn udp(&self, destination: SocketAddr, bytes: &[u8]) {
         let mut packet = [0; 1500];
         let n = build_udp(
             &mut packet,
-            (CLIENT, 40101).into(),
+            Self::source(destination, 40101),
             destination,
             bytes,
             L4Checksum::Full,
         )
         .unwrap();
-        self.send(GATEWAY, 0x800, &packet[..n]);
+        self.send(
+            GATEWAY,
+            if destination.is_ipv4() { 0x800 } else { 0x86dd },
+            &packet[..n],
+        );
     }
 
     fn tcp(&self, dst: SocketAddr, seq: u32, ack: u32, flags: u8, bytes: &[u8]) {
         let mut packet = [0; 1500];
         let header = TcpHeader {
-            src: (CLIENT, 40102).into(),
+            src: Self::source(dst, 40102),
             dst,
             seq,
             ack,
@@ -75,7 +91,11 @@ impl Guest {
             },
         )
         .unwrap();
-        self.send(GATEWAY, 0x800, &packet[..n]);
+        self.send(
+            GATEWAY,
+            if dst.is_ipv4() { 0x800 } else { 0x86dd },
+            &packet[..n],
+        );
     }
 
     fn connect(&self, dst: SocketAddr) {
@@ -614,4 +634,182 @@ fn reload_routes_new_tcp_flows_without_replacing_the_nic_and_disconnect_is_vm_lo
         unrelated.read(&mut buf).unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
     ));
+}
+
+#[test]
+fn history_and_rule_hits_are_local_to_one_vm() {
+    use serde_json::json;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (guest, ip) = local_guest("rules:\n  - DOMAIN,vm.test,DIRECT");
+    let other = Guest::new("rules:\n  - MATCH,REJECT");
+    let inspect = |g: &Guest, action: &str| {
+        g.0.request(nodes::Request::Monitor(json!({"action":action})))
+            .unwrap()
+    };
+    guest.connect((ip, listener.local_addr().unwrap().port()).into());
+    let mut client = accept(&listener);
+    let mut payload = [0; 5];
+    client.read_exact(&mut payload).unwrap();
+    assert_eq!(&payload, b"hello");
+    assert!(inspect(&guest, "request").to_string().contains("vm.test"));
+    assert!(inspect(&guest, "dns").to_string().contains("vm.test"));
+    assert_eq!(inspect(&other, "request"), json!([]));
+    assert_eq!(inspect(&other, "dns"), json!([]));
+    assert!(
+        inspect(&guest, "rules")[0]["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("✓ 1")
+    );
+    assert_eq!(inspect(&guest, "stats")["active"], 1);
+    assert_eq!(inspect(&guest, "clear"), true);
+    assert_eq!(inspect(&guest, "request"), json!([]));
+    assert_eq!(inspect(&guest, "dns"), json!([]));
+    assert_eq!(inspect(&guest, "reset"), true);
+    assert!(
+        guest
+            .0
+            .request(nodes::Request::Monitor(json!({"action":"unsupported"})))
+            .is_none()
+    );
+}
+
+#[test]
+fn ipv6_advertises_only_on_opt_in_and_uses_the_same_dns_tunnel() {
+    use std::net::Ipv6Addr;
+    let guest = Guest::new("rules:\n  - MATCH,REJECT");
+    let src: Ipv6Addr = "fd75:746d:127:1::90".parse().unwrap();
+    let router: Ipv6Addr = "fd75:746d:127:1::1".parse().unwrap();
+    let mut query = [0; 1500];
+    let length = build_udp(
+        &mut query,
+        (src, 3456).into(),
+        (router, 53).into(),
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x02vm\x04test\x00\x00\x01\x00\x01",
+        L4Checksum::Full,
+    )
+    .unwrap();
+    let no_reply = || {
+        guest
+            .1
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        guest.send(GATEWAY, 0x86dd, &query[..length]);
+        assert!(guest.1.recv(&mut [0; 1600]).is_err());
+        guest.1.set_read_timeout(Some(WAIT)).unwrap();
+    };
+    no_reply();
+    let reload = |enabled| {
+        let yaml = format!(
+            "ipv6: {enabled}\nhosts:\n  vm.test: 192.0.2.7\ndns:\n  enable: true\n  enhanced-mode: redir-host\nrules:\n  - MATCH,REJECT"
+        );
+        assert_eq!(
+            guest.0.request(nodes::Request::Reload(
+                yaml.into_bytes(),
+                Default::default()
+            )),
+            Some(0.into())
+        );
+        let frame = guest.receive();
+        assert_eq!(frame[12..14], [0x86, 0xdd]);
+        assert_eq!(frame[14 + 7], 255);
+        let ra = &frame[14 + 40..];
+        assert_eq!(ra[0], 134);
+        assert_eq!(ra[6..8] != [0, 0], enabled);
+        assert_eq!(&ra[64..80], &router.octets());
+    };
+    reload(true);
+    guest.send(GATEWAY, 0x86dd, &query[..length]);
+    let frame = guest.receive();
+    let ip = parse_ip(&frame[14..]).unwrap();
+    assert_eq!(ip.src, router);
+    assert_eq!(ip.dst, src);
+    let dns = parse_udp(&ip).unwrap();
+    assert!(dns.payload.ends_with(&[192, 0, 2, 7]));
+    reload(false);
+    no_reply();
+}
+
+#[test]
+fn only_local_gateway_echo_can_succeed_with_reject_all() {
+    let guest = Guest::new("rules:\n  - MATCH,REJECT");
+    let mut ip = [0; 28];
+    ip[20] = 8;
+    ip[27] = 1;
+    let sum = finish(sum_bytes(0, &ip[20..]));
+    ip[22..24].copy_from_slice(&sum.to_be_bytes());
+    emit_ip(&mut ip, CLIENT.into(), ROUTER.into(), 1, 8).unwrap();
+    guest.send(GATEWAY, 0x800, &ip);
+    let frame = guest.receive();
+    assert_eq!(parse_ip(&frame[14..]).unwrap().l4[0], 0);
+    emit_ip(&mut ip, CLIENT.into(), [192, 0, 2, 1].into(), 1, 8).unwrap();
+    guest.send(GATEWAY, 0x800, &ip);
+    guest
+        .1
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    assert!(guest.1.recv(&mut [0; 1600]).is_err());
+}
+
+#[test]
+fn ipv6_tcp_and_udp_reach_the_configured_proxy_and_obey_reject() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint: SocketAddr = "[2001:db8::42]:443".parse().unwrap();
+    let guest = Guest::new(&format!(
+        "ipv6: true\nproxies:\n  - {{name: V6, type: socks5, server: 127.0.0.1, port: {}, udp: true}}\nrules:\n  - IP-CIDR6,2001:db8::43/128,REJECT,no-resolve\n  - IP-CIDR6,2001:db8::/32,V6,no-resolve",
+        listener.local_addr().unwrap().port()
+    ));
+    let handshake = || {
+        let mut peer = accept(&listener);
+        let mut greeting = [0; 3];
+        peer.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        peer.write_all(&[5, 0]).unwrap();
+        peer
+    };
+    guest.connect(endpoint);
+    let mut tcp = handshake();
+    let mut connect = [0; 22];
+    tcp.read_exact(&mut connect).unwrap();
+    assert_eq!(connect[..4], [5, 1, 0, 4]);
+    let expected = "2001:db8::42"
+        .parse::<std::net::Ipv6Addr>()
+        .unwrap()
+        .octets();
+    assert_eq!(connect[4..20], expected);
+    assert_eq!(connect[20..], 443u16.to_be_bytes());
+    tcp.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    let mut data = [0; 5];
+    tcp.read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"hello");
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay.set_read_timeout(Some(WAIT)).unwrap();
+    guest.udp(endpoint, b"allowed");
+    let mut udp = handshake();
+    let mut associate = [0; 10];
+    udp.read_exact(&mut associate).unwrap();
+    assert_eq!(associate[..4], [5, 3, 0, 1]);
+    let [a, b] = relay.local_addr().unwrap().port().to_be_bytes();
+    udp.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, a, b]).unwrap();
+    let mut buf = [0; 128];
+    let (n, sender) = relay.recv_from(&mut buf).unwrap();
+    assert_eq!(buf[..4], [0, 0, 0, 4]);
+    assert_eq!(buf[4..20], expected);
+    assert_eq!(&buf[22..n], b"allowed");
+    relay.send_to(&buf[..n], sender).unwrap();
+    loop {
+        let frame = guest.receive();
+        assert_eq!(frame[12..14], [0x86, 0xdd]);
+        let response = parse_ip(&frame[14..]).unwrap();
+        if let Ok(payload) = parse_udp(&response) {
+            assert_eq!(payload.payload, b"allowed");
+            break;
+        }
+    }
+    guest.udp("[2001:db8::43]:443".parse().unwrap(), b"rejected");
+    relay
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    assert!(relay.recv_from(&mut buf).is_err());
+    assert!(listener.accept().is_err());
 }

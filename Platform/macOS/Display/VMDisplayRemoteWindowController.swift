@@ -97,7 +97,8 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
         openDisplay()
         super.enterLive()
         // the other Mac's USB devices, drives, shared folders and keyboard shortcuts are not changed from here
-        setControl([.usb, .drives, .sharedFolder, .windows, .keyboardShortcut], isEnabled: false)
+        setControl([.drives, .sharedFolder, .windows, .keyboardShortcut], isEnabled: false)
+        setControl(.usb, isEnabled: remoteFlClashServer != nil)
     }
 
     override func enterSuspended(isBusy busy: Bool) {

@@ -23,3 +23,5 @@ int32_t utm_flclash_reload(const UTMFlClashSession *session, const uint8_t *byte
 char *utm_flclash_connections(const UTMFlClashSession *session);
 // Zero closes all guest connections of this session only.
 int64_t utm_flclash_disconnect(const UTMFlClashSession *session, uint64_t sequence);
+char *utm_flclash_compose(const uint8_t *profile, size_t size, const char *edits);
+char *utm_flclash_monitor(const UTMFlClashSession *session, const char *command);

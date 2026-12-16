@@ -279,3 +279,238 @@ extension UTMFlClashTests {
         }
     }
 }
+
+@MainActor
+extension UTMFlClashTests {
+    func testOverridesStayWithTheVMAndSurviveSourceUpdates() async throws {
+        let id = UUID()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(id.uuidString + ".yaml")
+        let manager = UTMFlClashProfiles(vmID: id)
+        defer {
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id))
+        }
+        let rule = try UTMFlClashOverrides.rule(kind: "IP-CIDR", value: "192.0.2.42", target: "DIRECT", noResolve: true)
+        XCTAssertEqual(rule, "IP-CIDR,192.0.2.42/32,DIRECT,no-resolve")
+        XCTAssertThrowsError(try UTMFlClashOverrides.rule(kind: "DOMAIN", value: "bad,example", target: "DIRECT", noResolve: false))
+        var edits = UTMFlClashOverrides()
+        edits.rules = [rule]
+        edits.groups = "proxy-groups:\n  - {name: Custom, type: select, proxies: [Region, REJECT]}"
+        try Data(subscriptionProfile.utf8).write(to: file)
+        try await manager.saveOverrides(edits, source: file, reset: false)
+        XCTAssertEqual(try UTMFlClashOverrides.read(id), edits)
+        XCTAssertEqual(try UTMFlClashOverrides.read(UUID()), UTMFlClashOverrides())
+        let attrs = try FileManager.default.attributesOfItem(atPath: UTMFlClashOverrides.file(id).path)
+        XCTAssertEqual(attrs[.posixPermissions] as? Int, 0o600)
+        let refreshed = subscriptionProfile.replacingOccurrences(of: "Jakarta", with: "London")
+        try Data(refreshed.utf8).write(to: file)
+        let groups = try await UTMFlClashNetwork.preview(file, vmID: id)
+        XCTAssertEqual(groups.map(\.name), ["Custom", "Region"])
+        XCTAssertEqual(groups.last?.nodes.last?.name, "London")
+        let base = try await UTMFlClashNetwork.preview(file, vmID: UUID())
+        XCTAssertEqual(base.map(\.name), ["Region"])
+        var invalid = edits
+        invalid.rules = ["DOMAIN,example.net,Broken"]
+        let applied = await manager.perform { try await manager.saveOverrides(invalid, source: file, reset: false) }
+        XCTAssertFalse(applied)
+        XCTAssertEqual(try UTMFlClashOverrides.read(id), edits)
+        XCTAssertEqual(try Data(contentsOf: file), Data(refreshed.utf8))
+        let session = try await UTMFlClashNetwork.start(for: [adapter(file)], vmID: id)
+        let live = try XCTUnwrap(session)
+        let rules: [UTMFlClashEvent] = try await live.inspect("rules")
+        XCTAssertTrue(rules.first?.label.contains("192.0.2.42") == true)
+        let route: String = try await live.inspect("route", name: "192.0.2.42", kind: "443")
+        XCTAssertTrue(route.contains("DIRECT"), route)
+        let otherRoute: String = try await live.inspect("route", name: "192.0.2.41", kind: "443")
+        XCTAssertTrue(otherRoute.contains("Region"), otherRoute)
+        let stats: UTMFlClashStats = try await live.inspect("stats")
+        XCTAssertEqual(stats.active, 0)
+        let reset: Bool = try await live.inspect("reset")
+        XCTAssertTrue(reset)
+        try Data("broken".utf8).write(to: UTMFlClashOverrides.file(id))
+        XCTAssertThrowsError(try UTMFlClashOverrides.read(id))
+        do {
+            _ = try await UTMFlClashNetwork.start(for: [adapter(file)], vmID: id)
+            XCTFail("Corrupt overrides must block startup")
+        } catch let error as UTMFlClashError {
+            XCTAssertEqual(error, .invalidOverrides)
+        }
+    }
+
+    func testDNSDiagnosticsUseTheCurrentEngine() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".yaml")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("hosts:\n  vm.test: 192.0.2.30\ndns:\n  enable: true\nrules:\n  - MATCH,REJECT".utf8).write(to: url)
+        let session = try await UTMFlClashNetwork.start(for: [adapter(url)])
+        let live = try XCTUnwrap(session)
+        let result: String = try await live.inspect("lookup", name: "vm.test", kind: "A")
+        XCTAssertTrue(result.contains("192.0.2.30"))
+        let flushed: Bool = try await live.inspect("flush")
+        XCTAssertTrue(flushed)
+        let providers: [UTMFlClashEvent] = try await live.inspect("providers")
+        XCTAssertTrue(providers.isEmpty)
+        do {
+            let _: Bool = try await live.inspect("update", name: "missing")
+            XCTFail("Unknown provider")
+        } catch let error as UTMFlClashError {
+            XCTAssertEqual(error, .diagnostics)
+        }
+    }
+}
+
+@MainActor
+extension UTMFlClashTests {
+    func testEncryptedBackupRoundTripAndTampering() async throws {
+        typealias Profile = UTMFlClashSubscription
+        let id = UUID()
+        let other = UUID()
+        defer {
+            for vm in [id, other] { try? FileManager.default.removeItem(at: Profile.directory(vm)) }
+        }
+        let manager = UTMFlClashProfiles(vmID: id)
+        let address = try XCTUnwrap(URL(string: "https://example.invalid/private-subscription"))
+        let item = Profile(name: "One", address: address, intervalHours: 24, updated: Date())
+        let local = Profile(name: "Two", address: nil, intervalHours: 0, updated: Date())
+        try await manager.save(item, data: Data(subscriptionProfile.utf8))
+        try await manager.save(local, data: Data("rules:\n  - MATCH,REJECT".utf8))
+        var edits = UTMFlClashOverrides()
+        edits.rules = ["DOMAIN,private.test,REJECT"]
+        try await manager.saveOverrides(edits, source: manager.file(item), reset: false)
+        let backup = try UTMFlClashBackup.snapshot(vmID: id, url: manager.file(item), picks: ["Region": "Tokyo"])
+        let bytes = try backup.seal(password: "test passphrase")
+        XCTAssertNil(bytes.range(of: Data("private-subscription".utf8)))
+        XCTAssertNil(bytes.range(of: Data("private.test".utf8)))
+        XCTAssertThrowsError(try UTMFlClashBackup.open(bytes, password: "wrong"))
+        var modified = bytes
+        modified[bytes.count - 1] ^= 1
+        XCTAssertThrowsError(try UTMFlClashBackup.open(modified, password: "test passphrase"))
+        let decoded = try UTMFlClashBackup.open(bytes, password: "test passphrase")
+        let target = UTMFlClashProfiles(vmID: other)
+        let active = try await target.restore(decoded)
+        XCTAssertEqual(decoded.selections["Region"], "Tokyo")
+        XCTAssertNotEqual(Profile.identifier(active, for: other), item.id)
+        XCTAssertEqual(try Profile.read(XCTUnwrap(active)).subscription.address, address)
+        XCTAssertEqual(try UTMFlClashOverrides.read(other), edits)
+        XCTAssertEqual(try Profile.list(for: other).map(\.name), ["One", "Two"])
+        XCTAssertEqual(try Profile.list(for: id).count, 2)
+        XCTAssertThrowsError(try UTMFlClashWebDAV.request(url: XCTUnwrap(URL(string: "http://example.invalid/file")), user: "", password: "", upload: bytes))
+        let put = try UTMFlClashWebDAV.request(url: address, user: "user", password: "test", upload: bytes)
+        XCTAssertEqual(put.httpMethod, "PUT")
+        XCTAssertEqual(put.httpBody, bytes)
+        XCTAssertEqual(try UTMFlClashWebDAV.request(url: address, user: "", password: "", upload: nil).httpMethod, "GET")
+    }
+
+    func testSubscriptionUsageAndBatchUpdatePartialFailure() async throws {
+        typealias Profile = UTMFlClashSubscription
+        let usage = try XCTUnwrap(Profile.Usage("upload=40; Download=60; total=300; expire=2000000000"))
+        XCTAssertEqual(usage.used, 100)
+        XCTAssertEqual(usage.total, 300)
+        XCTAssertEqual(usage.expires?.timeIntervalSince1970, 2000000000)
+        XCTAssertNil(Profile.Usage("not-a-quota"))
+        XCTAssertNil(Profile.Usage("upload=9223372036854775807; download=1"))
+        let id = UUID()
+        defer { try? FileManager.default.removeItem(at: Profile.directory(id)) }
+        let manager = UTMFlClashProfiles(vmID: id) { url in
+            if url.lastPathComponent == "broken" { throw UTMFlClashError.download }
+            return Data("rules:\n  - MATCH,REJECT".utf8)
+        }
+        let original = Data(subscriptionProfile.utf8)
+        for name in ["broken", "local", "working"] {
+            let item = Profile(name: name, address: name == "local" ? nil : URL(string: "https://example.invalid/" + name), intervalHours: 0, updated: Date())
+            try await manager.save(item, data: original)
+        }
+        let success = await manager.perform { try await manager.updateAll() }
+        XCTAssertFalse(success)
+        XCTAssertEqual(manager.failure, .download)
+        for item in manager.items {
+            let content = try Profile.read(manager.file(item)).content
+            XCTAssertEqual(content == original, item.name != "working")
+        }
+    }
+}
+
+@MainActor
+extension UTMFlClashTests {
+    func testQemuUsesPrivateDatagramOnlyAndRejectsAdditionalDevices() throws {
+        let config = UTMQemuConfiguration.testFixture(named: "VM")
+        var card = UTMQemuConfigurationNetwork()
+        card.mode = .flClash
+        card.hardware = QEMUNetworkDevice_aarch64.virtio_net_pci
+        card.vlanGuestAddress = "192.168.0.0/24"
+        card.isIsolateFromHost = true
+        config.networks = [card]
+        XCTAssertThrowsError(try config.validateFlClash())
+        card.flClashSettings.setFlClashProfile(URL(fileURLWithPath: "/private/test.yaml"))
+        config.networks = [card]
+        XCTAssertNoThrow(try config.validateFlClash())
+        XCTAssertFalse(card.isVmnet)
+        let encoded = try PropertyListEncoder().encode(card)
+        XCTAssertNil(encoded.range(of: Data("test.yaml".utf8)))
+        let arguments = config.allArguments.map(\.string)
+        let marker = try XCTUnwrap(arguments.firstIndex(of: "-netdev"))
+        XCTAssertEqual(arguments[marker + 1], "dgram,id=net0,local.type=fd,local.str=0")
+        XCTAssertFalse(arguments.contains(where: { $0.contains("vmnet-") || $0.contains("usb-redir") || $0.contains("hostfwd") }))
+        config.networks.append(.init())
+        XCTAssertThrowsError(try config.validateFlClash())
+        config.networks = [card]
+        for bad in ["-nic user", "-readconfig file", "-append linux -netdev user,id=x", "-device usb-host"] {
+            config.qemu.additionalArguments = [QEMUArgument(bad)]
+            XCTAssertThrowsError(try config.validateFlClash())
+        }
+        config.qemu.additionalArguments = [QEMUArgument("-append \"console=ttyAMA0 rdinit=/init\"")]
+        XCTAssertNoThrow(try config.validateFlClash())
+    }
+}
+
+private final class FlClashFixtureTransport: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let code: Int
+        let bytes: Data
+        switch (url.path, request.httpMethod) {
+        case ("/profiles", "GET"):
+            code = 200
+            bytes = Data("rules:\n  - MATCH,REJECT".utf8)
+        case ("/archive", "PUT"), ("/archive", "GET"):
+            code = request.value(forHTTPHeaderField: "Authorization") == nil ? 401 : 200
+            bytes = Data([0, 1, 0, 2])
+        default:
+            code = 404
+            bytes = Data()
+        }
+        let headers = ["Subscription-Userinfo": "upload=100; download=300; total=500"]
+        let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: bytes)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+extension UTMFlClashTests {
+    func testWebDAVAndSubscriptionUseAnIsolatedTransport() async throws {
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [FlClashFixtureTransport.self]
+        let endpoint = try XCTUnwrap(URL(string: "https://example.invalid/archive"))
+        let web = UTMFlClashWebDAV()
+        let upload = try await web.transfer(url: endpoint, user: "fixture", password: "test", upload: Data([0,1,0,2]), configuration: session)
+        XCTAssertTrue(upload.isEmpty)
+        let download = try await web.transfer(url: endpoint, user: "fixture", password: "test", upload: nil, configuration: session)
+        XCTAssertEqual(download, Data([0,1,0,2]))
+        do {
+            _ = try await web.transfer(url: endpoint, user: "", password: "", upload: nil, configuration: session)
+            XCTFail("Rejected authentication")
+        } catch let error as UTMFlClashError {
+            XCTAssertEqual(error, .webDAV)
+        }
+        let url = endpoint.deletingLastPathComponent().appendingPathComponent("profiles")
+        let result = try await UTMFlClashSubscription.download(url, configuration: session)
+        XCTAssertEqual(result.usage?.used, 400)
+        XCTAssertEqual(result.usage?.total, 500)
+        XCTAssertEqual(result.content, Data("rules:\n  - MATCH,REJECT".utf8))
+    }
+}

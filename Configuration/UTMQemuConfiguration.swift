@@ -356,6 +356,9 @@ extension UTMQemuConfiguration {
     }
     
     func saveData(to dataURL: URL) async throws -> [URL] {
+        #if os(macOS)
+        try validateFlClash()
+        #endif
         var existingDataURLs = [URL]()
         
         existingDataURLs += try await _information.saveData(to: dataURL)

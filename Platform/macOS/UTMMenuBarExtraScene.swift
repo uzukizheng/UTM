@@ -62,6 +62,10 @@ private struct VMMenuItem: View {
                     data.run(vm: vm)
                 }
             } else if !vm.isBusy {
+                if vm.state == .started, (vm.wrapped as? any UTMFlClashMachine)?.flClashSettings != nil {
+                    Button("FlClash…") { VMFlClashShortcuts.shared.show(vm) }
+                    Divider()
+                }
                 Button("Stop") {
                     data.stop(vm: vm)
                 }

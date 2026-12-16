@@ -49,6 +49,7 @@ enum UTMRemoteMessageServer: UInt8, MessageID {
     case pasteDisplayClipboard
     case copyDisplayClipboard
     case sendDisplayKeys
+    case flClashControl
 }
 
 
@@ -306,6 +307,41 @@ extension UTMRemoteMessageServer {
         }
 
         struct Reply: Serializable, Codable {}
+    }
+
+    /// Authenticated VM controls. Only display metadata crosses the wire.
+    struct FlClashControl: Message {
+        static let id = UTMRemoteMessageServer.flClashControl
+        enum Action: Codable {
+            case groups
+            case select(group: String, node: String, reconnect: Bool)
+            case delay(group: String, node: String)
+            case connections
+            case disconnect(UInt64)
+            case profiles
+            case use(UUID)
+            case reload
+            case update(UUID)
+        }
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            let action: Action
+        }
+
+        struct Profile: Codable, Identifiable {
+            let id: UUID
+            let name: String
+            let active: Bool
+            let canUpdate: Bool
+        }
+
+        struct Reply: Serializable, Codable {
+            var groups: [UTMFlClashGroup]?
+            var delay: Int?
+            var profiles: [Profile]?
+            var connections: UTMFlClashConnections?
+        }
     }
 
     // MARK: - Displays of Apple virtual machines
@@ -576,6 +612,41 @@ extension UTMRemoteMessageClient {
         }
 
         struct Reply: Serializable, Codable {}
+    }
+
+    /// Authenticated VM controls. Only display metadata crosses the wire.
+    struct FlClashControl: Message {
+        static let id = UTMRemoteMessageServer.flClashControl
+        enum Action: Codable {
+            case groups
+            case select(group: String, node: String, reconnect: Bool)
+            case delay(group: String, node: String)
+            case connections
+            case disconnect(UInt64)
+            case profiles
+            case use(UUID)
+            case reload
+            case update(UUID)
+        }
+
+        struct Request: Serializable, Codable {
+            let id: UUID
+            let action: Action
+        }
+
+        struct Profile: Codable, Identifiable {
+            let id: UUID
+            let name: String
+            let active: Bool
+            let canUpdate: Bool
+        }
+
+        struct Reply: Serializable, Codable {
+            var groups: [UTMFlClashGroup]?
+            var delay: Int?
+            var profiles: [Profile]?
+            var connections: UTMFlClashConnections?
+        }
     }
 
     // MARK: - Displays of Apple virtual machines

@@ -7,9 +7,38 @@ import Foundation
 struct UTMFlClashSubscription: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String
-    var address: URL
+    var address: URL?
     var intervalHours: Int
     var updated: Date
+    var usage: Usage?
+
+    struct Usage: Codable, Equatable, Sendable {
+        let used: Int64
+        let total: Int64?
+        let expires: Date?
+
+        init?(_ header: String?) {
+            guard let text = header else { return nil }
+            var values: [String: Int64] = [:]
+            for part in text.split(separator: ";") {
+                let fields = part.split(separator: "=", maxSplits: 1)
+                guard fields.count == 2,
+                      let n = Int64(fields[1].trimmingCharacters(in: .whitespaces)), n >= 0 else { continue }
+                values[fields[0].trimmingCharacters(in: .whitespaces).lowercased()] = n
+            }
+            guard values.keys.contains(where: { ["upload", "download", "total", "expire"].contains($0) }) else { return nil }
+            let (sum, overflow) = (values["upload"] ?? 0).addingReportingOverflow(values["download"] ?? 0)
+            guard !overflow else { return nil }
+            used = sum
+            total = values["total"].flatMap { $0 > 0 ? $0 : nil }
+            expires = values["expire"].flatMap { $0 > 0 && $0 < 253402300800 ? Date(timeIntervalSince1970: TimeInterval($0)) : nil }
+        }
+    }
+
+    struct Download: Sendable {
+        let content: Data
+        let usage: Usage?
+    }
 
     struct Document: Codable {
         let subscription: UTMFlClashSubscription
@@ -59,11 +88,14 @@ struct UTMFlClashSubscription: Codable, Identifiable, Equatable {
     }
 
     func stage(content: Data, for vmID: UUID) throws -> URL {
+        try Self.stagePrivate(PropertyListEncoder().encode(Document(subscription: self, content: content)), for: vmID)
+    }
+
+    static func stagePrivate(_ data: Data, for vmID: UUID) throws -> URL {
         let directory = Self.directory(vmID)
         let temporary = directory.appendingPathComponent("." + UUID().uuidString)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let data = try PropertyListEncoder().encode(Document(subscription: self, content: content))
             try data.write(to: temporary, options: .withoutOverwriting)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
             return temporary
@@ -75,7 +107,8 @@ struct UTMFlClashSubscription: Codable, Identifiable, Equatable {
 
     static func publish(_ temporary: URL, to file: URL) throws {
         guard temporary.deletingLastPathComponent() == file.deletingLastPathComponent(),
-              isManaged(file), rename(temporary.path, file.path) == 0 else { throw UTMFlClashError.storage }
+              isManaged(file) || (file.lastPathComponent == "Overrides.plist" && file.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path),
+              rename(temporary.path, file.path) == 0 else { throw UTMFlClashError.storage }
     }
 
     static func validAddress(_ url: URL) -> Bool {
@@ -85,12 +118,11 @@ struct UTMFlClashSubscription: Codable, Identifiable, Equatable {
     }
 
     func isDue(at now: Date) -> Bool {
-        intervalHours > 0 && now.timeIntervalSince(updated) >= TimeInterval(intervalHours) * 3600
+        address != nil && intervalHours > 0 && now.timeIntervalSince(updated) >= TimeInterval(intervalHours) * 3600
     }
 
-    static func download(_ url: URL) async throws -> Data {
+    static func download(_ url: URL, configuration: URLSessionConfiguration = .ephemeral) async throws -> Download {
         guard validAddress(url) else { throw UTMFlClashError.invalidSubscription }
-        let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource = 45
         configuration.timeoutIntervalForRequest = 20
         configuration.httpShouldSetCookies = false
@@ -113,7 +145,7 @@ struct UTMFlClashSubscription: Codable, Identifiable, Equatable {
                 content.append(byte)
             }
             guard !content.isEmpty else { throw UTMFlClashError.download }
-            return content
+            return Download(content: content, usage: Usage(http.value(forHTTPHeaderField: "Subscription-Userinfo")))
         } catch let error as UTMFlClashError {
             throw error
         } catch {
@@ -139,8 +171,8 @@ private final class SubscriptionRedirects: NSObject, URLSessionTaskDelegate {
 final class UTMFlClashProfiles: ObservableObject {
     typealias Subscription = UTMFlClashSubscription
     let vmID: UUID
-    private weak var vm: UTMAppleVirtualMachine?
-    private let fetch: (URL) async throws -> Data
+    private(set) weak var vm: (any UTMFlClashMachine)?
+    private let fetch: (URL) async throws -> Subscription.Download
     private var monitor: Task<Void, Never>?
     private var retryAfter = Date.distantPast
     private var revision: UTMFlClashNetwork.FileRevision?
@@ -150,10 +182,14 @@ final class UTMFlClashProfiles: ObservableObject {
     var error: String? { failure?.localizedDescription }
     @Published private(set) var lastApplied: Date?
 
-    init(vmID: UUID, vm: UTMAppleVirtualMachine? = nil, fetch: @escaping (URL) async throws -> Data = Subscription.download) {
+    init(vmID: UUID, vm: (any UTMFlClashMachine)? = nil, fetch: ((URL) async throws -> Data)? = nil) {
         self.vmID = vmID
         self.vm = vm
-        self.fetch = fetch
+        if let fetch = fetch {
+            self.fetch = { url in Subscription.Download(content: try await fetch(url), usage: nil) }
+        } else {
+            self.fetch = { try await Subscription.download($0) }
+        }
     }
 
     deinit { monitor?.cancel() }
@@ -190,9 +226,26 @@ final class UTMFlClashProfiles: ObservableObject {
     /// Active subscriptions replace the cached profile only after this engine accepts the change.
     func update(_ item: Subscription) async throws {
         guard !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              Subscription.validAddress(item.address) else { throw UTMFlClashError.invalidSubscription }
-        let response = try await fetch(item.address)
-        let content = try await UTMFlClashNetwork.normalizeSubscription(response)
+              let url = item.address, Subscription.validAddress(url) else { throw UTMFlClashError.invalidSubscription }
+        let response = try await fetch(url)
+        var received = item
+        received.usage = response.usage
+        try await save(received, data: response.content)
+    }
+
+    func updateAll() async throws {
+        var firstFailure: Error?
+        for item in items where item.address != nil {
+            try Task.checkCancellation()
+            do { try await update(item) } catch { firstFailure = firstFailure ?? error }
+        }
+        if let failure = firstFailure { throw failure }
+    }
+
+    func save(_ item: Subscription, data: Data) async throws {
+        guard data.count <= 16 * 1024 * 1024 else { throw UTMFlClashError.tooLarge }
+        guard !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw UTMFlClashError.invalidProfile }
+        let content = try await UTMFlClashNetwork.normalizeSubscription(data)
         var updated = item
         updated.updated = Date()
         let saved = updated
@@ -274,5 +327,29 @@ final class UTMFlClashProfiles: ObservableObject {
             let success = await perform { try await self.apply(url) }
             if !success && failure == .busy { revision = previous }
         }
+    }
+}
+
+extension UTMFlClashProfiles {
+    func restore(_ backup: UTMFlClashBackup) async throws -> URL? {
+        let imported = try await backup.restore(vmID: vmID)
+        defer { try? FileManager.default.removeItem(at: imported.staged) }
+        do {
+            try Task.checkCancellation()
+            if let vm = vm {
+                guard let url = imported.active else { throw UTMFlClashError.missingProfile }
+                let data = try await UTMFlClashNetwork.background { try UTMFlClashNetwork.readProfile(url) }
+                try await vm.applyFlClashProfile(url, data: data, staged: imported.staged, overrides: backup.overrides,
+                                                  restoredPicks: backup.selections)
+            } else {
+                try Subscription.publish(imported.staged, to: UTMFlClashOverrides.file(vmID))
+            }
+        } catch {
+            for item in imported.items { try? FileManager.default.removeItem(at: file(item)) }
+            throw error
+        }
+        items += imported.items
+        items.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return imported.active
     }
 }

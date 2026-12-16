@@ -43,6 +43,7 @@ struct UTMRemoteAppleDisplayView: View {
     @State private var isFloatingKeyboardShown = false
     @State private var floatingKeyboardOffset = CGSize.zero
     @State private var isToolbarExpanded = false
+    @State private var showingFlClash = false
     /// What the latest copy or paste did, shown for a moment below the buttons.
     @State private var shownClipboardNote: UTMRemoteAppleDisplay.ClipboardNote?
     @Environment(\.scenePhase) private var scenePhase
@@ -78,6 +79,9 @@ struct UTMRemoteAppleDisplayView: View {
         .background(Color.black.ignoresSafeArea())
         .background(LandscapeWhenClosed())
         .statusBarHidden()
+        .sheet(isPresented: $showingFlClash) {
+            UTMRemoteFlClash(server: display.server, id: display.id, name: display.name) { showingFlClash = false }
+        }
         .onChange(of: frameRate) { newValue in
             Task {
                 await display.setFrameRate(newValue)
@@ -242,6 +246,10 @@ struct UTMRemoteAppleDisplayView: View {
             Label("Keyboard", systemImage: "keyboard")
         }
         Menu {
+            if display.server.capabilities?.contains(.hasFlClashControls) == true {
+                Button { showingFlClash = true } label: { Label("FlClash…", systemImage: "network") }
+                Divider()
+            }
             Picker(selection: $frameRate) {
                 ForEach(UTMRemoteAppleDisplay.frameRates, id: \.self) { frameRate in
                     Text("\(frameRate) fps").tag(frameRate)
