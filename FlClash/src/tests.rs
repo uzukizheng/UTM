@@ -1100,7 +1100,7 @@ fn a_disabled_yaml_resolver_cannot_switch_the_protected_guest_to_system_dns() {
 fn protected_upstreams_remove_unsafe_overrides_and_never_use_unbound_sockets() {
     let input=b"proxies:\n  - {name: First, type: socks5, server: 127.0.0.1, port: 1}\ndns:\n  enable: true\n  nameserver: [1.1.1.1, 'system://', 'https://example.invalid/dns-query#DIRECT&ecs=1.2.3.4/24', 'dhcp://en0']\n  nameserver-policy: {test.com: '8.8.8.8#en0'}\n  fallback: [8.8.4.4]\n  append-system: true\n  direct-nameserver: [8.8.8.8]\n  proxy-server-nameserver: [system]\n  proxy-server-nameserver-policy: {test.com: system}\n  respect-rules: true\nrules:\n  - MATCH,DIRECT";
     let (raw, policy) = protection::Protection::default().prepare(input).unwrap();
-    assert_eq!(policy.dns_proxy.as_deref(), Some("First"));
+    assert_eq!(policy.packet.dns_proxy.as_deref(), Some("First"));
     let dns = concord_config::load_raw(raw, &Default::default())
         .unwrap()
         .dns;

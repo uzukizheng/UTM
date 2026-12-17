@@ -161,8 +161,11 @@ fn apply(text: &str, edits: &Value) -> Option<Value> {
         None => Default::default(),
     };
     let (candidate, policy) = settings.prepare(yaml.as_bytes()).ok()?;
+    let direct_domains = crate::host_dns::Domains::suggestions(&candidate);
     concord_config::load_raw(candidate, &Default::default()).ok()?;
-    Some(json!({"text":yaml,"targets":targets,"dnsTarget":policy.dns_proxy.as_deref()}))
+    Some(
+        json!({"text":yaml,"targets":targets,"dnsTarget":policy.packet.dns_proxy.as_deref(),"directDomains":direct_domains}),
+    )
 }
 
 /// # Safety

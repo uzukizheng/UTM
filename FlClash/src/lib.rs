@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! An isolated Concord engine and Ethernet endpoint for each Apple VM.
 mod ethernet;
+mod host_dns;
 mod logs;
 mod management;
 mod monitor;
@@ -107,7 +108,7 @@ async fn install(engine: &Arc<Engine>, raw: RawConfig, selected: nodes::Picks) -
 struct Worker {
     engine: Arc<Engine>,
     _home: tempfile::TempDir,
-    policy: concord_tunnel::PacketPolicy,
+    policy: protection::Policy,
     ipv6: tokio::sync::watch::Sender<bool>,
     device: Ethernet,
     stop: CancellationToken,
@@ -126,7 +127,7 @@ impl Link {
         &self,
         raw: RawConfig,
         selected: nodes::Picks,
-        policy: concord_tunnel::PacketPolicy,
+        policy: protection::Policy,
     ) -> Result<Worker, i32> {
         let home = tempfile::Builder::new()
             .prefix("utm-concord-")
@@ -139,8 +140,13 @@ impl Link {
             sink: self.monitor.clone(),
         });
         let tunnel = engine.packet_tunnel();
+        if !policy.domains.is_empty() {
+            tunnel
+                .set_host_dns(Arc::new(host_dns::Resolver::new(policy.domains.clone())))
+                .map_err(|_| START_FAILED)?;
+        }
         tunnel
-            .set_packet_policy(policy.clone())
+            .set_packet_policy(policy.packet.clone())
             .map_err(|_| START_FAILED)?;
         let level = monitor::Monitor::profile_level(&raw);
         let (ipv6, enabled) = tokio::sync::watch::channel(raw.general["ipv6"] == true);

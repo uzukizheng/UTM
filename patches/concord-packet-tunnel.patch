@@ -54,6 +54,271 @@
          let (staged, replaces) = match source {
 +            Source::InMemory(raw) => (Ok((*raw, None)), true),
              Source::Working => (working(&home, &path), false),
+--- a/crates/dns/src/build.rs
++++ b/crates/dns/src/build.rs
+@@ -377,13 +377,21 @@
+         };
+         let events = &deps.events;
++        let host_dns = deps.dialer.upgrade().and_then(|dialer| dialer.host_dns());
++        let group = |parts| Group::with_host_dns(parts, Arc::clone(events), host_dns.clone());
+         let plain = |clients| {
+             let parts = parts(clients, Vec::new(), no_filters(), false, Vec::new(), config);
+-            Group::new(parts, Arc::clone(events))
++            group(parts)
+         };
+
+         let ipv6 = config.ipv6 && deps.ipv6;
+         let rules = deps.rules.as_ref();
+-        let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
+-        let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
++        let mut enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
++        // Keep the hostname for guest rules even when the rest of the profile
++        // uses plain DNS without reverse mappings.
++        if host_dns.is_some() && enhancer.mapping.is_none() {
++            enhancer = enhancer.with_mapping();
++        }
++        let mut hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
++        hosts.host_dns = host_dns.clone();
+
+         if !config.enable {
+@@ -416,15 +424,12 @@
+         let fallback = builder.clients(&config.fallback, respect)?;
+         let filters = fallback_filters(config, deps.rules.as_ref())?;
+-        let main = Group::new(
+-            parts(
+-                main_clients,
+-                fallback,
+-                filters,
+-                config.fallback_lazy_query,
+-                main_policy,
+-                config,
+-            ),
+-            Arc::clone(&deps.events),
+-        );
++        let main = group(parts(
++            main_clients,
++            fallback,
++            filters,
++            config.fallback_lazy_query,
++            main_policy,
++            config,
++        ));
+
+         let proxy = if config.proxy_server_nameserver.is_empty() {
+@@ -437,7 +442,11 @@
+                 "dns.proxy-server-nameserver-policy",
+             )?;
+-            Some(Group::new(
+-                parts(clients, Vec::new(), no_filters(), false, policy, config),
+-                Arc::clone(&deps.events),
+-            ))
++            Some(group(parts(
++                clients,
++                Vec::new(),
++                no_filters(),
++                false,
++                policy,
++                config,
++            )))
+         };
+@@ -452,4 +461,4 @@
+                 direct_parts.policy = main.policy();
+             }
+-            Some(Group::new(direct_parts, Arc::clone(&deps.events)))
++            Some(group(direct_parts))
+         };
+--- a/crates/dns/src/dialer.rs
++++ b/crates/dns/src/dialer.rs
+@@ -26,8 +26,20 @@
+ /// for the upstream's own address.
+ pub const RESPECT_RULES: &str = "RULES";
++
++/// A host-owned, exclusive route for a set of domain names. It cannot be
++/// installed by a profile or emulated by a generic system:// client.
++#[async_trait]
++pub trait HostDns: Send + Sync {
++    fn matches(&self, domain: &str) -> bool;
++    async fn query(&self, request: &Message) -> io::Result<Message>;
++}
+
+ /// The tunnel as a config's resolver sees it. The tunnel implements it; the resolver holds it
+ /// weakly because the tunnel owns the resolver.
+ pub trait UpstreamTunnel: Send + Sync {
++    fn host_dns(&self) -> Option<Arc<dyn HostDns>> {
++        None
++    }
++
+     /// The dialer of one query, which takes it before anything it waits for. The dialer keeps
+     /// what the query is routed with, so a config that takes over while the query waits
+--- a/crates/dns/src/engine.rs
++++ b/crates/dns/src/engine.rs
+@@ -165,3 +165,3 @@
+     pub fn mapping_enabled(&self) -> bool {
+-        self.enhancer.mode != DnsMode::Normal
++        self.enhancer.mapping.is_some()
+     }
+--- a/crates/dns/src/enhance.rs
++++ b/crates/dns/src/enhance.rs
+@@ -158,6 +158,9 @@
+         let asked = Asked::of(req)?;
+         let query = asked.query();
++        if self.hosts.host_dns.is_some() && req.queries.len() != 1 {
++            return Err(io::Error::other("split DNS requires exactly one question"));
++        }
+         let hosted = self.enhancer.use_hosts && msg::is_ip_request(query);
+-        let host = if hosted || self.enhancer.mode != DnsMode::Normal {
++        let host = if hosted || self.mapping_enabled() {
+             msg::query_domain(query)
+         } else {
+@@ -291,4 +294,7 @@
+         }
+         let en = &self.enhancer;
++        if self.hosts.uses_host_dns(host) {
++            return self.resolve_mapped(asked, host, initiator).await;
++        }
+         let mut strip_hints = false;
+         if en.mode == DnsMode::FakeIp {
+--- a/crates/dns/src/hosts.rs
++++ b/crates/dns/src/hosts.rs
+@@ -154,4 +154,5 @@
+ /// operating system's hosts file.
+ pub struct Hosts {
++    pub(crate) host_dns: Option<Arc<dyn crate::HostDns>>,
+     trie: DomainTrie<HostValue>,
+     system: Option<SystemHosts>,
+@@ -161,4 +162,5 @@
+     fn default() -> Self {
+         Hosts {
++            host_dns: None,
+             trie: DomainTrie::new(),
+             system: None,
+@@ -183,4 +185,5 @@
+     pub fn from_config(config: &HostsConfig, use_system_hosts: bool) -> Result<Self, DnsError> {
+         let mut hosts = Hosts {
++            host_dns: None,
+             trie: DomainTrie::new(),
+             system: use_system_hosts.then(SystemHosts::new),
+@@ -214,9 +217,19 @@
+     }
+
++    pub(crate) fn uses_host_dns(&self, domain: &str) -> bool {
++        self.host_dns
++            .as_ref()
++            .is_some_and(|host| host.matches(domain))
++    }
++
+     pub(crate) fn lookup<'a>(&'a self, domain: &'a str) -> HostLookup<'a> {
+         HostLookup {
+             hosts: self,
+             domain,
+-            entry: self.trie.search(domain),
++            entry: if self.uses_host_dns(domain) {
++                None
++            } else {
++                self.trie.search(domain)
++            },
+         }
+     }
+@@ -240,4 +253,7 @@
+                 visited.insert(ascii_lowercase(self.domain));
+                 while value.is_domain && visited.insert(ascii_lowercase(&value.domain)) {
++                    if self.hosts.uses_host_dns(&value.domain) {
++                        break;
++                    }
+                     match self.hosts.trie.search(&value.domain) {
+                         Some(next) if next.script.is_none() => value = next,
+@@ -248,5 +264,8 @@
+             return (Some(value.clone()), value.is_domain == is_domain);
+         }
+-        if !is_domain && let Some(system) = &self.hosts.system {
++        if !is_domain
++            && !self.hosts.uses_host_dns(self.domain)
++            && let Some(system) = &self.hosts.system
++        {
+             let ips = system.lookup(self.domain);
+             if let Some(value) = HostValue::from_ips(ips) {
+--- a/crates/dns/src/lib.rs
++++ b/crates/dns/src/lib.rs
+@@ -31,5 +31,5 @@
+ use std::sync::Arc;
+
+-pub use dialer::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
++pub use dialer::{HostDns, RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
+ pub use engine::{DnsMemory, Resolver, ResolverDeps};
+ pub use fakeip::FakeIpPool;
+--- a/crates/dns/src/resolver.rs
++++ b/crates/dns/src/resolver.rs
+@@ -270,4 +270,5 @@
+ /// One of the resolvers mihomo builds: its servers, its policy, its own cache.
+ pub(crate) struct Group {
++    host_dns: Option<Arc<dyn crate::HostDns>>,
+     parts: GroupParts,
+     state: Mutex<GroupState>,
+@@ -284,6 +285,16 @@
+     }
+
++    #[cfg(test)]
+     pub(crate) fn new(parts: GroupParts, events: Arc<dyn EventSink>) -> Arc<Self> {
++        Self::with_host_dns(parts, events, None)
++    }
++
++    pub(crate) fn with_host_dns(
++        parts: GroupParts,
++        events: Arc<dyn EventSink>,
++        host_dns: Option<Arc<dyn crate::HostDns>>,
++    ) -> Arc<Self> {
+         Arc::new(Group {
++            host_dns,
+             state: Mutex::new(GroupState {
+                 cache: Cache::new(parts.cache_algorithm, parts.cache_size),
+@@ -348,4 +359,19 @@
+         let ip = msg::is_ip_request(query);
+         let domain = msg::query_domain(query);
++        // Select the host route before policy, primary or fallback clients.
++        // Never cache its answers here. Network changes belong to the host.
++        if let Some(host) = &self.host_dns {
++            if req.queries.len() != 1 {
++                return Err(io::Error::other("split DNS requires exactly one question"));
++            }
++            if host.matches(&domain) {
++                let answer = crate::client::by_deadline(cx, host.query(req)).await?;
++                return Ok(Batch {
++                    msg: crate::client::checked(req, answer)?,
++                    upstream: "host".into(),
++                    cache: false,
++                });
++            }
++        }
+         let domain = (!domain.is_empty()).then_some(domain.as_str());
+         let policy =
+@@ -378,4 +404,8 @@
+             let query = asked.query();
+             let trace = Trace::new(query, initiator);
++            let local = group
++                .host_dns
++                .as_ref()
++                .is_some_and(|h| h.matches(&msg::query_domain(query)));
+             let result = group.run_query(&asked, Cx::new(initiator)).await;
+             let cached = result
+@@ -394,5 +424,5 @@
+                         state.cache.put(key, entry);
+                     }
+-                    (result.is_err() && matches!(retry, Retry::Once)).then(|| {
++                    (result.is_err() && !local && matches!(retry, Retry::Once)).then(|| {
+                         let (next_tx, next_rx) = watch::channel(None);
+                         state.flights.insert(key.clone(), next_rx);
+@@ -414,5 +444,10 @@
+                 }
+                 Err(err) => {
+-                    let id = trace.emit(group.events.as_ref(), Err(&err), "", false);
++                    let id = trace.emit(
++                        group.events.as_ref(),
++                        Err(&err),
++                        if local { "host" } else { "" },
++                        false,
++                    );
+                     (Err(Arc::new(err)), id)
+                 }
 --- a/crates/tunnel/src/dns_upstream.rs
 +++ b/crates/tunnel/src/dns_upstream.rs
 @@ -36,2 +36,3 @@
@@ -64,7 +329,14 @@
          DnsUpstreams {
 +            policy: inner.packet_policy.get().cloned().unwrap_or_default(),
              general: Arc::new(DnsUpstream {
-@@ -135,3 +137,9 @@
+@@ -109,2 +111,6 @@
+ impl UpstreamTunnel for DnsUpstream {
++    fn host_dns(&self) -> Option<Arc<dyn concord_dns::HostDns>> {
++        self.seat.inner.upgrade()?.host_dns.get().cloned()
++    }
++
+     fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
+@@ -135,3 +141,9 @@
              target,
 -            proxy: (via != RESPECT_RULES).then_some(via),
 +            proxy: held
@@ -75,7 +347,7 @@
 +                .as_deref()
 +                .or_else(|| (via != RESPECT_RULES).then_some(via)),
              mesh_use: self.mesh_use,
-@@ -160,3 +168,7 @@
+@@ -160,3 +172,7 @@
          let ruled;
 -        let target = if via == RESPECT_RULES {
 +        let pinned = self
@@ -86,12 +358,18 @@
              ruled = lookup.lookup(target).await?;
 --- a/crates/tunnel/src/lib.rs
 +++ b/crates/tunnel/src/lib.rs
-@@ -21,3 +21,4 @@
+@@ -17,8 +17,10 @@
+ use concord_common::intercept;
+
++pub use concord_dns::HostDns;
+ pub use dns_upstream::DnsUpstreams;
+ pub use runtime::Parts as RuntimeParts;
  pub use runtime::{
 -    DEFAULT_UDP_TIMEOUT, ExplainFlow, LiveOptions, RouteExplanation, Runtime, Tunnel, TunnelStatus,
 +    DEFAULT_UDP_TIMEOUT, ExplainFlow, LiveOptions, PacketPolicy, RouteExplanation, Runtime, Tunnel,
 +    TunnelStatus,
  };
+ pub use table::{ConnTable, Registration, Tracked};
 --- a/crates/tunnel/src/route.rs
 +++ b/crates/tunnel/src/route.rs
 @@ -256,2 +256,50 @@
@@ -167,7 +445,9 @@
                          run.skip();
 --- a/crates/tunnel/src/runtime.rs
 +++ b/crates/tunnel/src/runtime.rs
-@@ -249,2 +249,12 @@
+@@ -247,4 +247,15 @@
+ pub(crate) struct InterceptorSlot(pub Arc<dyn ConnInterceptor>);
++
 +/// Independent of the profile. A packet host installs it before the first resolver
 +/// is built, so a replacement profile cannot weaken the host's network policy.
 +#[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -176,15 +456,24 @@
 +    pub https_resolvers: Arc<std::collections::HashSet<String>>,
 +    pub guard_webrtc: bool,
 +}
-+
+
  pub(crate) struct Inner {
 +    pub packet_policy: std::sync::OnceLock<PacketPolicy>,
++    pub host_dns: std::sync::OnceLock<Arc<dyn concord_dns::HostDns>>,
      pub table: Arc<ConnTable>,
-@@ -314,2 +324,3 @@
+@@ -314,2 +325,4 @@
              inner: Arc::new(Inner {
 +                packet_policy: std::sync::OnceLock::new(),
++                host_dns: std::sync::OnceLock::new(),
                  table,
-@@ -332,1 +343,5 @@
+@@ -332,1 +345,12 @@
++    pub fn set_host_dns(
++        &self,
++        host: Arc<dyn concord_dns::HostDns>,
++    ) -> Result<(), Arc<dyn concord_dns::HostDns>> {
++        self.inner.host_dns.set(host)
++    }
++
 +    pub fn set_packet_policy(&self, policy: PacketPolicy) -> Result<(), PacketPolicy> {
 +        self.inner.packet_policy.set(policy)
 +    }

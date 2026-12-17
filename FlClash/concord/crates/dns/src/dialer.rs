@@ -26,9 +26,21 @@ use crate::resolver::{DNS_TIMEOUT, Group};
 /// for the upstream's own address.
 pub const RESPECT_RULES: &str = "RULES";
 
+/// A host-owned, exclusive route for a set of domain names. It cannot be
+/// installed by a profile or emulated by a generic system:// client.
+#[async_trait]
+pub trait HostDns: Send + Sync {
+    fn matches(&self, domain: &str) -> bool;
+    async fn query(&self, request: &Message) -> io::Result<Message>;
+}
+
 /// The tunnel as a config's resolver sees it. The tunnel implements it; the resolver holds it
 /// weakly because the tunnel owns the resolver.
 pub trait UpstreamTunnel: Send + Sync {
+    fn host_dns(&self) -> Option<Arc<dyn HostDns>> {
+        None
+    }
+
     /// The dialer of one query, which takes it before anything it waits for. The dialer keeps
     /// what the query is routed with, so a config that takes over while the query waits
     /// neither ends it nor routes it.

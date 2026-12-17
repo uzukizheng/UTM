@@ -607,3 +607,101 @@ extension UTMFlClashTests {
         XCTAssertNil(try edits.compose(data).dnsTarget)
     }
 }
+
+@MainActor
+extension UTMFlClashTests {
+    func testHostDNSExceptionsAreExplicitPerVMAndSurviveBackups() async throws {
+        let data = Data("""
+        rules:
+          - DOMAIN-SUFFIX,corp.test,DIRECT
+          - DOMAIN,one.private.test,DIRECT
+          - DOMAIN-SUFFIX,other.test,REJECT
+          - MATCH,DIRECT
+        """.utf8)
+        let a = UUID(), b = UUID()
+        let manager = UTMFlClashProfiles(vmID: a)
+        defer {
+            for id in [a, b] { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
+        }
+        let item = UTMFlClashSubscription(name: "Local", address: nil, intervalHours: 0, updated: Date())
+        try await manager.save(item, data: data)
+        let url = manager.file(item)
+        var edits = UTMFlClashOverrides()
+        let suggestions = try edits.compose(data).directDomains
+        XCTAssertEqual(suggestions, ["=one.private.test", "corp.test"])
+        XCTAssertTrue(edits.privacy.hostDomainList.isEmpty)
+        edits.privacy.hostDomainList = "Corp.Test"
+        edits.privacy.addHostDomains(suggestions)
+        XCTAssertEqual(edits.privacy.hostDomainEntries, ["Corp.Test", "=one.private.test"])
+        try await manager.saveOverrides(edits, source: url, reset: false)
+        XCTAssertEqual(try UTMFlClashOverrides.read(a), edits)
+        XCTAssertTrue(try UTMFlClashOverrides.read(b).privacy.hostDomainList.isEmpty)
+        let backup = try UTMFlClashBackup.snapshot(vmID: a, url: url, picks: [:])
+        let decoded = try UTMFlClashBackup.open(backup.seal(password: "fixture"), password: "fixture")
+        XCTAssertEqual(decoded.overrides.privacy, edits.privacy)
+        var bad = edits
+        XCTAssertTrue(edits.privacy.validHostDomains)
+        bad.privacy.hostDomainList = "*"
+        XCTAssertFalse(bad.privacy.validHostDomains)
+        let applied = await manager.perform { try await manager.saveOverrides(bad, source: url, reset: false) }
+        XCTAssertFalse(applied)
+        XCTAssertEqual(try UTMFlClashOverrides.read(a), edits)
+        XCTAssertEqual(try UTMFlClashNetwork.readProfile(url), data)
+    }
+
+    func testOldPrivacyKeysAndEmptyWhitelist() throws {
+        let data = Data(#"{"dns":false,"webRTC":true,"proxy":"Region"}"#.utf8)
+        var old = try JSONDecoder().decode(UTMFlClashProtection.self, from: data)
+        XCTAssertTrue(old.hostDomainEntries.isEmpty)
+        XCTAssertFalse(old.dns)
+        XCTAssertTrue(old.webRTC)
+        old.hostDomainList = "corp.test, dev.test"
+        XCTAssertEqual(old.hostDomainEntries, ["corp.test", "dev.test"])
+        old.hostDomainList = " "
+        XCTAssertEqual(old.hostDomainList, "")
+    }
+}
+
+@MainActor
+extension UTMFlClashTests {
+    func testWhitelistPrecedesYAMLHostsAndCanBeRemovedLive() async throws {
+        let a = UUID(), b = UUID()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".yaml")
+        let yaml = Data("""
+        hosts:
+          localhost: 192.0.2.40
+        dns:
+          enable: true
+          enhanced-mode: fake-ip
+        rules:
+          - MATCH,REJECT
+        """.utf8)
+        try yaml.write(to: url)
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(a))
+        }
+        var edits = UTMFlClashOverrides()
+        edits.privacy.hostDomainList = "=localhost"
+        let manager = UTMFlClashProfiles(vmID: a)
+        try await manager.saveOverrides(edits, source: url, reset: false)
+        let left = try await UTMFlClashNetwork.start(for: [adapter(url)], vmID: a)
+        let right = try await UTMFlClashNetwork.start(for: [adapter(url)], vmID: b)
+        let whitelisted = try XCTUnwrap(left)
+        let isolated = try XCTUnwrap(right)
+        func lookup(_ vm: UTMFlClashNetwork) async throws -> String {
+            try await vm.inspect("lookup", name: "localhost", kind: "A")
+        }
+        let first = try await lookup(whitelisted)
+        let second = try await lookup(isolated)
+        let history: [UTMFlClashEvent] = try await whitelisted.inspect("dns")
+        XCTAssertTrue(first.contains("127.0.0.1"), first + history.map(\.detail).joined(separator: ", "))
+        XCTAssertTrue(second.contains("192.0.2.40"), second)
+        try await whitelisted.reload(yaml, selections: [:], privacy: .init())
+        let removed = try await lookup(whitelisted)
+        XCTAssertTrue(removed.contains("192.0.2.40"), removed)
+        try await whitelisted.reload(yaml, selections: [:], privacy: edits.privacy)
+        let restored = try await lookup(whitelisted)
+        XCTAssertTrue(restored.contains("127.0.0.1"), restored)
+    }
+}

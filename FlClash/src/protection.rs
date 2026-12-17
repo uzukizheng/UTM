@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Host preferences are passed separately from untrusted YAML and scripts.
-use crate::INVALID_PROFILE;
+use crate::{INVALID_PROFILE, host_dns::Domains};
 use concord_config::{
     RawConfig,
     dns::{UpstreamScheme, parse_upstream},
@@ -18,6 +18,13 @@ pub struct Protection {
     pub dns: bool,
     pub webrtc: bool,
     pub proxy: String,
+    pub domains: Domains,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Policy {
+    pub packet: PacketPolicy,
+    pub domains: Domains,
 }
 
 impl Default for Protection {
@@ -26,6 +33,7 @@ impl Default for Protection {
             dns: true,
             webrtc: true,
             proxy: String::new(),
+            domains: Domains::default(),
         }
     }
 }
@@ -39,15 +47,25 @@ pub unsafe fn from_c_string(pointer: *const std::ffi::c_char) -> Result<Protecti
 }
 
 impl Protection {
-    pub fn prepare(&self, bytes: &[u8]) -> Result<(RawConfig, PacketPolicy), i32> {
+    pub fn prepare(&self, bytes: &[u8]) -> Result<(RawConfig, Policy), i32> {
         let mut raw = crate::profile(bytes)?;
         let policy = self.policy(&raw)?;
         enforce(&mut raw, &policy)?;
-        Ok((raw, policy))
+        Ok((
+            raw,
+            Policy {
+                packet: policy,
+                domains: self.domains.clone(),
+            },
+        ))
     }
     pub fn parse(bytes: &[u8]) -> Result<Self, i32> {
         let settings: Value = serde_json::from_slice(bytes).map_err(|_| INVALID_PROFILE)?;
         Ok(Self {
+            domains: match settings.get("hostDomains") {
+                Some(value) => Domains::parse(value.as_str().ok_or(INVALID_PROFILE)?)?,
+                None => Domains::default(),
+            },
             dns: settings["dns"].as_bool().ok_or(INVALID_PROFILE)?,
             webrtc: settings["webRTC"].as_bool().ok_or(INVALID_PROFILE)?,
             proxy: settings["proxy"]

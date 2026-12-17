@@ -101,7 +101,7 @@ pub(super) async fn control(
     receiver: &mut channel::UnboundedReceiver<Message>,
     link: &crate::Link,
     ipv6: &tokio::sync::watch::Sender<bool>,
-    policy: &concord_tunnel::PacketPolicy,
+    policy: &crate::protection::Policy,
 ) -> Option<(crate::Worker, mpsc::SyncSender<Option<Value>>)> {
     let monitor = &link.monitor;
     while let Some((request, reply)) = receiver.recv().await {

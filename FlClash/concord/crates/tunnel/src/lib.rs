@@ -16,6 +16,7 @@ mod usage;
 
 use concord_common::intercept;
 
+pub use concord_dns::HostDns;
 pub use dns_upstream::DnsUpstreams;
 pub use runtime::Parts as RuntimeParts;
 pub use runtime::{

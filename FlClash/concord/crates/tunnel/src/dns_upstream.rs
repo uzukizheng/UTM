@@ -109,6 +109,10 @@ impl Seat {
 }
 
 impl UpstreamTunnel for DnsUpstream {
+    fn host_dns(&self) -> Option<Arc<dyn concord_dns::HostDns>> {
+        self.seat.inner.upgrade()?.host_dns.get().cloned()
+    }
+
     fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
         Arc::new(Dialing {
             held: self.seat.hold(),

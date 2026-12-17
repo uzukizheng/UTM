@@ -269,6 +269,7 @@ struct GroupState {
 
 /// One of the resolvers mihomo builds: its servers, its policy, its own cache.
 pub(crate) struct Group {
+    host_dns: Option<Arc<dyn crate::HostDns>>,
     parts: GroupParts,
     state: Mutex<GroupState>,
     events: Arc<dyn EventSink>,
@@ -283,8 +284,18 @@ impl Group {
         Some(self.state.try_lock().ok()?.cache.usage())
     }
 
+    #[cfg(test)]
     pub(crate) fn new(parts: GroupParts, events: Arc<dyn EventSink>) -> Arc<Self> {
+        Self::with_host_dns(parts, events, None)
+    }
+
+    pub(crate) fn with_host_dns(
+        parts: GroupParts,
+        events: Arc<dyn EventSink>,
+        host_dns: Option<Arc<dyn crate::HostDns>>,
+    ) -> Arc<Self> {
         Arc::new(Group {
+            host_dns,
             state: Mutex::new(GroupState {
                 cache: Cache::new(parts.cache_algorithm, parts.cache_size),
                 flights: HashMap::new(),
@@ -347,6 +358,21 @@ impl Group {
         let (req, query) = (asked.message(), asked.query());
         let ip = msg::is_ip_request(query);
         let domain = msg::query_domain(query);
+        // Select the host route before policy, primary or fallback clients.
+        // Never cache its answers here. Network changes belong to the host.
+        if let Some(host) = &self.host_dns {
+            if req.queries.len() != 1 {
+                return Err(io::Error::other("split DNS requires exactly one question"));
+            }
+            if host.matches(&domain) {
+                let answer = crate::client::by_deadline(cx, host.query(req)).await?;
+                return Ok(Batch {
+                    msg: crate::client::checked(req, answer)?,
+                    upstream: "host".into(),
+                    cache: false,
+                });
+            }
+        }
         let domain = (!domain.is_empty()).then_some(domain.as_str());
         let policy =
             domain.and_then(|name| self.parts.policy.iter().find_map(|p| p.clients_for(name)));
@@ -377,6 +403,10 @@ impl Group {
         dialer::spawn(&self.parts.tasks, async move {
             let query = asked.query();
             let trace = Trace::new(query, initiator);
+            let local = group
+                .host_dns
+                .as_ref()
+                .is_some_and(|h| h.matches(&msg::query_domain(query)));
             let result = group.run_query(&asked, Cx::new(initiator)).await;
             let cached = result
                 .as_ref()
@@ -393,7 +423,7 @@ impl Group {
                     if let Some((key, entry)) = cached {
                         state.cache.put(key, entry);
                     }
-                    (result.is_err() && matches!(retry, Retry::Once)).then(|| {
+                    (result.is_err() && !local && matches!(retry, Retry::Once)).then(|| {
                         let (next_tx, next_rx) = watch::channel(None);
                         state.flights.insert(key.clone(), next_rx);
                         next_tx
@@ -413,7 +443,12 @@ impl Group {
                     (Ok(Arc::new(batch.msg)), id)
                 }
                 Err(err) => {
-                    let id = trace.emit(group.events.as_ref(), Err(&err), "", false);
+                    let id = trace.emit(
+                        group.events.as_ref(),
+                        Err(&err),
+                        if local { "host" } else { "" },
+                        false,
+                    );
                     (Err(Arc::new(err)), id)
                 }
             };

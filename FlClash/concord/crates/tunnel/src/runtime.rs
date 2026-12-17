@@ -257,6 +257,7 @@ pub struct PacketPolicy {
 
 pub(crate) struct Inner {
     pub packet_policy: std::sync::OnceLock<PacketPolicy>,
+    pub host_dns: std::sync::OnceLock<Arc<dyn concord_dns::HostDns>>,
     pub table: Arc<ConnTable>,
     pub loopback: Arc<LoopbackGuard>,
     pub nat: UdpNat,
@@ -323,6 +324,7 @@ impl Tunnel {
         Tunnel {
             inner: Arc::new(Inner {
                 packet_policy: std::sync::OnceLock::new(),
+                host_dns: std::sync::OnceLock::new(),
                 table,
                 loopback,
                 nat: UdpNat::default(),
@@ -338,6 +340,13 @@ impl Tunnel {
     #[cfg(test)]
     pub(crate) fn inner(&self) -> &Arc<Inner> {
         &self.inner
+    }
+
+    pub fn set_host_dns(
+        &self,
+        host: Arc<dyn concord_dns::HostDns>,
+    ) -> Result<(), Arc<dyn concord_dns::HostDns>> {
+        self.inner.host_dns.set(host)
     }
 
     pub fn set_packet_policy(&self, policy: PacketPolicy) -> Result<(), PacketPolicy> {

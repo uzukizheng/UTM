@@ -153,6 +153,7 @@ impl SystemHosts {
 /// `resolver.DefaultHosts`: the `hosts` map plus, with `use-system-hosts`, the
 /// operating system's hosts file.
 pub struct Hosts {
+    pub(crate) host_dns: Option<Arc<dyn crate::HostDns>>,
     trie: DomainTrie<HostValue>,
     system: Option<SystemHosts>,
 }
@@ -160,6 +161,7 @@ pub struct Hosts {
 impl Default for Hosts {
     fn default() -> Self {
         Hosts {
+            host_dns: None,
             trie: DomainTrie::new(),
             system: None,
         }
@@ -182,6 +184,7 @@ fn lan_addrs() -> Vec<IpAddr> {
 impl Hosts {
     pub fn from_config(config: &HostsConfig, use_system_hosts: bool) -> Result<Self, DnsError> {
         let mut hosts = Hosts {
+            host_dns: None,
             trie: DomainTrie::new(),
             system: use_system_hosts.then(SystemHosts::new),
         };
@@ -213,11 +216,21 @@ impl Hosts {
         self.lookup(domain).search(is_domain)
     }
 
+    pub(crate) fn uses_host_dns(&self, domain: &str) -> bool {
+        self.host_dns
+            .as_ref()
+            .is_some_and(|host| host.matches(domain))
+    }
+
     pub(crate) fn lookup<'a>(&'a self, domain: &'a str) -> HostLookup<'a> {
         HostLookup {
             hosts: self,
             domain,
-            entry: self.trie.search(domain),
+            entry: if self.uses_host_dns(domain) {
+                None
+            } else {
+                self.trie.search(domain)
+            },
         }
     }
 }
@@ -239,6 +252,9 @@ impl HostLookup<'_> {
                 let mut visited = std::collections::HashSet::new();
                 visited.insert(ascii_lowercase(self.domain));
                 while value.is_domain && visited.insert(ascii_lowercase(&value.domain)) {
+                    if self.hosts.uses_host_dns(&value.domain) {
+                        break;
+                    }
                     match self.hosts.trie.search(&value.domain) {
                         Some(next) if next.script.is_none() => value = next,
                         _ => break,
@@ -247,7 +263,10 @@ impl HostLookup<'_> {
             }
             return (Some(value.clone()), value.is_domain == is_domain);
         }
-        if !is_domain && let Some(system) = &self.hosts.system {
+        if !is_domain
+            && !self.hosts.uses_host_dns(self.domain)
+            && let Some(system) = &self.hosts.system
+        {
             let ips = system.lookup(self.domain);
             if let Some(value) = HostValue::from_ips(ips) {
                 return (Some(value), true);

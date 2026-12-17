@@ -6280,6 +6280,7 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"$(DERIVED_FILE_DIR)/libutm_flclash.a",
+					"-lresolv",
 					"-lc++",
 					"$(SDKROOT)/usr/lib/libiconv.tbd",
 					"-Wl,-framework,SystemConfiguration",
@@ -6323,6 +6324,7 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"$(DERIVED_FILE_DIR)/libutm_flclash.a",
+					"-lresolv",
 					"-lc++",
 					"$(SDKROOT)/usr/lib/libiconv.tbd",
 					"-Wl,-framework,SystemConfiguration",

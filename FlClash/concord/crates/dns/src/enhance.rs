@@ -157,8 +157,11 @@ impl Resolver {
     pub(crate) async fn serve(&self, req: &Message, origin: Origin) -> io::Result<Message> {
         let asked = Asked::of(req)?;
         let query = asked.query();
+        if self.hosts.host_dns.is_some() && req.queries.len() != 1 {
+            return Err(io::Error::other("split DNS requires exactly one question"));
+        }
         let hosted = self.enhancer.use_hosts && msg::is_ip_request(query);
-        let host = if hosted || self.enhancer.mode != DnsMode::Normal {
+        let host = if hosted || self.mapping_enabled() {
             msg::query_domain(query)
         } else {
             String::new()
@@ -290,6 +293,9 @@ impl Resolver {
             return answer;
         }
         let en = &self.enhancer;
+        if self.hosts.uses_host_dns(host) {
+            return self.resolve_mapped(asked, host, initiator).await;
+        }
         let mut strip_hints = false;
         if en.mode == DnsMode::FakeIp {
             if en

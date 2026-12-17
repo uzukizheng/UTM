@@ -3478,10 +3478,23 @@ VMWizardOSMacView */
 /* Per-VM network privacy */
 "Leak Protection" = "防泄漏";
 "DNS leak protection" = "DNS 防泄漏";
-"Proxy DNS queries and block system DNS and direct fallback. With DNS disabled or unspecified in YAML, use Cloudflare DoH through the proxy." = "DNS 查询必须经过代理，禁用系统 DNS 和直连回退。YAML 未配置或关闭 DNS 时，默认通过代理使用 Cloudflare DoH。";
+"Other DNS queries require a proxy. With DNS disabled or unspecified in YAML, use Cloudflare DoH through the proxy." = "其余 DNS 上游查询必须经过代理，禁止直连回退。YAML 未配置或关闭 DNS 时，默认通过代理使用 Cloudflare DoH。";
 "DNS proxy" = "DNS 出口";
-"No proxy found. External DNS queries will be refused." = "未找到代理节点，外部 DNS 查询将被拒绝。";
+"No proxy found. Other upstream queries will be refused." = "未找到代理节点，白名单外的上游查询将被拒绝。";
 "Use an IP address or static hosts mapping for the proxy server. Selecting DIRECT blocks upstream DNS." = "节点服务器请使用 IP 或静态 hosts 映射。若所选组解析为 DIRECT，将拒绝上游 DNS 查询。";
 "WebRTC leak protection" = "WebRTC 防泄漏";
 "Block all direct UDP, including QUIC, and direct TCP on common STUN and TURN ports. Calls may fail if the proxy lacks UDP." = "阻止所有 UDP 直连（包括 QUIC）以及常用 STUN 和 TURN 端口的 TCP 直连。节点不支持 UDP 时，部分通话可能失败。";
 "Applies after rules and scripts. Changing protection or the DNS proxy reconnects this VM. Browser IP candidates and encrypted traffic on arbitrary HTTPS endpoints require browser controls." = "保护优先于规则和脚本。更改开关或 DNS 出口会重连此虚拟机的网络。浏览器上报的本地 IP 和任意 HTTPS 网站内的加密流量仍需在浏览器中控制。";
+
+/* Per-VM intranet DNS */
+"Intranet DNS Whitelist…" = "内网 DNS 白名单…";
+"Intranet DNS Whitelist" = "内网 DNS 白名单";
+"%lld entries" = "%lld 项";
+"Whitelisted names use the Mac’s default DNS first. Failures never fall back to proxy or YAML resolvers." = "白名单优先使用 Mac 默认网络解析。失败直接返回错误，不再尝试代理或 YAML 里的 DNS。";
+"One domain per line. example.com includes subdomains. Use =app.example.com for one exact name." = "每行一个域名。example.com 包含域名本身和所有子域名。仅匹配一个主机名时写 =app.example.com。";
+"From DIRECT rules" = "从 DIRECT 域名规则添加";
+"Add All" = "全部添加";
+"No more explicit DIRECT domains to add." = "没有其他可添加的 DIRECT 域名规则。";
+"Only DNS uses the Mac’s default network. Connection rules stay unchanged. Choose Done, then Apply to reconnect this VM. Subscription updates never add entries." = "仅 DNS 使用 Mac 默认网络，连接仍按原规则分流。点「完成」再点「应用」会重连此虚拟机。订阅更新不会自动添加条目。";
+"Invalid DNS whitelist" = "DNS 白名单格式错误";
+"Enter domain names without a URL, IP address or port. Prefix an exact hostname with =." = "请填写域名，不要填写网址、IP 或端口。精确匹配的主机名前加等号。";

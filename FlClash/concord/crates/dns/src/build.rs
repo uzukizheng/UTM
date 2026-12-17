@@ -376,15 +376,23 @@ impl Resolver {
             ip: Vec::new(),
         };
         let events = &deps.events;
+        let host_dns = deps.dialer.upgrade().and_then(|dialer| dialer.host_dns());
+        let group = |parts| Group::with_host_dns(parts, Arc::clone(events), host_dns.clone());
         let plain = |clients| {
             let parts = parts(clients, Vec::new(), no_filters(), false, Vec::new(), config);
-            Group::new(parts, Arc::clone(events))
+            group(parts)
         };
 
         let ipv6 = config.ipv6 && deps.ipv6;
         let rules = deps.rules.as_ref();
-        let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
-        let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
+        let mut enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
+        // Keep the hostname for guest rules even when the rest of the profile
+        // uses plain DNS without reverse mappings.
+        if host_dns.is_some() && enhancer.mapping.is_none() {
+            enhancer = enhancer.with_mapping();
+        }
+        let mut hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
+        hosts.host_dns = host_dns.clone();
 
         if !config.enable {
             let main = plain(vec![Arc::clone(&builder.system_client)]);
@@ -415,17 +423,14 @@ impl Resolver {
             builder.policy(&config.nameserver_policy, respect, "dns.nameserver-policy")?;
         let fallback = builder.clients(&config.fallback, respect)?;
         let filters = fallback_filters(config, deps.rules.as_ref())?;
-        let main = Group::new(
-            parts(
-                main_clients,
-                fallback,
-                filters,
-                config.fallback_lazy_query,
-                main_policy,
-                config,
-            ),
-            Arc::clone(&deps.events),
-        );
+        let main = group(parts(
+            main_clients,
+            fallback,
+            filters,
+            config.fallback_lazy_query,
+            main_policy,
+            config,
+        ));
 
         let proxy = if config.proxy_server_nameserver.is_empty() {
             None
@@ -436,10 +441,14 @@ impl Resolver {
                 false,
                 "dns.proxy-server-nameserver-policy",
             )?;
-            Some(Group::new(
-                parts(clients, Vec::new(), no_filters(), false, policy, config),
-                Arc::clone(&deps.events),
-            ))
+            Some(group(parts(
+                clients,
+                Vec::new(),
+                no_filters(),
+                false,
+                policy,
+                config,
+            )))
         };
 
         let direct = if config.direct_nameserver.is_empty() {
@@ -451,7 +460,7 @@ impl Resolver {
             if config.direct_nameserver_follow_policy {
                 direct_parts.policy = main.policy();
             }
-            Some(Group::new(direct_parts, Arc::clone(&deps.events)))
+            Some(group(direct_parts))
         };
 
         let resolver = Arc::new(Resolver {

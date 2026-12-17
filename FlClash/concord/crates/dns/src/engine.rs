@@ -163,7 +163,7 @@ impl Resolver {
     }
 
     pub fn mapping_enabled(&self) -> bool {
-        self.enhancer.mode != DnsMode::Normal
+        self.enhancer.mapping.is_some()
     }
 
     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
