@@ -89,7 +89,7 @@ final class QEMUHelperService: NSObject, QEMUHelperProtocol {
         urls.remove(at: index)
     }
 
-    func startQemu(_ binName: String, standardOutput: FileHandle, standardError: FileHandle, libraryBookmark libBookmark: Data, argv: [String], completion: @escaping (Bool, String?) -> Void) {
+    func startQemu(_ binName: String, networkSocket: FileHandle?, standardOutput: FileHandle, standardError: FileHandle, libraryBookmark libBookmark: Data, argv: [String], completion: @escaping (Bool, String?) -> Void) {
         guard !isStarted else {
             completion(false, NSLocalizedString("The helper is already in use.", comment: "iOSHelper"))
             return
@@ -101,6 +101,10 @@ final class QEMUHelperService: NSObject, QEMUHelperProtocol {
             NSLog("Cannot resolve library path")
             completion(false, NSLocalizedString("Cannot find QEMU support libraries.", comment: "iOSHelper"))
             return
+        }
+        if let networkSocket = networkSocket {
+            dup2(networkSocket.fileDescriptor, STDIN_FILENO)
+            try? networkSocket.close()
         }
         // the tool writes to the app's pipes as if it were a process of its own
         dup2(standardOutput.fileDescriptor, STDOUT_FILENO)
