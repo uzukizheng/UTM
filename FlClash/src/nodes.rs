@@ -99,7 +99,7 @@ pub fn snapshot(engine: &Engine) -> Value {
 // Selectors can also move during a subscription refresh or a health check.
 // Compare the actual picks, excluding per-flow load balancers and the built-in
 // GLOBAL group (the VM always runs in rule mode).
-fn exits(engine: &Engine) -> Picks {
+fn exits(engine: &Engine, subnet: crate::Subnet) -> Picks {
     use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network};
     let Some(runtime) = engine.packet_tunnel().runtime() else {
         return Picks::new();
@@ -107,7 +107,7 @@ fn exits(engine: &Engine) -> Picks {
     let flow = FlowMeta {
         network: Network::Tcp,
         inbound: InboundInfo::new(InboundKind::Tun),
-        src: (crate::ethernet::CLIENT, 0).into(),
+        src: (subnet.client, 0).into(),
         dst: Address::new("", 0),
         dscp: 0,
     };
@@ -142,8 +142,8 @@ enum RouteUpdate {
     ProviderOrHealth,
 }
 
-fn refresh_routes(engine: &Engine, last: &mut Picks, update: RouteUpdate) {
-    let current = exits(engine);
+fn refresh_routes(engine: &Engine, subnet: crate::Subnet, last: &mut Picks, update: RouteUpdate) {
+    let current = exits(engine, subnet);
     if matches!(update, RouteUpdate::Selected)
         || current
             .iter()
@@ -165,8 +165,9 @@ pub(super) async fn control(
     policy: &mut crate::protection::Policy,
 ) -> Option<(crate::Worker, mpsc::SyncSender<Option<Value>>)> {
     let monitor = &link.monitor;
+    let subnet = link.subnet;
     let mut stamp = engine.watch_route(true).stamp;
-    let mut last = exits(engine);
+    let mut last = exits(engine, subnet);
     loop {
         let (request, reply) = tokio::select! {
             biased;
@@ -174,7 +175,7 @@ pub(super) async fn control(
                 let current = engine.route_view().stamp;
                 if current != stamp {
                     stamp = current;
-                    refresh_routes(engine, &mut last, RouteUpdate::ProviderOrHealth);
+                    refresh_routes(engine, subnet, &mut last, RouteUpdate::ProviderOrHealth);
                 }
                 continue;
             }
@@ -199,7 +200,7 @@ pub(super) async fn control(
                         let result = crate::install(engine, raw, picks).await;
                         if result.is_ok() {
                             stamp = engine.route_view().stamp;
-                            refresh_routes(engine, &mut last, RouteUpdate::Installed);
+                            refresh_routes(engine, subnet, &mut last, RouteUpdate::Installed);
                             *policy = next;
                             monitor.update_level(level);
                         } else {
@@ -217,7 +218,7 @@ pub(super) async fn control(
             Request::Select(group, node) => engine.select(&group, &node).await.ok().map(|result| {
                 if result.changed {
                     stamp = engine.route_view().stamp;
-                    refresh_routes(engine, &mut last, RouteUpdate::Selected);
+                    refresh_routes(engine, subnet, &mut last, RouteUpdate::Selected);
                 }
                 snapshot(engine)
             }),
@@ -234,7 +235,7 @@ pub(super) async fn control(
                 tokio::spawn(async move {
                     let result = tokio::time::timeout(
                         Duration::from_secs(45),
-                        monitor.inspect(&engine, &command),
+                        monitor.inspect(&engine, subnet, &command),
                     )
                     .await
                     .ok()

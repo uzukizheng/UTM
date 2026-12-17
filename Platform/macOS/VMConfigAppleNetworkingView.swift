@@ -106,9 +106,54 @@ struct VMFlClashNetworkSection: View {
     @State private var isChoosingProfile = false
     @State private var isEditingOverrides = false
     @State private var isChoosingNodes = false
+    @State private var subnetPreview: UTMFlClashSubnet?
+    @State private var subnetError: String?
+
+    private var subnetSettings: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Picker("IPv4 Subnet", selection: Binding(get: { config.ipv4Subnet == nil }, set: { automatic in
+                    config.ipv4Subnet = automatic ? nil : subnetPreview?.cidr ?? "192.168.127.0/30"
+                })) {
+                    Text("Automatic").tag(true)
+                    Text("Specify Manually").tag(false)
+                }
+                if config.ipv4Subnet != nil {
+                    TextField("IPv4 Subnet", text: Binding(get: { config.ipv4Subnet ?? "" }, set: { config.ipv4Subnet = $0 }),
+                              prompt: Text(verbatim: "192.168.126.0/30"))
+                        .labelsHidden()
+                        .frame(width: 176)
+                }
+            }
+            if let subnetError {
+                Text(verbatim: subnetError).font(.caption).foregroundColor(.red)
+            } else if let subnet = subnetPreview {
+                Text("Guest \(subnet.guest) · Gateway and DNS \(subnet.gateway) · \(subnet.cidr)")
+                    .font(.caption.monospacedDigit()).foregroundColor(.secondary)
+            }
+            Text("Checked at startup. Use DHCP in the guest. Each VM has a separate network.")
+                .font(.caption).foregroundColor(.secondary)
+        }
+        .task(id: config.ipv4Subnet) {
+            let manual = config.ipv4Subnet
+            subnetPreview = nil
+            subnetError = nil
+            do {
+                if let manual {
+                    _ = try UTMFlClashSubnet.parse(manual)
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                }
+                let candidate = try await UTMFlClashNetwork.background { try UTMFlClashSubnet.resolve(manual) }
+                if !Task.isCancelled { subnetPreview = candidate }
+            } catch {
+                if !Task.isCancelled { subnetError = error.localizedDescription }
+            }
+        }
+    }
 
     var body: some View {
         Section(header: Text("FlClash")) {
+            subnetSettings
             HStack {
                 if let url = config.flClashProfileURL {
                     if UTMFlClashSubscription.isManaged(url) {

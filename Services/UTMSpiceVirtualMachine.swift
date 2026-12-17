@@ -188,7 +188,8 @@ extension UTMSpiceVirtualMachine {
         if let vm = self as? UTMQemuVirtualMachine, config.usesFlClash {
             let sub = registryEntry.flClashSubscriptionID.map { UTMFlClashSubscription.file($0, for: config.information.uuid) }
             vm.flClashSettings = .init(flClashProfileURL: sub ?? registryEntry.flClashProfile?.url,
-                                       flClashSelections: registryEntry.flClashSelections)
+                                       flClashSelections: registryEntry.flClashSelections,
+                                       ipv4Subnet: vm.flClashSettings?.ipv4Subnet)
         }
         #endif
         config.sharing.directoryShareUrl = sharedDirectoryURL

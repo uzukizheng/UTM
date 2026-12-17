@@ -3508,3 +3508,11 @@ VMWizardOSMacView */
 "Remote profiles can change rules, nodes and DNS settings. Changing this setting reconnects a running VM." = "远程配置可更改分流规则、节点和 DNS 设置。切换此选项会重连正在运行的虚拟机。";
 "Create a local YAML profile or choose a file in Network settings." = "新建本地 YAML 配置，或在网络设置中选择文件。";
 "Keep FlClash on Top" = "置顶 FlClash 窗口";
+"IPv4 Subnet" = "IPv4 网段";
+"Specify Manually" = "手动指定";
+"Guest %@ · Gateway and DNS %@ · %@" = "客机 %@ · 网关及 DNS %@ · %@";
+"Checked at startup. Use DHCP in the guest. Each VM has a separate network." = "启动时检查网段冲突。客机请使用 DHCP，各虚拟机的网络相互独立。";
+"Enter a private IPv4 /30 network address, such as 192.168.126.0/30." = "请输入私有 IPv4 /30 网络地址，例如 192.168.126.0/30。";
+"The FlClash subnet overlaps a Mac network or route. Choose Automatic or a different private /30." = "FlClash 网段与 Mac 的网络或路由重叠。请选择自动或其他私有 /30 网段。";
+"No free private IPv4 /30 subnet is available. Check the Mac’s networks and VPN routes." = "没有可用的私有 IPv4 /30 网段，请检查 Mac 网络和 VPN 路由。";
+"Unable to check the Mac’s IPv4 networks for conflicts. Try again before starting this VM." = "无法检查 Mac 的 IPv4 网段是否冲突，请稍后重新启动虚拟机。";

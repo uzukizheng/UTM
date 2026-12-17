@@ -18,9 +18,10 @@ int32_t utm_flclash_check_local(const uint8_t *profile, size_t size);
 // Privacy settings are host-owned JSON separate from the profile. A null value
 // enables both protections. Only the first trustedRules entries are locally
 // authored and eligible for host DNS. The same contract applies on reload.
+// network is an aligned private IPv4 /30 network address in host byte order.
 // Returns a connected datagram fd, or a negative error. The caller owns both
 // the fd and the session and must release them separately.
-int32_t utm_flclash_start(const uint8_t *profile, size_t size, const uint8_t *mac, const char *selections, const char *privacy, UTMFlClashSource source, UTMFlClashSession **session);
+int32_t utm_flclash_start(const uint8_t *profile, size_t size, const uint8_t *mac, uint32_t network, const char *selections, const char *privacy, UTMFlClashSource source, UTMFlClashSession **session);
 void utm_flclash_stop(UTMFlClashSession *session);
 bool utm_flclash_valid_host_domains(const char *domains);
 

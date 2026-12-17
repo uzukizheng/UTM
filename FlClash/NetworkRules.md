@@ -42,9 +42,23 @@
 ```
 
 - Apple 虚拟化和 QEMU 都使用每台 VM 独立的用户态网络核心。选 FlClash 时只允许一张网卡。若缺少配置、已选节点失效或核心无法建立，启动会失败。核心停止后没有切至共享网络、NAT 或桥接的备用通道。单个代理节点失效时，其他有效出口和明确允许的直连仍可能工作。
-- DHCP 分配 `192.168.127.2/30`，IPv4 网关和 DNS 为 `192.168.127.1`。IPv6 默认关闭，根级 `ipv6: true` 后通告 `fd75:746d:127:1::/64`，网关和 DNS 为 `fd75:746d:127:1::1`。IPv6 的 DNS 应答还受 `dns.ipv6` 约束。
+- 默认网段可用时，DHCP 分配 `192.168.127.2/30`，IPv4 网关和 DNS 为 `192.168.127.1`。IPv6 默认关闭，根级 `ipv6: true` 后通告 `fd75:746d:127:1::/64`，网关和 DNS 为 `fd75:746d:127:1::1`。IPv6 的 DNS 应答还受 `dns.ipv6` 约束。
 - 核心清除配置中的系统 TUN 和宿主代理监听设置，不修改 Mac 系统代理或 DNS。UTM 服务器和中继走宿主网络。获准的订阅下载也由 Mac 发起。已有的宿主 VPN、iOA 和路由仍可影响宿主实际出口。
 - 直连表示核心批准后由 Mac 建立出站通信。规则可以把流量送到直连、某个代理组、某个节点或拒绝。代理组可能选择 DIRECT，保护检查会看展开后的实际出口。
+
+### 自动避让和手动网段
+
+关机后打开「编辑 → 网络 → FlClash → IPv4 网段」。Apple 虚拟化和 QEMU 共用这一设置。旧配置默认选「自动」。设置页预览当前结果，每次冷启动时重新读取 Mac 的活动 IPv4 接口和具体路由。运行中可在「FlClash → 配置」查看实际客机地址、网关和 DNS。
+
+- **自动**。优先使用 `192.168.127.0/30`。与本机网段或具体路由重叠时，在 192.168、172.16–31 和 10 的私有地址范围内寻找空闲的 /30。跳过默认路由和 VPN 常见的两条 /1 兜底路由。若已占用整个 `192.168.127.0/24` 且下一个网段空闲，则使用 `192.168.128.0/30`。
+- **手动**。输入对齐的私有 IPv4 /30 网络地址。以 `172.22.8.4/30` 为例，网关和 DNS 为 `172.22.8.5`，客机为 `172.22.8.6`。保存的固定网段在启动时冲突会报错，无法检查网络或没有空闲地址时也会停止启动。请让客机使用 DHCP。
+- **生效时机**。检测只读 Mac 网络信息，不发送探测包，不修改宿主路由。切换代理、热加载和保护开关重建网络会话都沿用启动时的地址。运行中切换 Wi-Fi 或 VPN 后出现重叠，请将虚拟机完整关机再启动。客机自行配置的静态 IP 和依赖旧源 IP 的规则需手动调整。
+
+### 两台虚拟机能否互访
+
+每台 VM 都有自己的虚拟网线、网关、ARP、DHCP 和连接表。即使地址相同，A 访问自己的客机 IP 也不会被转给 B。改成不同的私有地址同样不会自动建立一条 A 到 B 的路由。另一台 VM 的地址如果恰好对应真实网络中的设备，按 DIRECT 访问时，连接可能到达那个真实设备。
+
+这里隔离的是虚拟网卡，没有共享二层交换机和默认入站端口映射。规则允许两台 VM 访问同一个宿主或局域网服务时，它们仍可借该服务交换数据。网段避让不提供应用层隔离，也不启用任何跨 VM 转发。
 
 ## 三、配置怎样生效
 
@@ -141,4 +155,4 @@ rules:
 
 ## 源码位置
 
-[来源限制](src/sources.rs) · [配置管理](../Services/UTMFlClashProfiles.swift) · [网卡和启动](src/lib.rs) · [域名匹配](src/host_dns.rs) · [DNS 保护](src/protection.rs) · [实际出口检查](concord/crates/tunnel/src/route.rs) · [TCP 与 UDP 目标](concord/crates/tunnel/src/target.rs) · [ICMP](src/ethernet/echo.rs) · [重判旧连接](concord/crates/tunnel/src/runtime.rs) · [切换节点](src/nodes.rs)
+[来源限制](src/sources.rs) · [配置管理](../Services/UTMFlClashProfiles.swift) · [网段检测](../Services/UTMFlClashSubnet.swift) · [网卡和启动](src/lib.rs) · [域名匹配](src/host_dns.rs) · [DNS 保护](src/protection.rs) · [实际出口检查](concord/crates/tunnel/src/route.rs) · [TCP 与 UDP 目标](concord/crates/tunnel/src/target.rs) · [ICMP](src/ethernet/echo.rs) · [重判旧连接](concord/crates/tunnel/src/runtime.rs) · [切换节点](src/nodes.rs)

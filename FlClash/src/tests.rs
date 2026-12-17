@@ -148,16 +148,20 @@ fn rejects_missing_rules_direct_mode_and_bad_nodes() {
 #[test]
 fn arp_and_dhcp_stay_on_the_link() {
     let guest = Guest::new("rules:\n  - MATCH,REJECT");
+    assert_link_addresses(&guest, ROUTER, CLIENT);
+}
+
+fn assert_link_addresses(guest: &Guest, router: [u8; 4], client: [u8; 4]) {
     let mut arp = [0; 28];
     arp[..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
     arp[8..14].copy_from_slice(&MAC);
-    arp[14..18].copy_from_slice(&CLIENT);
-    arp[24..28].copy_from_slice(&ROUTER);
+    arp[14..18].copy_from_slice(&client);
+    arp[24..28].copy_from_slice(&router);
     guest.send([255; 6], 0x806, &arp);
     let answer = guest.receive();
     assert_eq!(&answer[20..22], &[0, 2]);
-    assert_eq!(answer[28..32], ROUTER);
-    assert_eq!(answer[38..42], CLIENT);
+    assert_eq!(answer[28..32], router);
+    assert_eq!(answer[38..42], client);
 
     let mut dhcp = [0; 300];
     dhcp[..3].copy_from_slice(&[1, 1, 6]);
@@ -176,12 +180,88 @@ fn arp_and_dhcp_stay_on_the_link() {
         .unwrap();
         guest.send([255; 6], 0x800, &packet[..n]);
         let answer = guest.receive();
+        assert_eq!(answer[26..30], router);
         let payload = &answer[42..];
+        assert_eq!(payload[245..249], router);
+        assert_eq!(payload[251..255], [255, 255, 255, 252]);
         assert_eq!(payload[4..8], [1, 2, 3, 4]);
         assert_eq!(payload[242], response);
-        assert_eq!(payload[16..20], CLIENT);
-        assert_eq!(payload[257..261], ROUTER);
-        assert_eq!(payload[263..267], ROUTER);
+        assert_eq!(payload[16..20], client);
+        assert_eq!(payload[257..261], router);
+        assert_eq!(payload[263..267], router);
+    }
+}
+
+#[test]
+fn custom_subnet_is_per_link_and_survives_a_policy_restart() {
+    let yaml = "rules:\n  - SRC-IP-CIDR,172.22.8.6/32,DIRECT\n  - MATCH,REJECT";
+    let default = Guest::new(yaml);
+    let subnet = Subnet::new(u32::from_be_bytes([172, 22, 8, 4])).unwrap();
+    let (session, nic) = start_on_subnet(
+        yaml.as_bytes().to_vec(),
+        MAC,
+        Default::default(),
+        Default::default(),
+        subnet,
+    )
+    .unwrap();
+    nic.set_read_timeout(Some(WAIT)).unwrap();
+    let second = Guest(session, nic);
+    let route = |guest: &Guest| {
+        guest.0.request(nodes::Request::Monitor(
+            serde_json::json!({"action":"route","name":"192.0.2.55","kind":"443"}),
+        ))
+    };
+    let check = || {
+        assert_link_addresses(&second, [172, 22, 8, 5], [172, 22, 8, 6]);
+        assert_link_addresses(&default, ROUTER, CLIENT);
+        assert!(route(&second).unwrap().as_str().unwrap().contains("DIRECT"));
+        assert!(!route(&default).is_some_and(|r| r.as_str().unwrap().contains("DIRECT")));
+    };
+    check();
+    let changed = protection::Protection {
+        webrtc: false,
+        ..Default::default()
+    };
+    assert_eq!(reload_privacy(&second, yaml, changed), 0);
+    check();
+
+    let mut ip = [0; 28];
+    ip[20] = 8;
+    let checksum = finish(sum_bytes(0, &ip[20..]));
+    ip[22..24].copy_from_slice(&checksum.to_be_bytes());
+    emit_ip(&mut ip, subnet.client.into(), subnet.router.into(), 1, 8).unwrap();
+    second.send(GATEWAY, 0x800, &ip);
+    let reply = second.receive();
+    let response = parse_ip(&reply[14..]).unwrap();
+    assert_eq!(response.src, std::net::IpAddr::from(subnet.router));
+    assert_eq!(response.dst, std::net::IpAddr::from(subnet.client));
+    // Neither the wrong source on this NIC nor traffic on the other NIC gets a reply.
+    emit_ip(&mut ip, CLIENT.into(), subnet.router.into(), 1, 8).unwrap();
+    second.send(GATEWAY, 0x800, &ip);
+    for guest in [&default, &second] {
+        guest
+            .1
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        assert!(guest.1.recv(&mut [0; 1600]).is_err());
+    }
+}
+
+#[test]
+fn the_core_accepts_only_aligned_private_ipv4_links() {
+    for invalid in [
+        [0, 0, 0, 0],
+        [192, 168, 127, 1],
+        [172, 32, 0, 0],
+        [192, 0, 2, 0],
+        [127, 0, 0, 0],
+        [255, 255, 255, 252],
+    ] {
+        assert!(Subnet::new(u32::from_be_bytes(invalid)).is_none());
+    }
+    for valid in [[10, 0, 0, 0], [172, 31, 255, 252], [192, 168, 0, 4]] {
+        assert!(Subnet::new(u32::from_be_bytes(valid)).is_some());
     }
 }
 
@@ -1135,20 +1215,6 @@ fn a_rule_only_profile_sends_the_name_to_the_exit_for_tcp() {
 
 #[test]
 fn domain_rules_choose_the_dns_proxy_and_yaml_chooses_the_resolver() {
-    let default = TcpListener::bind("127.0.0.1:0").unwrap();
-    default.set_nonblocking(true).unwrap();
-    let domain = TcpListener::bind("127.0.0.1:0").unwrap();
-    let yaml = GROUPS
-        .replace(
-            "port: 1, password: TOP_SECRET",
-            &format!("port: {}", default.local_addr().unwrap().port()),
-        )
-        .replace(
-            "port: 2}",
-            &format!("port: {}}}", domain.local_addr().unwrap().port()),
-        )
-        .replace("proxies: [PROXY, REJECT]", "proxies: [Jakarta, DIRECT]")
-        .replace("MATCH,PROXY", "DOMAIN,vm.test,Video\n  - MATCH,PROXY");
     for (dns, addr) in [
         ("enable: false", [1, 1, 1, 1]),
         (
@@ -1156,6 +1222,22 @@ fn domain_rules_choose_the_dns_proxy_and_yaml_chooses_the_resolver() {
             [9, 9, 9, 9],
         ),
     ] {
+        // A previous DNS transport may have queued a retry before shutdown.
+        // Give each resolver its own listeners so it cannot accept that socket.
+        let default = TcpListener::bind("127.0.0.1:0").unwrap();
+        default.set_nonblocking(true).unwrap();
+        let domain = TcpListener::bind("127.0.0.1:0").unwrap();
+        let yaml = GROUPS
+            .replace(
+                "port: 1, password: TOP_SECRET",
+                &format!("port: {}", default.local_addr().unwrap().port()),
+            )
+            .replace(
+                "port: 2}",
+                &format!("port: {}}}", domain.local_addr().unwrap().port()),
+            )
+            .replace("proxies: [PROXY, REJECT]", "proxies: [Jakarta, DIRECT]")
+            .replace("MATCH,PROXY", "DOMAIN,vm.test,Video\n  - MATCH,PROXY");
         let guest = Guest::new(&format!("{yaml}\ndns:\n  {dns}"));
         guest.udp((ROUTER, 53).into(), PRIVACY_QUERY);
         let mut peer = socks_request(&domain);

@@ -77,6 +77,9 @@ struct UTMAppleConfigurationNetwork: Codable, Identifiable {
         guard adapter.flClashProfileURL != nil else {
             throw UTMFlClashError.missingProfile
         }
+        if let subnet = adapter.flClashSettings.ipv4Subnet {
+            _ = try UTMFlClashSubnet.parse(subnet)
+        }
         return adapter
     }
 
@@ -90,6 +93,7 @@ struct UTMAppleConfigurationNetwork: Codable, Identifiable {
     
     enum CodingKeys: String, CodingKey {
         case mode = "Mode"
+        case flClashSubnet = "FlClashSubnet"
         case macAddress = "MacAddress"
         case bridgeInterface = "BridgeInterface"
     }
@@ -107,6 +111,7 @@ struct UTMAppleConfigurationNetwork: Codable, Identifiable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         mode = try values.decode(NetworkMode.self, forKey: .mode)
         macAddress = try values.decode(String.self, forKey: .macAddress)
+        flClashSettings.ipv4Subnet = try values.decodeIfPresent(String.self, forKey: .flClashSubnet)
         bridgeInterface = try values.decodeIfPresent(String.self, forKey: .bridgeInterface)
     }
     
@@ -114,6 +119,9 @@ struct UTMAppleConfigurationNetwork: Codable, Identifiable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(mode, forKey: .mode)
         try container.encode(macAddress, forKey: .macAddress)
+        if mode == .flClash {
+            try container.encodeIfPresent(flClashSettings.ipv4Subnet, forKey: .flClashSubnet)
+        }
         if mode == .bridged {
             try container.encodeIfPresent(bridgeInterface, forKey: .bridgeInterface)
         }

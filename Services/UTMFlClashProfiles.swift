@@ -182,6 +182,7 @@ final class UTMFlClashProfiles: ObservableObject {
     @Published private(set) var failure: UTMFlClashError?
     var error: String? { failure?.localizedDescription }
     @Published private(set) var lastApplied: Date?
+    @Published private(set) var activeSubnet: UTMFlClashSubnet?
 
     init(vmID: UUID, vm: (any UTMFlClashMachine)? = nil, fetch: ((URL) async throws -> Data)? = nil) {
         self.vmID = vmID
@@ -330,6 +331,7 @@ final class UTMFlClashProfiles: ObservableObject {
     }
 
     func prepareSession(_ network: UTMFlClashNetwork) {
+        activeSubnet = network.subnet
         revision = network.initialRevision
         retryAfter = .distantPast
         lastApplied = Date()

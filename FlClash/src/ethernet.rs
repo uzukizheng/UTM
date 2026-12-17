@@ -12,7 +12,29 @@ use tokio::io::ReadBuf;
 use tokio::net::UnixDatagram;
 use tokio::sync::{Semaphore, watch};
 
+/// Each VM has a separate /30. The network address comes from the host
+/// at boot and stays with the link through every policy and worker change.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Subnet {
+    pub router: [u8; 4],
+    pub client: [u8; 4],
+}
+
+impl Subnet {
+    pub fn new(network: u32) -> Option<Self> {
+        if network & 3 != 0 || !std::net::Ipv4Addr::from(network).is_private() {
+            return None;
+        }
+        Some(Self {
+            router: (network + 1).to_be_bytes(),
+            client: (network + 2).to_be_bytes(),
+        })
+    }
+}
+
+#[cfg(test)]
 pub(super) const ROUTER: [u8; 4] = [192, 168, 127, 1];
+#[cfg(test)]
 pub(super) const CLIENT: [u8; 4] = [192, 168, 127, 2];
 const ETHERNET: usize = 14;
 const MTU: usize = 1500;
@@ -24,6 +46,7 @@ pub(super) struct Ethernet {
     tunnel: Tunnel,
     ipv6: watch::Receiver<bool>,
     probes: Arc<Semaphore>,
+    subnet: Subnet,
     client: [u8; 6],
     router: [u8; 6],
 }
@@ -32,6 +55,7 @@ impl Ethernet {
     pub fn new(
         socket: std::os::unix::net::UnixDatagram,
         client: [u8; 6],
+        subnet: Subnet,
         tunnel: Tunnel,
         ipv6: watch::Receiver<bool>,
     ) -> io::Result<Self> {
@@ -44,6 +68,7 @@ impl Ethernet {
             tunnel,
             ipv6,
             probes: Arc::new(Semaphore::new(16)),
+            subnet,
             client,
             router,
         })
@@ -58,7 +83,7 @@ impl Ethernet {
     fn arp(&self, request: &[u8]) {
         if request.len() < 28
             || request[..8] != [0, 1, 8, 0, 6, 4, 0, 1]
-            || request[24..28] != ROUTER
+            || request[24..28] != self.subnet.router
         {
             return;
         }
@@ -68,7 +93,7 @@ impl Ethernet {
         reply[..7].copy_from_slice(&request[..7]);
         reply[7] = 2;
         reply[8..14].copy_from_slice(&self.router);
-        reply[14..18].copy_from_slice(&ROUTER);
+        reply[14..18].copy_from_slice(&self.subnet.router);
         reply[18..24].copy_from_slice(&self.client);
         reply[24..28].copy_from_slice(&request[14..18]);
         let _ = self.socket.try_send(&frame);
@@ -102,13 +127,13 @@ impl Ethernet {
             match key {
                 53 if len == 1 => message = Some(value[0]),
                 50 if len == 4 => requested = Some(value),
-                54 if value != ROUTER => return None,
+                54 if value != self.subnet.router => return None,
                 _ => {}
             }
         }
         let kind = match message? {
             1 => 2,
-            3 if requested.is_some_and(|ip| ip != CLIENT) => 6,
+            3 if requested.is_some_and(|ip| ip != self.subnet.client) => 6,
             3 => 5,
             _ => return None,
         };
@@ -117,22 +142,22 @@ impl Ethernet {
         reply[0] = 2;
         reply[28..34].copy_from_slice(&self.client);
         reply[236..245].copy_from_slice(&[99, 130, 83, 99, 53, 1, kind, 54, 4]);
-        reply[245..249].copy_from_slice(&ROUTER);
+        reply[245..249].copy_from_slice(&self.subnet.router);
         if kind == 6 {
             reply[249] = 255;
         } else {
-            reply[16..20].copy_from_slice(&CLIENT);
+            reply[16..20].copy_from_slice(&self.subnet.client);
             reply[249..257].copy_from_slice(&[1, 4, 255, 255, 255, 252, 3, 4]);
-            reply[257..261].copy_from_slice(&ROUTER);
+            reply[257..261].copy_from_slice(&self.subnet.router);
             reply[261..263].copy_from_slice(&[6, 4]);
-            reply[263..267].copy_from_slice(&ROUTER);
+            reply[263..267].copy_from_slice(&self.subnet.router);
             reply[267..274].copy_from_slice(&[51, 4, 0, 0, 14, 16, 255]);
         }
         let mut frame = [0; ETHERNET + 28 + 300];
         self.header(&mut frame, BROADCAST, 0x0800);
         build_udp(
             &mut frame[ETHERNET..],
-            (ROUTER, 67).into(),
+            (self.subnet.router, 67).into(),
             ([255; 4], 68).into(),
             &reply,
             L4Checksum::Full,
@@ -177,7 +202,7 @@ impl Ethernet {
             self.dhcp(&ip[header..]);
             return None;
         }
-        if frame[..6] != self.router || ip[12..16] != CLIENT {
+        if frame[..6] != self.router || ip[12..16] != self.subnet.client {
             return None;
         }
         if ip[9] == 1 {

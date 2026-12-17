@@ -93,6 +93,9 @@ struct UTMQemuConfigurationNetwork: Codable, Identifiable {
     
     enum CodingKeys: String, CodingKey {
         case mode = "Mode"
+        #if os(macOS)
+        case flClashSubnet = "FlClashSubnet"
+        #endif
         case hardware = "Hardware"
         case macAddress = "MacAddress"
         case isIsolateFromHost = "IsolateFromHost"
@@ -119,6 +122,9 @@ struct UTMQemuConfigurationNetwork: Codable, Identifiable {
         mode = try values.decode(QEMUNetworkMode.self, forKey: .mode)
         hardware = try values.decode(AnyQEMUConstant.self, forKey: .hardware)
         macAddress = try values.decode(String.self, forKey: .macAddress)
+        #if os(macOS)
+        flClashSettings.ipv4Subnet = try values.decodeIfPresent(String.self, forKey: .flClashSubnet)
+        #endif
         isIsolateFromHost = try values.decode(Bool.self, forKey: .isIsolateFromHost)
         portForward = try values.decode([UTMQemuConfigurationPortForward].self, forKey: .portForward)
         bridgeInterface = try values.decodeIfPresent(String.self, forKey: .bridgeInterface)
@@ -140,6 +146,11 @@ struct UTMQemuConfigurationNetwork: Codable, Identifiable {
         try container.encode(mode, forKey: .mode)
         try container.encode(hardware.asAnyQEMUConstant(), forKey: .hardware)
         try container.encode(macAddress, forKey: .macAddress)
+        #if os(macOS)
+        if mode == .flClash {
+            try container.encodeIfPresent(flClashSettings.ipv4Subnet, forKey: .flClashSubnet)
+        }
+        #endif
         try container.encode(isIsolateFromHost, forKey: .isIsolateFromHost)
         try container.encode(portForward, forKey: .portForward)
         if mode == .bridged {

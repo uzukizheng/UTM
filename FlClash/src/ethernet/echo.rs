@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{ETHERNET, Ethernet, MTU, ROUTER, ipv6};
+use super::{ETHERNET, Ethernet, MTU, ipv6};
 use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network, SockOpts};
 use concord_net::Sockets;
 use concord_netstack::wire::{build_echo_reply, parse_ip};
@@ -54,7 +54,7 @@ impl Ethernet {
             if dst.is_ipv4() { 0x0800 } else { 0x86dd },
         );
         let reply = frame[..ETHERNET + size].to_vec();
-        if dst == IpAddr::from(ROUTER) || dst == IpAddr::from(ipv6::GATEWAY) {
+        if dst == IpAddr::from(self.subnet.router) || dst == IpAddr::from(ipv6::GATEWAY) {
             let _ = self.socket.try_send(&reply);
             return None;
         }

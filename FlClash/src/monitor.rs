@@ -211,7 +211,12 @@ impl Monitor {
         }
     }
 
-    pub async fn inspect(&self, engine: &Arc<Engine>, request: &Value) -> Option<Value> {
+    pub async fn inspect(
+        &self,
+        engine: &Arc<Engine>,
+        subnet: crate::Subnet,
+        request: &Value,
+    ) -> Option<Value> {
         let name = request.get("name").and_then(Value::as_str).unwrap_or("");
         match request.get("action")?.as_str()? {
             "request" | "dns" | "log" => {
@@ -266,7 +271,7 @@ impl Monitor {
                 if port == 0 || name.trim().is_empty() {return None;}
                 let dst = Address::new(name,port);
                 let route = engine.packet_tunnel().explain_flow(concord_tunnel::ExplainFlow {
-                    meta:FlowMeta {network:Network::Tcp,inbound,src:(crate::ethernet::CLIENT,0).into(),dst,dscp:0},
+                    meta:FlowMeta {network:Network::Tcp,inbound,src:(subnet.client,0).into(),dst,dscp:0},
                     dst_ip:None,sniff_host:None,dscp:0,process:None
                 }).await.ok()?;
                 let chain = route.chain.iter().rev().map(|s|s.as_ref()).collect::<Vec<_>>().join(" → ");

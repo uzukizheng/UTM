@@ -35,6 +35,78 @@ final class UTMFlClashTests: XCTestCase {
         }
     }
 
+    func testFlClashSubnetSelectionAndManualConflicts() throws {
+        typealias Subnet = UTMFlClashSubnet
+        let nearby: [Subnet.Block] = [0xc0a81f00...0xc0a81fff, 0xc0a80100...0xc0a801ff]
+        let initial = try Subnet.select(nil, avoiding: nearby)
+        XCTAssertEqual(initial.cidr, "192.168.127.0/30")
+        XCTAssertEqual(initial.gateway, "192.168.127.1")
+        XCTAssertEqual(initial.guest, "192.168.127.2")
+        let lan: Subnet.Block = 0xc0a87f00...0xc0a87fff
+        let relocated = try Subnet.select(nil, avoiding: nearby + [lan])
+        XCTAssertEqual(relocated.cidr, "192.168.128.0/30")
+        XCTAssertEqual(relocated.gateway, "192.168.128.1")
+        XCTAssertEqual(relocated.guest, "192.168.128.2")
+        XCTAssertThrowsError(try Subnet.select(initial.cidr, avoiding: [lan])) {
+            XCTAssertEqual($0 as? UTMFlClashError, .subnetConflict)
+        }
+        XCTAssertThrowsError(try Subnet.select(initial.cidr, avoiding: [0xc0a87f02...0xc0a87f02]))
+        let manual = try Subnet.select("172.22.8.4/30", avoiding: [lan])
+        XCTAssertEqual(manual.guest, "172.22.8.6")
+        XCTAssertEqual(manual.gateway, "172.22.8.5")
+        let blocks: [Subnet.Block] = [0xc0a80000...0xc0a8ffff, 0xac100000...0xac1fffff, 0x0a000000...0x0affffff]
+        XCTAssertEqual(try Subnet.select(nil, avoiding: Array(blocks.prefix(1))).cidr, "172.16.0.0/30")
+        XCTAssertEqual(try Subnet.select(nil, avoiding: Array(blocks.prefix(2))).cidr, "10.0.0.0/30")
+        XCTAssertThrowsError(try Subnet.select(nil, avoiding: blocks)) {
+            XCTAssertEqual($0 as? UTMFlClashError, .noFreeSubnet)
+        }
+        for invalid in ["", "0.0.0.0/30", "10.0.0.0/24", "10.0.0.1/30", "10.0.0.0", "172.32.0.0/30",
+                        "192.168.127.256/30", "127.0.0.0/30", "198.18.0.0/30", "fd00::/30", "10.0.0.0/30/30"] {
+            XCTAssertThrowsError(try Subnet.parse(invalid), invalid)
+        }
+    }
+
+    func testFlClashSubnetParsesDarwinRoutesWithShortMasksAndSkipsVPNDefaults() throws {
+        func route(_ ip: [UInt8], mask: [UInt8]) -> Data {
+            var header = rt_msghdr()
+            header.rtm_flags = RTF_UP
+            header.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK
+            var payload: [UInt8] = [16, UInt8(AF_INET), 0, 0] + ip + Array(repeating: 0, count: 8)
+            payload += [6, UInt8(AF_LINK), 0, 0, 0, 0, 0, 0]
+            payload += [UInt8(4 + mask.count), 0, 0, 0] + mask
+            while payload.count % 4 != 0 { payload.append(0) }
+            header.rtm_msglen = UInt16(MemoryLayout<rt_msghdr>.size + payload.count)
+            return withUnsafeBytes(of: &header) { Data($0) } + Data(payload)
+        }
+        var dump = route([0, 0, 0, 0], mask: [])
+        dump += route([128, 0, 0, 0], mask: [128])
+        dump += route([192, 168, 127, 0], mask: [255, 255, 255])
+        let occupied = try UTMFlClashSubnet.parseRoutes(dump)
+        XCTAssertEqual(occupied, [0xc0a87f00...0xc0a87fff])
+        XCTAssertThrowsError(try UTMFlClashSubnet.parseRoutes(dump.dropLast()))
+    }
+
+    func testCustomFlClashSubnetRoundTripOnBothBackends() throws {
+        let encoder = PropertyListEncoder()
+        let decoder = PropertyListDecoder()
+        let url = URL(fileURLWithPath: "/example.yaml")
+        var apple = adapter(url)
+        let old = try decoder.decode(UTMAppleConfigurationNetwork.self, from: encoder.encode(apple))
+        XCTAssertNil(old.flClashSettings.ipv4Subnet)
+        apple.flClashSettings.ipv4Subnet = "192.168.126.0/30"
+        let restored = try decoder.decode(UTMAppleConfigurationNetwork.self, from: encoder.encode(apple))
+        XCTAssertEqual(restored.flClashSettings.ipv4Subnet, "192.168.126.0/30")
+        XCTAssertNil(restored.flClashProfileURL)
+        var qemu = UTMQemuConfigurationNetwork()
+        qemu.mode = .flClash
+        qemu.flClashSettings = apple.flClashSettings
+        let card = try decoder.decode(UTMQemuConfigurationNetwork.self, from: encoder.encode(qemu))
+        XCTAssertEqual(card.flClashSettings.ipv4Subnet, "192.168.126.0/30")
+        XCTAssertNil(card.flClashSettings.flClashProfileURL)
+        apple.flClashSettings.ipv4Subnet = "192.168.127.2/30"
+        XCTAssertThrowsError(try UTMAppleConfigurationNetwork.flClashAdapter(in: [apple]))
+    }
+
     func testExclusiveAdapterAndMissingProfile() throws {
         let network = adapter(URL(fileURLWithPath: "/test.yaml"))
         XCTAssertThrowsError(try UTMAppleConfigurationNetwork.flClashAdapter(in: [adapter()]))

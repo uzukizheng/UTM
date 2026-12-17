@@ -5,6 +5,7 @@ import Foundation
 struct UTMFlClashSettings: Sendable {
     var flClashProfileURL: URL?
     var flClashSelections: [String: String] = [:]
+    var ipv4Subnet: String?
 
     mutating func setFlClashProfile(_ url: URL) {
         if flClashProfileURL != url { flClashSelections.removeAll() }
@@ -86,7 +87,8 @@ extension UTMFlClashMachine {
         guard try await activeFlClashNetwork() === network, flClashSettings != nil else {
             throw UTMFlClashError.unavailable
         }
-        flClashSettings = UTMFlClashSettings(flClashProfileURL: local?.url ?? url, flClashSelections: picks)
+        flClashSettings = UTMFlClashSettings(flClashProfileURL: local?.url ?? url, flClashSelections: picks,
+                                             ipv4Subnet: old.ipv4Subnet)
         registryEntry.flClashSubscriptionID = subscriptionID
         registryEntry.flClashProfile = local
         registryEntry.flClashSelections = picks
@@ -155,6 +157,9 @@ extension UTMQemuVirtualMachine: UTMFlClashMachine {
         guard usesFlClash else { return }
         guard networks.count == 1 else { throw UTMFlClashError.extraNetwork }
         guard networks[0].flClashSettings.flClashProfileURL != nil else { throw UTMFlClashError.missingProfile }
+        if let subnet = networks[0].flClashSettings.ipv4Subnet {
+            _ = try UTMFlClashSubnet.parse(subnet)
+        }
         guard allowsFlClashArguments else { throw UTMFlClashError.customArguments }
     }
 }

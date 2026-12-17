@@ -61,6 +61,7 @@
 		53A0BDD726D79FE40010EDC5 /* SavePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53A0BDD426D79FE40010EDC5 /* SavePanel.swift */; };
 		5A3966538C7644CE9E598CFE /* UTMAppleVmnetNetworkManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */; };
 		FADD9BC9F81C4A60BD98E423 /* UTMFlClashNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAA519BD3E834529A7324EDE /* UTMFlClashNetwork.swift */; };
+		5229C8FCFF074326A23C9B9F /* UTMFlClashSubnet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 823E82006F21419DA67BC033 /* UTMFlClashSubnet.swift */; };
 		3604F4A31DE241D688A596A8 /* UTMFlClashProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91A4EC7575D640469A3FEE22 /* UTMFlClashProfiles.swift */; };
 		FDB7DBA95C7042EC9CFF5EE6 /* UTMFlClashMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4AF21E54B2564F31A20B6F76 /* UTMFlClashMachine.swift */; };
 		0ACCA97BAF954124AB1214C9 /* UTMFlClashBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 153854E2031B4202A7EFB352 /* UTMFlClashBackup.swift */; };
@@ -1967,6 +1968,7 @@
 		4B224B9C279D4D8100B63CFF /* InListButtonStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InListButtonStyle.swift; sourceTree = "<group>"; };
 		4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMAppleVmnetNetworkManager.swift; sourceTree = "<group>"; };
 		FAA519BD3E834529A7324EDE /* UTMFlClashNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMFlClashNetwork.swift; sourceTree = "<group>"; };
+		823E82006F21419DA67BC033 /* UTMFlClashSubnet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMFlClashSubnet.swift; sourceTree = "<group>"; };
 		91A4EC7575D640469A3FEE22 /* UTMFlClashProfiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMFlClashProfiles.swift; sourceTree = "<group>"; };
 		4AF21E54B2564F31A20B6F76 /* UTMFlClashMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMFlClashMachine.swift; sourceTree = "<group>"; };
 		153854E2031B4202A7EFB352 /* UTMFlClashBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMFlClashBackup.swift; sourceTree = "<group>"; };
@@ -3532,6 +3534,7 @@
 				60B0BFD4445735184E0A02A4 /* UTMKVMRemoteAudio.swift */,
 				4F9F544E438D4BE8A5CA9360 /* UTMAppleVmnetNetworkManager.swift */,
 				FAA519BD3E834529A7324EDE /* UTMFlClashNetwork.swift */,
+				823E82006F21419DA67BC033 /* UTMFlClashSubnet.swift */,
 				91A4EC7575D640469A3FEE22 /* UTMFlClashProfiles.swift */,
 				4AF21E54B2564F31A20B6F76 /* UTMFlClashMachine.swift */,
 				153854E2031B4202A7EFB352 /* UTMFlClashBackup.swift */,
@@ -5116,6 +5119,7 @@
 				CE928C2A26ABE6690099F293 /* UTMAppleVirtualMachine.swift in Sources */,
 				5A3966538C7644CE9E598CFE /* UTMAppleVmnetNetworkManager.swift in Sources */,
 				FADD9BC9F81C4A60BD98E423 /* UTMFlClashNetwork.swift in Sources */,
+				5229C8FCFF074326A23C9B9F /* UTMFlClashSubnet.swift in Sources */,
 				3604F4A31DE241D688A596A8 /* UTMFlClashProfiles.swift in Sources */,
 				FDB7DBA95C7042EC9CFF5EE6 /* UTMFlClashMachine.swift in Sources */,
 				0ACCA97BAF954124AB1214C9 /* UTMFlClashBackup.swift in Sources */,

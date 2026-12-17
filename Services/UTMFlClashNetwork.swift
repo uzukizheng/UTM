@@ -10,6 +10,10 @@ enum UTMFlClashError: LocalizedError {
     case invalidOverrides
     case customArguments
     case extraNetwork
+    case invalidSubnet
+    case subnetConflict
+    case noFreeSubnet
+    case hostNetworks
     case missingProfile
     case invalidProfile
     case localOnly
@@ -38,6 +42,14 @@ enum UTMFlClashError: LocalizedError {
             return NSLocalizedString("FlClash allows only the Linux kernel command line (-append) in custom QEMU arguments. Remove other arguments that could add network adapters.", comment: "FlClash")
         case .extraNetwork:
             return NSLocalizedString("FlClash requires a single network adapter. Remove the other adapters before saving.", comment: "FlClash")
+        case .invalidSubnet:
+            return NSLocalizedString("Enter a private IPv4 /30 network address, such as 192.168.126.0/30.", comment: "FlClash")
+        case .subnetConflict:
+            return NSLocalizedString("The FlClash subnet overlaps a Mac network or route. Choose Automatic or a different private /30.", comment: "FlClash")
+        case .noFreeSubnet:
+            return NSLocalizedString("No free private IPv4 /30 subnet is available. Check the Mac’s networks and VPN routes.", comment: "FlClash")
+        case .hostNetworks:
+            return NSLocalizedString("Unable to check the Mac’s IPv4 networks for conflicts. Try again before starting this VM.", comment: "FlClash")
         case .missingProfile:
             return NSLocalizedString("Select a readable FlClash YAML profile in Network settings.", comment: "FlClash")
         case .localOnly:
@@ -73,6 +85,7 @@ final class UTMFlClashNetwork: @unchecked Sendable {
     private let session: OpaquePointer
     let fileHandle: FileHandle
     let initialRevision: FileRevision?
+    let subnet: UTMFlClashSubnet
 
     struct FileRevision: Equatable, Sendable {
         let modified: Date
@@ -96,13 +109,14 @@ final class UTMFlClashNetwork: @unchecked Sendable {
             throw UTMFlClashError.missingProfile
         }
         return try await background {
+            let subnet = try UTMFlClashSubnet.resolve(settings.ipv4Subnet)
             let revision = fileRevision(url)
             let edits = try vmID.map(UTMFlClashOverrides.read) ?? .init()
             let source = try edits.source(for: url, vmID: vmID)
             let data = try readProfile(url, allowRemote: source.allowRemote)
             return try UTMFlClashNetwork(profile: edits.applying(to: data), macAddress: macAddress,
                                         selections: settings.flClashSelections, revision: revision, privacy: edits.privacy,
-                                        source: source)
+                                        source: source, subnet: subnet)
         }
     }
 
@@ -238,7 +252,8 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
     }
 
-    private init(profile: Data, macAddress: String, selections: [String: String], revision: FileRevision?, privacy: UTMFlClashProtection, source: UTMFlClashSource) throws {
+    private init(profile: Data, macAddress: String, selections: [String: String], revision: FileRevision?, privacy: UTMFlClashProtection, source: UTMFlClashSource, subnet: UTMFlClashSubnet) throws {
+        self.subnet = subnet
         initialRevision = revision
         let mac = macAddress.split(separator: ":").compactMap { UInt8($0, radix: 16) }
         guard mac.count == 6, VZMACAddress(string: macAddress) != nil else {
@@ -248,7 +263,7 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         var session: OpaquePointer?
         let policy = try privacy.encoded()
         let descriptor = profile.withUnsafeBytes { bytes in
-            utm_flclash_start(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, mac, picks, policy, source, &session)
+            utm_flclash_start(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, mac, subnet.network, picks, policy, source, &session)
         }
         guard descriptor >= 0, let session = session else {
             if descriptor == -4 { throw UTMFlClashError.remoteResources }

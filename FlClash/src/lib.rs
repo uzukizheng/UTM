@@ -15,7 +15,7 @@ use concord_config::RawConfig;
 use concord_engine::{Engine, EngineConfig, ProfileSource, SetupRequest};
 use concord_platform::NativePlatform;
 use concord_tun::{DnsConfig, DnsMatcher, HandlerSink, IpStack, NetStack, StackOptions};
-use ethernet::Ethernet;
+use ethernet::{Ethernet, Subnet};
 use socket2::SockRef;
 use std::os::fd::IntoRawFd;
 use std::os::unix::net::UnixDatagram;
@@ -125,6 +125,7 @@ struct Worker {
 
 struct Link {
     mac: [u8; 6],
+    subnet: Subnet,
     socket: UnixDatagram,
     monitor: Arc<monitor::Monitor>,
 }
@@ -167,8 +168,8 @@ impl Link {
             }));
             let sink = HandlerSink::new(Arc::new(tunnel.clone()), "UTM", options.tasks.clone());
             let socket = self.socket.try_clone().map_err(|_| START_FAILED)?;
-            let device =
-                Ethernet::new(socket, self.mac, tunnel, enabled).map_err(|_| START_FAILED)?;
+            let device = Ethernet::new(socket, self.mac, self.subnet, tunnel, enabled)
+                .map_err(|_| START_FAILED)?;
             let run =
                 Box::pin(NetStack::new(options).run(device.clone(), Arc::new(sink), stop.clone()));
             Ok((device, run))
@@ -198,6 +199,7 @@ impl Link {
 async fn serve(
     bytes: Vec<u8>,
     mac: [u8; 6],
+    subnet: Subnet,
     stop: CancellationToken,
     ready: mpsc::SyncSender<Result<UnixDatagram, i32>>,
     selected: nodes::Picks,
@@ -221,6 +223,7 @@ async fn serve(
         }
         let link = Link {
             mac,
+            subnet,
             socket: host,
             monitor: monitor.clone(),
         };
@@ -281,11 +284,28 @@ fn start(
     start_protected(bytes, mac, selected, protection::Protection::default())
 }
 
+#[cfg(test)]
 fn start_protected(
     bytes: Vec<u8>,
     mac: [u8; 6],
     selected: nodes::Picks,
     protection: protection::Protection,
+) -> Result<(Session, UnixDatagram), i32> {
+    start_on_subnet(
+        bytes,
+        mac,
+        selected,
+        protection,
+        Subnet::new(u32::from_be_bytes([192, 168, 127, 0])).unwrap(),
+    )
+}
+
+fn start_on_subnet(
+    bytes: Vec<u8>,
+    mac: [u8; 6],
+    selected: nodes::Picks,
+    protection: protection::Protection,
+    subnet: Subnet,
 ) -> Result<(Session, UnixDatagram), i32> {
     let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
     let stop = CancellationToken::new();
@@ -300,7 +320,7 @@ fn start_protected(
                 .build()
             {
                 runtime.block_on(serve(
-                    bytes, mac, token, send, selected, protection, receiver,
+                    bytes, mac, subnet, token, send, selected, protection, receiver,
                 ));
                 runtime.shutdown_timeout(Duration::from_secs(2));
             }
@@ -318,12 +338,13 @@ fn start_protected(
 }
 
 /// # Safety
-/// Supply a readable profile, six MAC bytes, optional NUL-terminated JSON picks and privacy settings, and a writable session slot.
+/// Supply a readable profile, six MAC bytes, an aligned private IPv4 /30 base in host order, optional NUL-terminated JSON picks and privacy settings, and a writable session slot.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn utm_flclash_start(
     bytes: *const u8,
     size: usize,
     mac: *const u8,
+    network: u32,
     selected: *const std::ffi::c_char,
     privacy: *const std::ffi::c_char,
     source: crate::sources::Source,
@@ -349,7 +370,8 @@ pub unsafe extern "C" fn utm_flclash_start(
         };
         let mut options = unsafe { protection::from_c_string(privacy) }?;
         options.source = source;
-        start_protected(bytes, mac, picks, options)
+        let subnet = Subnet::new(network).ok_or(INVALID_PROFILE)?;
+        start_on_subnet(bytes, mac, picks, options, subnet)
     })
     .unwrap_or(Err(START_FAILED))
     .map_or_else(

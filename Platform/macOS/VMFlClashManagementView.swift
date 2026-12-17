@@ -101,6 +101,10 @@ struct VMFlClashProfilesView: View {
         VStack(alignment: .leading, spacing: 12) {
             sourceControl
             Divider()
+            if selection == nil, let subnet = manager.activeSubnet {
+                Text("Guest \(subnet.guest) · Gateway and DNS \(subnet.gateway) · \(subnet.cidr)")
+                    .font(.caption.monospacedDigit()).foregroundColor(.secondary).textSelection(.enabled)
+            }
             if selection == nil, let active = active {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {

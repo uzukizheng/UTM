@@ -18,6 +18,12 @@ This fork links the Rust core from [FlClash 0.9.6](https://github.com/concord-ne
 6. 在源配置或高级覆写里明确写入 `ipv6: true` 才会启用 IPv6。客机通过路由通告自动获得 `fd75:746d:127:1::/64` 内的地址，DNS 地址为 `fd75:746d:127:1::1`，IPv6 TCP 和 UDP 同样经过当前核心。返回 IPv6 DNS 结果还受 `dns.ipv6` 控制。关闭 IPv6 时撤回路由通告，立即停止转发 IPv6 数据。
 7. 网关只回答本链路的 ping。对于外部 IP，Concord 没有单独的 ICMP 规则类型，因此仅在 TCP、UDP 两种评估都明确命中 IP 或 MATCH 直连规则时，使用 Concord 的 ICMP 套接字等待目标应答。代理组、端口规则、Fake IP 和未匹配目标不会获得模拟成功响应。代理节点的 TCP 连接是否可用请通过节点测速判断。
 
+## 虚拟机 IPv4 网段
+
+在「编辑 → 网络 → FlClash」选自动或手动。默认从 `192.168.127.0/30` 开始，启动时避开 Mac 已启用网卡及具体 IPv4 路由。手动网段必须是对齐的私有 /30，例如 `172.22.8.4/30`。冲突时提示并拒绝启动。请让客机使用 DHCP。运行中点地球图标的「配置」可查看实际分配的地址。
+
+每台虚拟机的用户态链路独立，没有默认的虚拟机间转发。不同虚拟机既可复用同一段，也可单独指定网段。切换 Wi-Fi 或 VPN 不会给运行中的客机重编号，需完整关机再启动才重新选址。
+
 ## DNS 和 WebRTC 防泄漏
 
 在虚拟机的「网络 → FlClash → 虚拟机覆写… → 防泄漏」中设置，运行时也可以从地球图标进入。两个开关按虚拟机 UUID 独立保存，默认开启。旧覆写或旧备份没有保护字段时也默认开启。点「应用」生效。新备份包含开关和 DNS 出口，恢复前请确认备份来源。清空覆写会恢复默认保护。
@@ -129,7 +135,7 @@ rules:
 
 ## Integration
 
-The Apple VM receives a single VZFileHandleNetworkDeviceAttachment backed by a private datagram socket pair. Each instance serves ARP and DHCP on its own link, assigning 192.168.127.2/30 with gateway and DNS 192.168.127.1. QEMU receives the same private socket via NSFileHandle and the existing XPC helper, as its datagram backend's inherited descriptor 0. Ethernet frames become IP packets for Concord's NetStack. The engine receives DNS queries and makes all outbound routing decisions. Sessions have separate runtimes, temporary homes, DNS mappings and connection tables. Local provider paths relative to the original profile are unavailable inside that temporary home. Host listeners, system TUN, Tailscale and MITM are disabled.
+The Apple VM receives a single VZFileHandleNetworkDeviceAttachment backed by a private datagram socket pair. Each instance serves ARP and DHCP on its own link, assigning a private /30 at boot. The gateway and DNS use its first usable address and the guest uses the second. QEMU receives the same private socket via NSFileHandle and the existing XPC helper, as its datagram backend's inherited descriptor 0. Ethernet frames become IP packets for Concord's NetStack. The engine receives DNS queries and makes all outbound routing decisions. Sessions have separate runtimes, temporary homes, DNS mappings and connection tables. Local provider paths relative to the original profile are unavailable inside that temporary home. Host listeners, system TUN, Tailscale and MITM are disabled.
 
 The source snapshot under `concord/` comes from [Concord 1a5fa60](https://github.com/concord-net/concord/tree/1a5fa60285bc2a864a5cd539c55a81f13b31eba0), the submodule pinned by that FlClash release. It includes the Cargo workspace, locked dependencies, upstream vendor patches and notices. The small engine patch in [patches/concord-packet-tunnel.patch](../patches/concord-packet-tunnel.patch) is already applied. It exposes the per-engine tunnel and accepts an in-memory profile without persisting the YAML. The host adapter lives in `src/`. The picker uses the same per-session Concord engine for group snapshots, selection and latency checks. No controller port is opened. In-memory reload checks the candidate’s actual group members before installing it. Errors keep the previous runtime in place. Connection snapshots and disconnect requests are limited to guest flows on the current VM’s packet interface. See [Concord's license](concord/LICENSE) and [third-party notices](concord/THIRD_PARTY_NOTICES.md).
 
