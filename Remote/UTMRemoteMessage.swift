@@ -59,7 +59,9 @@ enum UTMRemoteMessageServer: UInt8, UTMRemoteOrderedMessageID {
 
     var isOrderedStreamMessage: Bool {
         switch self {
-        case .sendDisplayPointer, .sendDisplayScroll, .sendDisplayKey, .sendDisplayText, .sendDisplayKeys:
+        case .openDisplay, .closeDisplay, .configureDisplay, .configureDisplayAudio,
+             .sendDisplayPointer, .sendDisplayScroll, .sendDisplayKey, .sendDisplayText,
+             .pasteDisplayClipboard, .copyDisplayClipboard, .sendDisplayKeys:
             return true
         default:
             return false
@@ -996,7 +998,6 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
 
     private let state: State
     private let closeTransport: @Sendable () -> Void
-    private let localInterface: any LocalInterface<LocalID>
     private var readerTask: Task<Void, Never>?
     private var writerTask: Task<Void, Never>?
     private var orderedWorkerTask: Task<Void, Never>?
@@ -1021,7 +1022,6 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
         let state = State(outboundContinuation: outboundContinuation)
         self.state = state
         self.closeTransport = close
-        self.localInterface = localInterface
 
         writerTask = Task {
             for await frame in outboundStream {
@@ -1051,6 +1051,9 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
                         }
                         let flags = UTMRemotePeerFlag(rawValue: rawFlags)
                         let token = try Self.decodeULEB128(&data)
+                        guard token > 0 else {
+                            throw PeerError.invalidMessage
+                        }
                         if flags.contains(.response) {
                             if flags.contains(.error) {
                                 let message = String(data: data, encoding: .utf8) ?? ""
@@ -1080,7 +1083,16 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
             }
             orderedContinuation.finish()
             state.failAll(with: exitError)
+            close()
         }
+    }
+
+    deinit {
+        state.failAll(with: UTMRemotePeerError.connectionClosed)
+        closeTransport()
+        readerTask?.cancel()
+        writerTask?.cancel()
+        orderedWorkerTask?.cancel()
     }
 
     func close() {
@@ -1147,13 +1159,19 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
         var result = 0
         var shift = 0
         var index = data.startIndex
+        let maxBits = Int.bitWidth - 1
         while true {
-            guard index < data.endIndex, shift <= MemoryLayout<Int>.size * 8 else {
+            guard index < data.endIndex, shift < maxBits else {
                 throw PeerError.invalidMessage
             }
             let byte = data[index]
             index += 1
-            result |= Int(byte & 0x7F) << shift
+            let payload = Int(byte & 0x7F)
+            let availableBits = maxBits - shift
+            guard availableBits >= 7 || (payload >> availableBits) == 0 else {
+                throw PeerError.invalidMessage
+            }
+            result |= payload << shift
             if byte & 0x80 == 0 {
                 data = data[index...]
                 return result

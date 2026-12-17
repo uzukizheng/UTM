@@ -775,11 +775,28 @@ extension UTMRemoteClient {
             _ = try await send(M.CloseDisplay.self, .init(id: id))
         }
 
+        func enqueueCloseDisplay(id: UUID) throws -> @Sendable () async throws -> Void {
+            guard !requests.isClosed else {
+                throw ClientError.connectionClosed
+            }
+            let encoded = try M.CloseDisplay.Request(id: id).encode()
+            let reply = peer.enqueuePreencoded(id: M.CloseDisplay.id.rawValue, data: encoded)
+            let requests = requests
+            return {
+                _ = try await requests.wait {
+                    try await reply.wait()
+                }
+            }
+        }
+
         func sendDisplayPointer(id: UUID, sequence: UInt32, x: Double, y: Double, buttons: Int) async throws {
             _ = try await send(M.SendDisplayPointer.self, .init(id: id, sequence: sequence, x: x, y: y, buttons: buttons))
         }
 
         func enqueueDisplayPointer(id: UUID, sequence: UInt32, x: Double, y: Double, buttons: Int) throws -> @Sendable () async throws -> Void {
+            guard !requests.isClosed else {
+                throw ClientError.connectionClosed
+            }
             let encoded = try M.SendDisplayPointer.Request(id: id, sequence: sequence, x: x, y: y, buttons: buttons).encode()
             let reply = peer.enqueuePreencoded(id: M.SendDisplayPointer.id.rawValue, data: encoded)
             let requests = requests
@@ -795,6 +812,9 @@ extension UTMRemoteClient {
         }
 
         func enqueueDisplayScroll(id: UUID, deltaX: Double, deltaY: Double, isLines: Bool) throws -> @Sendable () async throws -> Void {
+            guard !requests.isClosed else {
+                throw ClientError.connectionClosed
+            }
             let encoded = try M.SendDisplayScroll.Request(id: id, deltaX: deltaX, deltaY: deltaY, isLines: isLines).encode()
             let reply = peer.enqueuePreencoded(id: M.SendDisplayScroll.id.rawValue, data: encoded)
             let requests = requests

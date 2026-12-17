@@ -74,9 +74,9 @@ actor UTMRemoteServer {
                 await self.blockedClientsHasChanged(blocked)
             }
         })
-        _cancellables.insert(_state.$connectedClients.sink { connected in
+        _cancellables.insert(_state.$connectedClients.sink { _ in
             Task {
-                await self.connectedClientsHasChanged(connected)
+                await self.connectedClientsHasChanged()
             }
         })
         _cancellables.insert(_state.$serverAction.sink { action in
@@ -388,7 +388,8 @@ actor UTMRemoteServer {
         }
     }
 
-    private func connectedClientsHasChanged(_ connectedClients: Set<State.ClientFingerprint>) {
+    private func connectedClientsHasChanged() async {
+        let connectedClients = await state.connectedClients
         for client in establishedConnections.keys {
             if !connectedClients.contains(client) {
                 if let remote = establishedConnections.removeValue(forKey: client) {
@@ -397,6 +398,15 @@ actor UTMRemoteServer {
                         await suspendSessions(for: remote)
                     }
                 }
+            }
+        }
+    }
+
+    @MainActor
+    private func migrateSessions(from previous: Remote, to current: Remote) {
+        for window in data.vmWindows.values {
+            if let session = window as? VMRemoteSessionState, session.client?.id == previous.id {
+                session.client = current
             }
         }
     }
@@ -445,9 +455,16 @@ actor UTMRemoteServer {
                 }
                 throw error
             }
+            guard await state.isServerActive, await !state.isBlocked(fingerprint) else {
+                peer.close()
+                return
+            }
             // a client that reconnects replaces its previous connection, which may not be noticed as closed yet
-            establishedConnections[fingerprint]?.close()
-            establishedConnections.updateValue(remote, forKey: fingerprint)
+            let previous = establishedConnections.updateValue(remote, forKey: fingerprint)
+            if let previous = previous {
+                await migrateSessions(from: previous, to: remote)
+                previous.close()
+            }
             await state.connect(fingerprint)
         }
     }
@@ -898,11 +915,18 @@ extension UTMRemoteServer {
         typealias M = UTMRemoteMessageServer
 
         private let server: UTMRemoteServer
-        private let client: UTMRemoteServer.Remote
+        private weak var client: UTMRemoteServer.Remote?
         private var isAuthenticated: Bool = false
 
         private var data: UTMData {
             server.data
+        }
+
+        private func requireClient() throws -> UTMRemoteServer.Remote {
+            guard let client = client else {
+                throw UTMRemotePeerError.connectionClosed
+            }
+            return client
         }
 
         init(server: UTMRemoteServer, client: UTMRemoteServer.Remote) {
@@ -1124,7 +1148,7 @@ extension UTMRemoteServer {
 
         private func _startVirtualMachine(parameters: M.StartVirtualMachine.Request) async throws -> M.StartVirtualMachine.Reply {
             let vm = try await findVM(withId: parameters.id)
-            let serverInfo = try await data.startRemote(vm: vm, options: parameters.options, forClient: client)
+            let serverInfo = try await data.startRemote(vm: vm, options: parameters.options, forClient: try requireClient())
             return .init(serverInfo: serverInfo)
         }
 
@@ -1189,52 +1213,52 @@ extension UTMRemoteServer {
 
         private func _openDisplay(parameters: M.OpenDisplay.Request) async throws -> M.OpenDisplay.Reply {
             let vm = try await findVM(withId: parameters.id)
-            return try await client.openDisplay(of: vm, request: parameters)
+            return try await requireClient().openDisplay(of: vm, request: parameters)
         }
 
         private func _closeDisplay(parameters: M.CloseDisplay.Request) async throws -> M.CloseDisplay.Reply {
-            await client.closeDisplay(of: parameters.id)
+            await (try requireClient()).closeDisplay(of: parameters.id)
             return .init()
         }
 
         private func _sendDisplayPointer(parameters: M.SendDisplayPointer.Request) async throws -> M.SendDisplayPointer.Reply {
-            try await client.displaySession(of: parameters.id).movePointer(parameters)
+            try await requireClient().displaySession(of: parameters.id).movePointer(parameters)
             return .init()
         }
 
         private func _sendDisplayScroll(parameters: M.SendDisplayScroll.Request) async throws -> M.SendDisplayScroll.Reply {
-            try await client.displaySession(of: parameters.id).scroll(parameters)
+            try await requireClient().displaySession(of: parameters.id).scroll(parameters)
             return .init()
         }
 
         private func _sendDisplayKey(parameters: M.SendDisplayKey.Request) async throws -> M.SendDisplayKey.Reply {
-            try await client.displaySession(of: parameters.id).press(parameters)
+            try await requireClient().displaySession(of: parameters.id).press(parameters)
             return .init()
         }
 
         private func _sendDisplayText(parameters: M.SendDisplayText.Request) async throws -> M.SendDisplayText.Reply {
-            try await client.displaySession(of: parameters.id).type(parameters.text)
+            try await requireClient().displaySession(of: parameters.id).type(parameters.text)
             return .init()
         }
 
         private func _configureDisplay(parameters: M.ConfigureDisplay.Request) async throws -> M.ConfigureDisplay.Reply {
-            .init(diagnostics: try await client.displaySession(of: parameters.id).configure(parameters))
+            .init(diagnostics: try await requireClient().displaySession(of: parameters.id).configure(parameters))
         }
 
         private func _configureDisplayAudio(parameters: M.ConfigureDisplayAudio.Request) async throws -> M.ConfigureDisplayAudio.Reply {
-            .init(unavailableReason: try await client.displaySession(of: parameters.id).setAudio(isEnabled: parameters.isEnabled))
+            .init(unavailableReason: try await requireClient().displaySession(of: parameters.id).setAudio(isEnabled: parameters.isEnabled))
         }
 
         private func _pasteDisplayClipboard(parameters: M.PasteDisplayClipboard.Request) async throws -> M.PasteDisplayClipboard.Reply {
-            .init(unavailableReason: try await client.displaySession(of: parameters.id).paste(parameters.text, pastes: parameters.pastes))
+            .init(unavailableReason: try await requireClient().displaySession(of: parameters.id).paste(parameters.text, pastes: parameters.pastes))
         }
 
         private func _copyDisplayClipboard(parameters: M.CopyDisplayClipboard.Request) async throws -> M.CopyDisplayClipboard.Reply {
-            .init(unavailableReason: try await client.displaySession(of: parameters.id).copy())
+            .init(unavailableReason: try await requireClient().displaySession(of: parameters.id).copy())
         }
 
         private func _sendDisplayKeys(parameters: M.SendDisplayKeys.Request) async throws -> M.SendDisplayKeys.Reply {
-            try await client.displaySession(of: parameters.id).press(parameters)
+            try await requireClient().displaySession(of: parameters.id).press(parameters)
             return .init()
         }
     }

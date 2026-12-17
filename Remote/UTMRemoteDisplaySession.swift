@@ -401,7 +401,7 @@ final class UTMRemoteDisplaySession {
         } else if roundTrip < minRoundTrip {
             recordBaseRoundTrip(roundTrip, at: now, refreshesProbeTimer: false)
         } else {
-            pruneBaseRoundTrips(now: now)
+            pruneBaseRoundTrips(now: now, fallback: roundTrip)
         }
         recentRoundTrips.append(Double(roundTrip) / 1e6)
         roundTripTime += roundTrip
@@ -416,10 +416,12 @@ final class UTMRemoteDisplaySession {
         pruneBaseRoundTrips(now: now)
     }
 
-    private func pruneBaseRoundTrips(now: UInt64) {
+    private func pruneBaseRoundTrips(now: UInt64, fallback: UInt64? = nil) {
         baseRoundTripSamples.removeAll { now &- $0.time > Self.minRoundTripWindow }
         if let minimum = baseRoundTripSamples.map(\.rtt).min() {
             minRoundTrip = minimum
+        } else if let fallback = fallback {
+            minRoundTrip = fallback
         }
     }
 
@@ -552,14 +554,19 @@ final class UTMRemoteDisplaySession {
         guard let keyCode = AppleKeyCodes.fromScanCode[request.scanCode] else {
             throw UTMRemoteDisplayError.unknownScanCode(request.scanCode)
         }
-        if request.isDown {
-            heldScanCodes.insert(request.scanCode)
-        } else {
-            heldScanCodes.remove(request.scanCode)
-        }
+        let scanCode = request.scanCode
+        let isDown = request.isDown
         lastInput = Self.now()
-        enqueueKeyboard {
-            _ = provider.sendKey(keyCode, isDown: request.isDown)
+        enqueueKeyboard { [weak self] in
+            guard !isDown || self?.isClosed == false else {
+                return
+            }
+            if isDown {
+                self?.heldScanCodes.insert(scanCode)
+            } else {
+                self?.heldScanCodes.remove(scanCode)
+            }
+            _ = provider.sendKey(keyCode, isDown: isDown)
         }
     }
 
@@ -571,18 +578,13 @@ final class UTMRemoteDisplaySession {
         guard request.scanCodes.count == request.isDown.count else {
             throw UTMRemoteDisplayError.malformedKeys
         }
-        var keys: [(keyCode: UInt16, isDown: Bool)] = []
+        var keys: [(scanCode: Int, keyCode: UInt16, isDown: Bool)] = []
         for (scanCode, isDown) in zip(request.scanCodes, request.isDown) {
             guard let keyCode = AppleKeyCodes.fromScanCode[scanCode] else {
                 logger.debug("remote display of \(vmID): unknown scan code \(scanCode)")
                 continue
             }
-            if isDown {
-                heldScanCodes.insert(scanCode)
-            } else {
-                heldScanCodes.remove(scanCode)
-            }
-            keys.append((keyCode, isDown))
+            keys.append((scanCode, keyCode, isDown))
         }
         lastInput = Self.now()
         enqueueKeyboard { [weak self] in
@@ -593,6 +595,11 @@ final class UTMRemoteDisplaySession {
                 // after close, every key is up: one pressed now would stay down
                 guard !key.isDown || self?.isClosed == false else {
                     continue
+                }
+                if key.isDown {
+                    self?.heldScanCodes.insert(key.scanCode)
+                } else {
+                    self?.heldScanCodes.remove(key.scanCode)
                 }
                 _ = provider.sendKey(key.keyCode, isDown: key.isDown)
             }
@@ -772,6 +779,9 @@ final class UTMRemoteDisplaySession {
             audio?.stop()
             audio = nil
             return nil
+        }
+        if let existing = audio, !existing.isRunning {
+            audio = nil
         }
         guard audio == nil, !isClosed else {
             return nil

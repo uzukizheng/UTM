@@ -464,6 +464,66 @@ final class UTMRemoteMessageTests: XCTestCase {
             "keys:30:d,30:u",
         ])
     }
+
+    /// Malformed 10-byte ULEB128 tokens (setting the 64-bit sign bit or overflowing 63 bits) and zero tokens
+    /// must be rejected as protocol errors before dispatch instead of trapping in `encodeULEB128`.
+    func testPeerRejectsZeroAndOverflowULEB128TokensWithoutCrashing() async throws {
+        let pipe = InMemoryDuplexPipe()
+        final class GuardedServer: LocalInterface, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var errors = 0
+            private(set) var dispatched = 0
+            func handle(message: UTMRemoteMessageServer, data: Data) async throws -> Data {
+                lock.lock()
+                dispatched += 1
+                lock.unlock()
+                return try UTMRemoteMessageServer.ListVirtualMachines.Reply(ids: []).encode()
+            }
+            func handle(error: Error) {
+                lock.lock()
+                errors += 1
+                lock.unlock()
+            }
+        }
+        final class IdleClient: LocalInterface, @unchecked Sendable {
+            func handle(message: UTMRemoteMessageClient, data: Data) async throws -> Data { Data() }
+        }
+        let server = GuardedServer()
+        let serverPeer = UTMRemotePeer(incoming: pipe.serverIncoming, send: pipe.serverSend, close: pipe.close, localInterface: server)
+        let clientPeer = UTMRemotePeer(incoming: pipe.clientIncoming, send: pipe.clientSend, close: pipe.close, localInterface: IdleClient())
+        defer {
+            serverPeer.close()
+            clientPeer.close()
+        }
+
+        let listID = UTMRemoteMessageServer.listVirtualMachines.rawValue
+        // 1. 10th byte sets bit 63 (would become Int.min if unguarded)
+        try await pipe.clientSend(Data([listID, 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]))
+        // 2. 10th byte sets bit 64 (would truncate to 0 if unguarded)
+        try await pipe.clientSend(Data([listID, 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]))
+        // 3. Token == 0 on an incoming request
+        try await pipe.clientSend(Data([listID, 0x00, 0x00]))
+
+        let valid = try await UTMRemoteMessageServer.ListVirtualMachines.send(.init(), to: clientPeer)
+        XCTAssertTrue(valid.ids.isEmpty)
+        XCTAssertEqual(server.errors, 3)
+        XCTAssertEqual(server.dispatched, 1)
+    }
+
+    /// Display open/close/configuration and clipboard messages must execute in strict stream order behind
+    /// pipelined pointer/key events so a background `closeDisplay` cannot overtake a fast foreground `openDisplay`.
+    func testDisplayLifecycleAndClipboardMessagesPreserveStreamOrder() {
+        let ordered: [UTMRemoteMessageServer] = [
+            .openDisplay, .closeDisplay, .configureDisplay, .configureDisplayAudio,
+            .sendDisplayPointer, .sendDisplayScroll, .sendDisplayKey, .sendDisplayText,
+            .pasteDisplayClipboard, .copyDisplayClipboard, .sendDisplayKeys,
+        ]
+        for message in ordered {
+            XCTAssertTrue(message.isOrderedStreamMessage, "\(message) must preserve stream order")
+        }
+        XCTAssertFalse(UTMRemoteMessageServer.flClashControl.isOrderedStreamMessage)
+        XCTAssertFalse(UTMRemoteMessageServer.listVirtualMachines.isOrderedStreamMessage)
+    }
 }
 
 private final class InMemoryDuplexPipe: @unchecked Sendable {

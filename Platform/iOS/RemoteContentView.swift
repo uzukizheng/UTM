@@ -222,41 +222,43 @@ private struct RemoteLibraryDetail: View {
     }
 
     var body: some View {
-        if vm.isLoaded {
-            NavigationView {
-                VMDetailsView(vm: vm)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        if vm.state == .started, flClashServer?.capabilities?.contains(.hasFlClashControls) == true {
-                            Button { showingFlClash = true } label: { Label("FlClash…", systemImage: "network") }
+        Group {
+            if vm.isLoaded {
+                NavigationView {
+                    VMDetailsView(vm: vm)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            if vm.state == .started, flClashServer?.capabilities?.contains(.hasFlClashControls) == true {
+                                Button { showingFlClash = true } label: { Label("FlClash…", systemImage: "network") }
+                            }
                         }
-                    }
-                    .sheet(isPresented: $showingFlClash) {
-                        if flClashServer != nil {
-                            UTMRemoteFlClash(server: { [weak vm] in
-                                guard let spice = vm?.wrapped as? UTMRemoteSpiceVirtualMachine,
-                                      spice.config.networks.contains(where: { $0.mode == .flClash }) else {
-                                    return nil
-                                }
-                                return spice.server
-                            }, id: vm.id, name: vm.config?.information.name ?? "FlClash") { showingFlClash = false }
-                        }
-                    }
-            }
-            .navigationViewStyle(.stack)
-        } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    if let remote = vm as? VMRemoteData, remote.backend == .apple {
-                        UTMRemoteAppleVMControlsView(vm: remote)
-                    } else {
-                        Text((vm as? VMRemoteData)?.unavailableReason ?? NSLocalizedString("Loading…", comment: "Remote library"))
-                            .foregroundStyle(.secondary)
-                    }
                 }
-                .padding()
-                .frame(maxWidth: 520, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .navigationViewStyle(.stack)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        if let remote = vm as? VMRemoteData, remote.backend == .apple {
+                            UTMRemoteAppleVMControlsView(vm: remote)
+                        } else {
+                            Text((vm as? VMRemoteData)?.unavailableReason ?? NSLocalizedString("Loading…", comment: "Remote library"))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding()
+                    .frame(maxWidth: 520, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .sheet(isPresented: $showingFlClash) {
+            if flClashServer != nil {
+                UTMRemoteFlClash(server: { [weak vm] in
+                    guard let spice = vm?.wrapped as? UTMRemoteSpiceVirtualMachine,
+                          spice.config.networks.contains(where: { $0.mode == .flClash }) else {
+                        return nil
+                    }
+                    return spice.server
+                }, id: vm.id, name: vm.config?.information.name ?? "FlClash") { showingFlClash = false }
             }
         }
     }

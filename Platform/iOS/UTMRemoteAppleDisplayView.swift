@@ -16,7 +16,9 @@
 
 import AVFoundation
 import Combine
+#if os(iOS)
 import CoreTelephony
+#endif
 import Network
 import SwiftUI
 import UIKit
@@ -485,7 +487,9 @@ private final class UTMRemoteDeviceStatus: ObservableObject {
     @Published private(set) var isCharging = false
 
     private let monitor = NWPathMonitor()
+    #if os(iOS)
     private let telephony = CTTelephonyNetworkInfo()
+    #endif
     private var cancellables: Set<AnyCancellable> = []
 
     init() {
@@ -566,6 +570,7 @@ private final class UTMRemoteDeviceStatus: ObservableObject {
 
     /// The generation of the mobile network carrying data.
     private var cellularGeneration: String? {
+        #if os(iOS)
         let technologies = telephony.serviceCurrentRadioAccessTechnology ?? [:]
         guard let technology = telephony.dataServiceIdentifier.flatMap({ technologies[$0] }) ?? technologies.values.first else {
             return nil
@@ -584,6 +589,9 @@ private final class UTMRemoteDeviceStatus: ObservableObject {
         default:
             return nil
         }
+        #else
+        return nil
+        #endif
     }
 }
 

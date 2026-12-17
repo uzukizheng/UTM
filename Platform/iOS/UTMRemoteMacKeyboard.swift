@@ -156,6 +156,7 @@ private enum MacKeyboardLayout {
 final class UTMRemoteMacKeyboardModel: ObservableObject {
     /// Modifiers a tap left down: the next key gets them, then they are let go.
     @Published private(set) var latched: Set<Int> = []
+    @Published fileprivate private(set) var resetCount = 0
     private var held: Set<Int> = []
     private var chorded: Set<Int> = []
     private let feedback = UIImpactFeedbackGenerator(style: .light)
@@ -216,6 +217,7 @@ final class UTMRemoteMacKeyboardModel: ObservableObject {
         held.removeAll()
         latched.removeAll()
         chorded.removeAll()
+        resetCount &+= 1
         for scanCode in down {
             send(scanCode, false)
         }
@@ -329,6 +331,9 @@ private struct KeyButton: View {
                     isPressed = false
                     model.release(key)
                 }
+            }
+            .onChange(of: model.resetCount) { _ in
+                isPressed = false
             }
     }
 

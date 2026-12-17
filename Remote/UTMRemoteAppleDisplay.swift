@@ -28,9 +28,9 @@ import UIKit
 
 /// The display of an Apple virtual machine streamed by UTM on a Mac.
 ///
-/// Frames are decoded in hardware by a sample buffer display layer, in frame order. Touches, clicks
-/// and keys go back to the Mac in the order they happen, one message at a time; pointer moves made
-/// while one is on its way are merged, so a slow link sends fewer moves instead of a backlog.
+/// Frames are decoded in hardware by a sample buffer display layer, in frame order. Continuous pointer
+/// moves and scrolls pipeline up to a small bounded window and coalesce excess steps once full, while
+/// clicks, keys and clipboard actions go back to the Mac in strict causal order.
 final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     typealias Frame = UTMRemoteMessageClient.DisplayFrame.Request
 
@@ -198,12 +198,12 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     @MainActor
     private static var preferredMaxDisplaySize: (width: Int, height: Int) {
-        #if os(macOS)
-        return (0, 0)
-        #else
+        #if os(iOS)
         let bounds = UIScreen.main.nativeBounds
         let maxSide = max(Int(bounds.width.rounded(.up)), Int(bounds.height.rounded(.up)))
         return maxSide > 0 ? (maxSide, maxSide) : (0, 0)
+        #else
+        return (0, 0)
         #endif
     }
 
@@ -299,7 +299,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 if answered {
                     traffic.didMeasureRoundTrip(DispatchTime.now().uptimeNanoseconds - start)
                     traffic.didSend(UTMRemoteTrafficMeter.framing + 8)
-                    traffic.didReceive(UTMRemoteTrafficMeter.framing + 64)
+                    traffic.didReceive(UTMRemoteTrafficMeter.framing + 64, isStreamTraffic: false)
                 } else {
                     // no answer: an old round trip would only mislead
                     traffic.didLoseRoundTrip()
@@ -523,10 +523,11 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         audioPlayer.stop()
         setCanShareClipboard(false)
         unregister()
-        let server = server
-        let id = id
-        Task {
-            try? await server.closeDisplay(id: id)
+        input.close()
+        if let waitClose = try? server.enqueueCloseDisplay(id: id) {
+            Task {
+                try? await waitClose()
+            }
         }
     }
 
@@ -543,11 +544,15 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         traffic.stop()
         audioPlayer.stop()
         unregister()
-        let server = server
-        let id = id
-        Task {
-            try? await UTMRemoteClient.withDeadline(2) {
-                try await server.closeDisplay(id: id)
+        input.close()
+        connectionLock.lock()
+        _input = UTMRemoteInputSender(id: id, server: _server, traffic: traffic)
+        connectionLock.unlock()
+        if let waitClose = try? server.enqueueCloseDisplay(id: id) {
+            Task {
+                try? await UTMRemoteClient.withDeadline(2) {
+                    try await waitClose()
+                }
             }
         }
     }
@@ -686,9 +691,11 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     @MainActor
     private func replaceConnection(with server: UTMRemoteClient.Remote) {
         connectionLock.lock()
+        let oldInput = _input
         _server = server
         _input = UTMRemoteInputSender(id: id, server: server, traffic: traffic)
         connectionLock.unlock()
+        oldInput.close()
         // a key held across the old connection no longer repeats; pressed again, it does
         stopKeyRepeat()
     }
@@ -707,6 +714,10 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// The stream opened again numbers its frames from 0: pictures carry on from its first keyframe.
     private func expectNewStream() {
         queue.async {
+            self.codec = ""
+            self.formatDescription = nil
+            self.pendingFrames.removeAll()
+            self.lateFrames = 0
             self.isStartingOver = true
             self.needsKeyframe = true
         }
@@ -812,7 +823,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     /// Frames may arrive out of order: they are shown by number.
     private func reorder(_ frame: Frame) {
-        if isStartingOver {
+        if isStartingOver || (frame.isKeyframe && frame.frameNumber == 0 && expectedFrame > 0) {
             // frames of the stream it replaced can still come: the new one starts at a keyframe
             guard frame.isKeyframe else {
                 return
@@ -820,6 +831,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             isStartingOver = false
             expectedFrame = frame.frameNumber
             pendingFrames.removeAll()
+            lateFrames = 0
         }
         guard frame.frameNumber &- expectedFrame < UInt32.max / 2 else {
             // late. Many in a row mean the stream started over: carry on from its next keyframe
@@ -1052,6 +1064,7 @@ final class UTMRemoteInputSender: @unchecked Sendable {
     private var buttonsBefore = 0
     private var isSending = false
     private var isSendingKeys = false
+    private var isClosed = false
     private var inFlightContinuous = 0
     private var drainWakeup: CheckedContinuation<Void, Never>?
     private var sequence: UInt32 = 0
@@ -1064,7 +1077,20 @@ final class UTMRemoteInputSender: @unchecked Sendable {
     }
 
     func send(_ event: Event) {
+        var failedPaste: ((String?) -> Void)?
+        var failedCopy: ((String?) -> Void)?
         lock.lock()
+        if isClosed {
+            lock.unlock()
+            if case .paste(_, _, let reply) = event {
+                failedPaste = reply
+            } else if case .copy(let reply) = event {
+                failedCopy = reply
+            }
+            failedPaste?(UTMRemoteClient.ClientError.connectionClosed.localizedDescription)
+            failedCopy?(UTMRemoteClient.ClientError.connectionClosed.localizedDescription)
+            return
+        }
         // a move replaces a move still waiting with the same buttons
         if case .pointer(_, let buttons) = event, case .pointer = queued.last, buttons == self.buttons, buttons == buttonsBefore {
             queued[queued.count - 1] = event
@@ -1094,6 +1120,27 @@ final class UTMRemoteInputSender: @unchecked Sendable {
         if isStarting {
             Task {
                 await drain()
+            }
+        }
+    }
+
+    func close() {
+        lock.lock()
+        isClosed = true
+        let dropped = queued
+        queued.removeAll()
+        isSendingKeys = false
+        let wakeup = drainWakeup
+        drainWakeup = nil
+        lock.unlock()
+        wakeup?.resume()
+        let reason = UTMRemoteClient.ClientError.connectionClosed.localizedDescription
+        for event in dropped {
+            switch event {
+            case .paste(_, _, let reply), .copy(let reply):
+                reply(reason)
+            default:
+                break
             }
         }
     }
@@ -1149,7 +1196,8 @@ final class UTMRemoteInputSender: @unchecked Sendable {
     private func waitForContinuousSlot() async {
         await withCheckedContinuation { continuation in
             lock.lock()
-            let stillBlocked = !queued.isEmpty
+            let stillBlocked = !isClosed
+                && !queued.isEmpty
                 && Self.isContinuous(queued[0])
                 && inFlightContinuous >= Self.maxInFlightContinuous
             if stillBlocked {
@@ -1315,11 +1363,13 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
         return Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) &- lastReceiveTime) / 1e9
     }
 
-    func didReceive(_ bytes: Int) {
+    func didReceive(_ bytes: Int, isStreamTraffic: Bool = true) {
         let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
         lock.lock()
         receivedBytes += bytes
-        lastReceiveTime = now
+        if isStreamTraffic {
+            lastReceiveTime = now
+        }
         lock.unlock()
     }
 

@@ -127,10 +127,14 @@ final class UTMRemoteAudioSession {
         stop()
     }
 
+    var isRunning: Bool {
+        stopCapture != nil
+    }
+
     /// What the sound has done so far, for the display's diagnostics.
     var diagnostics: [String: Any] {
         var info = captureDiagnostics?() ?? [:]
-        info["isRunning"] = stopCapture != nil
+        info["isRunning"] = isRunning
         info["messagesSent"] = Int(sequence)
         info["messagesDropped"] = messagesDropped
         info["unacknowledged"] = unacknowledged

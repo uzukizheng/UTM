@@ -1905,9 +1905,12 @@ class UTMRemoteData: UTMData {
                     }
                     if self.hasBeenInBackground {
                         self.hasBeenInBackground = false
-                        // the connection is checked even when no display is open
-                        self.isWakeCheckDue = true
-                        self.resumeAppleDisplay()
+                        if let display = self.appleDisplay, display.isOpen {
+                            self.resumeAppleDisplay()
+                        } else {
+                            // the connection is checked even when no display is open
+                            self.isWakeCheckDue = true
+                        }
                     } else {
                         // the app was only interrupted, as by Control Center
                         self.appleDisplay?.discardKeptPicture()
