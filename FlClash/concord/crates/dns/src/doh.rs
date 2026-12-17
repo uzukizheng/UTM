@@ -217,22 +217,32 @@ impl DohClient {
     ) -> io::Result<Message> {
         match sender {
             Sender::H2(sender) => {
-                let answer = async {
-                    let request = self.target.request(bytes, true)?;
-                    let response = (*sender)
-                        .clone()
-                        .send_request(request)
-                        .await
-                        .map_err(io::Error::other)?;
-                    self.read(response, query).await
+                struct EvictOnDrop<'a> {
+                    pool: &'a Mutex<SenderPool>,
+                    sender: Option<H2Sender>,
                 }
-                .await;
-                if answer.is_err() {
-                    lock(&self.pool)
-                        .h2
-                        .take_if(|current| Arc::ptr_eq(current, &sender));
+                impl Drop for EvictOnDrop<'_> {
+                    fn drop(&mut self) {
+                        if let Some(dead) = self.sender.take() {
+                            lock(self.pool)
+                                .h2
+                                .take_if(|current| Arc::ptr_eq(current, &dead));
+                        }
+                    }
                 }
-                answer
+                let mut evict = EvictOnDrop {
+                    pool: &self.pool,
+                    sender: Some(sender.clone()),
+                };
+                let request = self.target.request(bytes, true)?;
+                let response = (*sender)
+                    .clone()
+                    .send_request(request)
+                    .await
+                    .map_err(io::Error::other)?;
+                let answer = self.read(response, query).await?;
+                evict.sender = None;
+                Ok(answer)
             }
             Sender::H1(mut sender) => {
                 let response = sender

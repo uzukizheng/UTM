@@ -291,6 +291,24 @@ fn same_packet_exit(runtime: &Runtime, record: &concord_common::ConnRecord) -> b
     } else {
         return false;
     };
+    if record.direct && !meta.host.is_empty() {
+        let current_hosts = runtime.dns.hosts().search(&meta.host, false);
+        let matches_hosts = |hv: &concord_dns::HostValue| {
+            !hv.is_domain
+                && meta
+                    .dst_ip
+                    .is_some_and(|ip| hv.ips.contains(&concord_common::addr::unmap(ip)))
+        };
+        if meta.dns_mode == Some(concord_common::DnsMode::Hosts) {
+            if !matches!(current_hosts, (Some(ref hv), true) if matches_hosts(hv)) {
+                return false;
+            }
+        } else if let (Some(ref hv), true) = current_hosts
+            && !matches_hosts(hv)
+        {
+            return false;
+        }
+    }
     let mut flow = FlowState::new(FlowMeta {
         network: meta.network,
         inbound: meta.inbound.clone(),
@@ -308,7 +326,7 @@ fn same_packet_exit(runtime: &Runtime, record: &concord_common::ConnRecord) -> b
     // indeterminate decision cannot authorize keeping the previous socket.
     let mut check = pin!(route(&mut flow, runtime, &live, Touch::No));
     matches!(check.as_mut().poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Ok(next)) if next.exit_name() == *exit && next.leaf.info().kind.is_direct() == record.direct)
+        Poll::Ready(Ok(next)) if next.packet_signature() == *exit && next.leaf.info().kind.is_direct() == record.direct)
 }
 
 impl Inner {
@@ -426,8 +444,14 @@ impl Tunnel {
         if &*proxy == "REJECT" {
             return Some(proxy);
         }
-        let runtime = self.runtime()?;
-        runtime.outbounds.node(&proxy).is_some().then_some(proxy)
+        let Some(runtime) = self.runtime() else {
+            return Some(Arc::from("REJECT"));
+        };
+        if runtime.outbounds.node(&proxy).is_some() {
+            Some(proxy)
+        } else {
+            Some(Arc::from("REJECT"))
+        }
     }
 
     pub fn set_interceptor(&self, interceptor: Arc<dyn ConnInterceptor>) {

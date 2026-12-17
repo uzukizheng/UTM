@@ -509,7 +509,7 @@ impl Resolver {
     pub fn new(domains: Domains) -> Self {
         Self {
             domains,
-            slots: Arc::new(Semaphore::new(16)),
+            slots: Arc::new(Semaphore::new(32)),
             lookup: system_query,
         }
     }
@@ -544,11 +544,13 @@ impl HostDns for Resolver {
         let lookup = self.lookup;
         // Keep the permit until the blocking system call actually returns, even
         // when its caller has already reached Concord's DNS deadline.
-        let slot = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| io::Error::other("host DNS busy"))?;
+        let slot = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.slots.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "host DNS busy"))?
+        .map_err(|_| io::Error::other("host DNS closed"))?;
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             lookup(&name, class, kind)

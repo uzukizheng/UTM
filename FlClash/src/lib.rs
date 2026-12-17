@@ -64,28 +64,50 @@ fn remove_proxy_field(map: &mut concord_config::Map, key: &str) {
     map.retain(|k, _| !proxy_key_eq(k, key));
 }
 
-fn group_uses_providers(group: &concord_config::Map) -> bool {
-    field(group, "use")
-        .and_then(|v| v.as_array())
-        .is_some_and(|u| !u.is_empty())
-        || field(group, "include-all")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        || field(group, "include-all-proxies")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        || field(group, "include-all-providers")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
+fn lenient_bool(map: &concord_config::Map, key: &str) -> bool {
+    field(map, key)
+        .and_then(concord_config::lenient::to_bool)
+        .unwrap_or(false)
 }
 
-fn excludes_direct_type(group: &concord_config::Map) -> bool {
-    field(group, "exclude-type")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| {
-            s.split('|')
-                .any(|item| item.trim().eq_ignore_ascii_case("direct"))
-        })
+fn lenient_str(map: &concord_config::Map, key: &str) -> Option<String> {
+    field(map, key).and_then(concord_config::lenient::scalar_text)
+}
+
+fn proxy_str(map: &concord_config::Map, key: &str) -> Option<String> {
+    proxy_field(map, key).and_then(concord_config::lenient::scalar_text)
+}
+
+fn lenient_strings(map: &concord_config::Map, key: &str) -> Option<Vec<String>> {
+    match field(map, key)? {
+        serde_json::Value::Null => Some(Vec::new()),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                serde_json::Value::Null => Some(String::new()),
+                other => concord_config::lenient::scalar_text(other),
+            })
+            .collect(),
+        other => concord_config::lenient::scalar_text(other).map(|s| vec![s]),
+    }
+}
+
+fn group_uses_providers(group: &concord_config::Map) -> bool {
+    lenient_strings(group, "use").is_some_and(|u| u.iter().any(|s| !s.is_empty()))
+        || lenient_bool(group, "include-all")
+        || lenient_bool(group, "include-all-proxies")
+        || lenient_bool(group, "include-all-providers")
+}
+
+fn excludes_proxy_type(group: &concord_config::Map, target: &str) -> bool {
+    lenient_str(group, "exclude-type").is_some_and(|s| {
+        s.split('|')
+            .any(|item| item.trim().eq_ignore_ascii_case(target))
+    })
+}
+
+fn excludes_unsafe_auto_types(group: &concord_config::Map) -> bool {
+    excludes_proxy_type(group, "direct") && excludes_proxy_type(group, "rematch")
 }
 
 fn profile(bytes: &[u8]) -> Result<RawConfig, i32> {
@@ -110,8 +132,11 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
         return Err(INVALID_PROFILE);
     }
     // Concord otherwise selects DIRECT when no rule accepts a flow, including UDP
-    // sent to a proxy that only handles TCP.
+    // sent to a proxy that only handles TCP, or when a rematch sub-rule finishes.
     raw.rules.push("MATCH,REJECT");
+    for sub in raw.sub_rules.values_mut() {
+        sub.push("MATCH,REJECT".to_owned());
+    }
     let defaults = RawConfig::default();
     for key in [
         "port",
@@ -179,25 +204,25 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
             provider.insert("override".into(), serde_json::Value::Object(over));
         }
     }
+    let is_unsafe_auto_kind =
+        |kind: &str| kind.eq_ignore_ascii_case("direct") || kind.eq_ignore_ascii_case("rematch");
     let mut direct_nodes: std::collections::HashSet<String> = raw
         .proxies
         .iter()
         .filter_map(|p| {
-            let kind = proxy_field(p, "type")?.as_str()?;
-            kind.eq_ignore_ascii_case("direct")
-                .then(|| proxy_field(p, "name")?.as_str().map(str::to_owned))
+            let kind = proxy_str(p, "type")?;
+            is_unsafe_auto_kind(&kind)
+                .then(|| proxy_str(p, "name"))
                 .flatten()
         })
         .collect();
     for provider in raw.proxy_providers.values() {
         if let Some(items) = field(provider, "payload").and_then(|v| v.as_array()) {
             for p in items.iter().filter_map(|v| v.as_object()) {
-                if proxy_field(p, "type")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|k| k.eq_ignore_ascii_case("direct"))
-                    && let Some(name) = proxy_field(p, "name").and_then(|v| v.as_str())
+                if proxy_str(p, "type").is_some_and(|k| is_unsafe_auto_kind(&k))
+                    && let Some(name) = proxy_str(p, "name")
                 {
-                    direct_nodes.insert(name.to_owned());
+                    direct_nodes.insert(name);
                 }
             }
         }
@@ -210,11 +235,8 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
     for group in &mut raw.proxy_groups {
         let replace_fb = match field(group, "empty-fallback") {
             None | Some(serde_json::Value::Null) => true,
-            Some(serde_json::Value::String(s)) => {
-                let s = s.trim();
-                s.is_empty() || is_direct_target(s)
-            }
-            Some(_) => false,
+            Some(other) => concord_config::lenient::scalar_text(other)
+                .is_some_and(|s| s.trim().is_empty() || is_direct_target(s.trim())),
         };
         if replace_fb {
             remove_ci(group, "empty-fallback");
@@ -225,31 +247,26 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
     loop {
         let mut changed = false;
         for group in &raw.proxy_groups {
-            let Some(name) = field(group, "name").and_then(|v| v.as_str()) else {
+            let Some(name) = lenient_str(group, "name") else {
                 continue;
             };
-            if direct_selects.contains(name) {
+            if direct_selects.contains(&name) {
                 continue;
             }
-            let is_select = field(group, "type")
-                .and_then(|v| v.as_str())
+            let is_select = lenient_str(group, "type")
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("select"));
-            let is_hidden = field(group, "hidden")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let is_hidden = lenient_bool(group, "hidden");
             if !is_select || is_hidden {
                 continue;
             }
-            let listed_direct = field(group, "proxies")
-                .and_then(|v| v.as_array())
-                .is_some_and(|list| {
-                    list.iter().filter_map(|v| v.as_str()).any(|entry| {
-                        is_direct_target(entry) || direct_selects.contains(entry)
-                    })
-                });
-            let provider_direct = group_uses_providers(group) && !excludes_direct_type(group);
+            let listed_direct = lenient_strings(group, "proxies").is_some_and(|list| {
+                list.iter()
+                    .any(|entry| is_direct_target(entry) || direct_selects.contains(entry))
+            });
+            let provider_direct =
+                group_uses_providers(group) && !excludes_unsafe_auto_types(group);
             if listed_direct || provider_direct {
-                direct_selects.insert(name.to_owned());
+                direct_selects.insert(name);
                 changed = true;
             }
         }
@@ -258,36 +275,42 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
         }
     }
     for group in &mut raw.proxy_groups {
-        let is_hidden = field(group, "hidden")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let auto = field(group, "type")
-            .and_then(|v| v.as_str())
+        let is_hidden = lenient_bool(group, "hidden");
+        let auto = lenient_str(group, "type")
             .is_some_and(|kind| !kind.eq_ignore_ascii_case("select") || is_hidden);
         if !auto {
             continue;
         }
         let uses_providers = group_uses_providers(group);
-        for (key, value) in group.iter_mut() {
-            if key.eq_ignore_ascii_case("proxies")
-                && let Some(list) = value.as_array_mut()
-                && !list.is_empty()
+        if let Some(mut list) = lenient_strings(group, "proxies")
+            && !list.is_empty()
+        {
+            list.retain(|name| !is_direct_target(name) && !direct_selects.contains(name));
+            if list.is_empty() && !uses_providers {
+                list.push("REJECT".into());
+            }
+            let sanitized =
+                serde_json::Value::Array(list.into_iter().map(serde_json::Value::String).collect());
+            if let Some((_, slot)) = group
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case("proxies"))
             {
-                list.retain(|entry| {
-                    entry.as_str().is_none_or(|name| {
-                        !is_direct_target(name) && !direct_selects.contains(name)
-                    })
-                });
-                if list.is_empty() && !uses_providers {
-                    list.push(serde_json::Value::String("REJECT".into()));
-                }
+                *slot = sanitized;
+            } else {
+                group.insert("proxies".into(), sanitized);
             }
         }
-        if uses_providers && !excludes_direct_type(group) {
-            let excluded = match field(group, "exclude-type").and_then(|v| v.as_str()) {
-                Some(existing) if !existing.trim().is_empty() => format!("{existing}|direct"),
-                _ => "direct".to_owned(),
-            };
+        if uses_providers && !excludes_unsafe_auto_types(group) {
+            let mut excluded = lenient_str(group, "exclude-type").unwrap_or_default();
+            for kind in ["direct", "rematch"] {
+                if !excludes_proxy_type(group, kind) {
+                    if excluded.trim().is_empty() {
+                        excluded = kind.to_owned();
+                    } else {
+                        excluded = format!("{excluded}|{kind}");
+                    }
+                }
+            }
             remove_ci(group, "exclude-type");
             group.insert("exclude-type".into(), excluded.into());
         }
@@ -296,6 +319,7 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
     raw.mesh.clear();
     raw.mitm = defaults.mitm;
     raw.ntp = defaults.ntp;
+    raw.experimental = defaults.experimental;
     for key in [
         "listeners",
         "tunnels",
@@ -338,57 +362,47 @@ fn bootstrap_profile(
     for group in &mut boot.proxy_groups {
         remove_ci(group, "use");
         remove_ci(group, "include-all-providers");
-        let has_all = field(group, "include-all")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            || field(group, "include-all-proxies")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let empty = field(group, "proxies")
-            .and_then(|v| v.as_array())
-            .is_none_or(Vec::is_empty);
+        let has_all =
+            lenient_bool(group, "include-all") || lenient_bool(group, "include-all-proxies");
+        let empty = lenient_strings(group, "proxies")
+            .is_none_or(|list| list.iter().all(String::is_empty));
         if empty && !has_all {
             remove_ci(group, "proxies");
             group.insert("proxies".into(), serde_json::json!(["REJECT"]));
         }
     }
-    let static_proxies: std::collections::HashSet<&str> = boot
+    let static_proxies: std::collections::HashSet<String> = boot
         .proxies
         .iter()
-        .filter_map(|p| proxy_field(p, "name")?.as_str())
+        .filter_map(|p| proxy_str(p, "name"))
         .collect();
     let boot_selected: nodes::Picks = selected
         .iter()
         .filter(|(group_name, chosen)| {
-            let Some(group) = boot.proxy_groups.iter().find(|g| {
-                field(g, "name").and_then(|v| v.as_str()) == Some(group_name.as_str())
-            }) else {
+            let Some(group) = boot
+                .proxy_groups
+                .iter()
+                .find(|g| lenient_str(g, "name").as_deref() == Some(group_name.as_str()))
+            else {
                 return false;
             };
-            let in_list = field(group, "proxies")
-                .and_then(|v| v.as_array())
-                .is_some_and(|list| {
-                    list.iter()
-                        .filter_map(|v| v.as_str())
-                        .any(|entry| entry == chosen.as_str())
-                });
-            let has_all = field(group, "include-all")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                || field(group, "include-all-proxies")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+            let in_list = lenient_strings(group, "proxies")
+                .is_some_and(|list| list.iter().any(|entry| entry == chosen.as_str()));
+            let has_all =
+                lenient_bool(group, "include-all") || lenient_bool(group, "include-all-proxies");
             in_list
                 || (has_all
-                    && !excludes_direct_type(group)
+                    && !excludes_proxy_type(group, "direct")
+                    && !excludes_proxy_type(group, "rematch")
                     && static_proxies.contains(chosen.as_str()))
                 || (has_all
                     && static_proxies.contains(chosen.as_str())
                     && boot.proxies.iter().any(|p| {
-                        proxy_field(p, "name").and_then(|v| v.as_str()) == Some(chosen.as_str())
-                            && !proxy_field(p, "type")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|t| t.eq_ignore_ascii_case("direct"))
+                        proxy_str(p, "name").as_deref() == Some(chosen.as_str())
+                            && !proxy_str(p, "type").is_some_and(|t| {
+                                t.eq_ignore_ascii_case("direct")
+                                    || t.eq_ignore_ascii_case("rematch")
+                            })
                     }))
         })
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -461,7 +475,12 @@ impl Link {
             if !policy.packet.local_only
                 && let Some((boot, boot_selected)) = bootstrap_profile(&raw, &selected)
             {
-                let _ = install(&engine, boot, boot_selected).await;
+                let fallback = (!boot_selected.is_empty()).then(|| boot.clone());
+                if install(&engine, boot, boot_selected).await.is_err()
+                    && let Some(boot) = fallback
+                {
+                    let _ = install(&engine, boot, nodes::Picks::new()).await;
+                }
             }
             install(&engine, raw, selected).await?;
             engine.set_rule_stats_enabled(true);

@@ -80,10 +80,25 @@ final class UTMFlClashTests: XCTestCase {
         }
         var dump = route([0, 0, 0, 0], mask: [])
         dump += route([128, 0, 0, 0], mask: [128])
+        dump += route([0, 0, 0, 0], mask: [192]) // /2 split-default TUN route
         dump += route([192, 168, 127, 0], mask: [255, 255, 255])
         let occupied = try UTMFlClashSubnet.parseRoutes(dump)
         XCTAssertEqual(occupied, [0xc0a87f00...0xc0a87fff])
         XCTAssertThrowsError(try UTMFlClashSubnet.parseRoutes(dump.dropLast()))
+
+        // When enterprise VPN summary routes cover all RFC 1918 pools, fallback still avoids
+        // local NIC subnets and specific (/17../32) routes without blocking VM boot.
+        let interfaces: [UTMFlClashSubnet.Block] = [0xc0a87f00...0xc0a87fff]
+        let vpnSummaryRoutes: [UTMFlClashSubnet.Block] = [
+            0xc0a80000...0xc0a8ffff,
+            0xac100000...0xac1fffff,
+            0x0a000000...0x0affffff,
+            0xc0a88000...0xc0a880ff
+        ]
+        let fallback = try UTMFlClashSubnet.select(nil, interfaces: interfaces, routes: vpnSummaryRoutes)
+        XCTAssertEqual(fallback.cidr, "192.168.129.0/30")
+        XCTAssertThrowsError(try UTMFlClashSubnet.select("192.168.127.0/30", interfaces: interfaces, routes: vpnSummaryRoutes))
+        XCTAssertEqual(try UTMFlClashSubnet.select("172.22.8.4/30", interfaces: interfaces, routes: vpnSummaryRoutes).cidr, "172.22.8.4/30")
     }
 
     func testCustomFlClashSubnetRoundTripOnBothBackends() throws {

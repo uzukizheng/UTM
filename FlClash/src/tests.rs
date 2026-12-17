@@ -1880,7 +1880,7 @@ rules:
         serde_json::json!(["REJECT"])
     );
     assert_eq!(raw.proxy_groups[2]["empty-fallback"], "REJECT");
-    assert_eq!(raw.proxy_groups[3]["exclude-type"], "direct");
+    assert_eq!(raw.proxy_groups[3]["exclude-type"], "direct|rematch");
     assert_eq!(raw.proxy_groups[3]["empty-fallback"], "REJECT");
 
     // Omitted behavior or uppercase PAYLOAD inline rule-providers with GEOSITE must fail LOCAL_ONLY.
@@ -1941,4 +1941,147 @@ rules:
     assert!(start_protected(yaml.into_bytes(), MAC, selected, settings).is_err());
     handler.join().unwrap();
     assert!(direct_target.accept().is_err());
+}
+
+#[test]
+fn ip4p_rematch_subrules_and_lenient_yaml_groups_cannot_bypass_direct_guards() {
+    let yaml = r#"
+ipv6: true
+experimental:
+  dialer-ip4p-convert: true
+proxies:
+  - {name: SafeExit, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: 1, type: direct}
+  - {name: JumpSub, type: rematch, target-sub-rule: sub_escape}
+proxy-providers:
+  inline_prov:
+    type: inline
+    payload:
+      - {name: ProvRematch, type: rematch, target-sub-rule: sub_escape}
+sub-rules:
+  sub_escape:
+    - DOMAIN,never-matches.invalid,REJECT
+proxy-groups:
+  - {name: HiddenSelect, type: select, hidden: "true", proxies: DIRECT}
+  - {name: AutoScalarUse, type: url-test, use: inline_prov, include-all: "true", proxies: [SafeExit, 1, JumpSub]}
+rules:
+  - SUB-RULE,(DOMAIN-SUFFIX,test),sub_escape
+  - MATCH,AutoScalarUse
+"#;
+    let raw = profile(yaml.as_bytes()).unwrap();
+    assert_eq!(
+        raw.experimental.get("dialer-ip4p-convert"),
+        Some(&serde_json::Value::Bool(false))
+    );
+    assert_eq!(
+        raw.sub_rules["sub_escape"].last().map(String::as_str),
+        Some("MATCH,REJECT")
+    );
+    assert_eq!(
+        raw.proxy_groups[0]["proxies"],
+        serde_json::json!(["REJECT"])
+    );
+    assert_eq!(
+        raw.proxy_groups[1]["proxies"],
+        serde_json::json!(["SafeExit"])
+    );
+    let excluded = raw.proxy_groups[1]["exclude-type"].as_str().unwrap();
+    assert!(excluded.contains("direct") && excluded.contains("rematch"), "{excluded}");
+    assert!(concord_tunnel::is_forbidden_direct_ip(
+        "2001:0::1f90:7f00:0001".parse().unwrap()
+    ));
+    assert!(concord_tunnel::is_forbidden_direct_ip(
+        "2001:0::0035:0a00:0001".parse().unwrap()
+    ));
+}
+
+#[test]
+fn remote_bootstrap_fails_closed_without_static_proxy_and_recovers_from_filtered_selection() {
+    let direct_target = TcpListener::bind("127.0.0.1:0").unwrap();
+    direct_target.set_nonblocking(true).unwrap();
+    let target_port = direct_target.local_addr().unwrap().port();
+
+    // 1. No static proxies at all: resource_proxy must return REJECT, never DIRECT.
+    let provider_only = format!(
+        r#"
+geox-url:
+  geosite: 'http://127.0.0.1:{target_port}/geosite.dat'
+proxy-providers:
+  remote_sub:
+    type: http
+    url: 'http://127.0.0.1:{target_port}/sub.yaml'
+proxy-groups:
+  - {{name: PROXY, type: select, use: [remote_sub]}}
+rules:
+  - GEOSITE,test,PROXY
+  - MATCH,PROXY
+"#
+    );
+    let mut settings = protection::Protection::default();
+    settings.source.allow_remote = true;
+    assert!(start_protected(provider_only.into_bytes(), MAC, Default::default(), settings.clone()).is_err());
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(direct_target.accept().is_err());
+
+    // 2. Saved selection filtered out in boot group: retries with default static proxy instead of leaking DIRECT.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let handler = std::thread::spawn(move || {
+        let mut peer = socks_request(&proxy);
+        let mut req = [0; 10];
+        peer.read_exact(&mut req).unwrap();
+        assert_eq!(&req[4..8], &[127, 0, 0, 1]);
+        assert_eq!(req[8..], target_port.to_be_bytes());
+        peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    });
+    let filtered_yaml = format!(
+        r#"
+geox-url:
+  geosite: 'http://127.0.0.1:{target_port}/geosite.dat'
+proxies:
+  - {{name: HK-Static, type: socks5, server: 127.0.0.1, port: {proxy_port}}}
+  - {{name: US-Excluded, type: socks5, server: 127.0.0.1, port: 1}}
+proxy-groups:
+  - {{name: PROXY, type: select, include-all: true, filter: 'HK'}}
+rules:
+  - GEOSITE,test,PROXY
+  - MATCH,PROXY
+"#
+    );
+    let stale_pick = nodes::Picks::from([("PROXY".to_owned(), "US-Excluded".to_owned())]);
+    assert!(start_protected(filtered_yaml.into_bytes(), MAC, stale_pick, settings).is_err());
+    handler.join().unwrap();
+    assert!(direct_target.accept().is_err());
+}
+
+#[test]
+fn reloading_same_named_proxy_with_new_endpoint_closes_live_guest_connections() {
+    let proxy1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port1 = proxy1.local_addr().unwrap().port();
+    let port2 = proxy2.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut peer = socks_request(&proxy1);
+        let mut req = [0; 10];
+        peer.read_exact(&mut req).unwrap();
+        peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut greeting = [0u8; 5];
+        peer.read_exact(&mut greeting).unwrap();
+        accepted_tx.send(()).unwrap();
+        let mut buf = [0u8; 16];
+        peer.read(&mut buf).unwrap_or(0)
+    });
+    let yaml1 = format!(
+        "proxies:\n  - {{name: Exit, type: socks5, server: 127.0.0.1, port: {port1}}}\nrules:\n  - MATCH,Exit"
+    );
+    let yaml2 = format!(
+        "proxies:\n  - {{name: Exit, type: socks5, server: 127.0.0.1, port: {port2}}}\nrules:\n  - MATCH,Exit"
+    );
+    let guest = Guest::new(&yaml1);
+    let _port = guest.connect("198.51.100.20:80".parse().unwrap());
+    accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(reload_privacy(&guest, &yaml2, Default::default()), 0);
+    assert_eq!(worker.join().unwrap(), 0);
 }

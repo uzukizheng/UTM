@@ -118,7 +118,7 @@ fn exits(engine: &Engine, subnet: crate::Subnet) -> Picks {
         .map(|g| {
             let pick = g.now(&flow);
             let exit = out
-                .exit_identity(&out.preview(&pick, &flow, None))
+                .exit_signature(&out.preview(&pick, &flow, None))
                 .unwrap_or(pick);
             (g.name().to_string(), exit)
         })

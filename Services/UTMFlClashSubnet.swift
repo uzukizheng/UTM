@@ -61,9 +61,21 @@ struct UTMFlClashSubnet: Equatable, Sendable {
         throw UTMFlClashError.noFreeSubnet
     }
 
+    static func select(_ manual: String?, interfaces: [Block], routes: [Block]) throws -> Self {
+        do {
+            return try select(manual, avoiding: interfaces + routes)
+        } catch {
+            // If broad enterprise VPN summary routes (/8../16) cover every RFC 1918 pool,
+            // fall back to avoiding active local interfaces and narrower (/17../32) routes;
+            // the /30 link lives solely on an in-process UnixDatagram pair.
+            let specificRoutes = routes.filter { $0.upperBound - $0.lowerBound < 0xffff }
+            guard specificRoutes.count < routes.count else { throw error }
+            return try select(manual, avoiding: interfaces + specificRoutes)
+        }
+    }
+
     static func resolve(_ manual: String?) throws -> Self {
-        let occupied = try interfaceBlocks() + routeBlocks()
-        return try select(manual, avoiding: occupied)
+        try select(manual, interfaces: interfaceBlocks(), routes: routeBlocks())
     }
 
     private static func interfaceBlocks() throws -> [Block] {
@@ -140,8 +152,8 @@ struct UTMFlClashSubnet: Equatable, Sendable {
                     mask = address
                 }
             }
-            // A default route or two VPN /1 routes describe egress, not a local subnet.
-            guard let ip = destination, mask > 0x80000000 else { continue }
+            // A default route or split-default VPN catch-all routes (/1../7) describe egress, not a local subnet.
+            guard let ip = destination, mask >= 0xff000000 else { continue }
             result.append((ip & mask)...(ip | ~mask))
         }
         return result

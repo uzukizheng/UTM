@@ -389,6 +389,26 @@ impl Outbounds {
         })
     }
 
+    pub fn exit_signature(&self, resolved: &Resolved) -> Option<String> {
+        if let Resolved::Rematch(leaf) = resolved {
+            let info = leaf.info();
+            return Some(format!("{}\0{:?}\0{}", node_exit(info), info.kind, info.addr));
+        }
+        let Resolved::Route {
+            leaf, exit_group, ..
+        } = resolved
+        else {
+            return None;
+        };
+        Some(match exit_group {
+            Some(group) => load_balancer_exit(group),
+            None => {
+                let info = leaf.info();
+                format!("{}\0{:?}\0{}", node_exit(info), info.kind, info.addr)
+            }
+        })
+    }
+
     /// After the leaf, each hop already denotes a configured group, even if a provider now shadows it.
     fn chain_group(&self, name: &str) -> Option<&Arc<Group>> {
         match self.table.get(name)? {

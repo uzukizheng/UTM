@@ -189,6 +189,17 @@ impl Decision {
         }
     }
 
+    pub fn packet_signature(&self) -> String {
+        let exit = self.exit_name();
+        match &self.exit_group {
+            Some(_) => exit,
+            None => {
+                let info = self.leaf.info();
+                format!("{exit}\0{:?}\0{}", info.kind, info.addr)
+            }
+        }
+    }
+
     /// Mihomo's `Chains.String`: the outermost name with the exit in brackets.
     pub fn chain_text(&self) -> String {
         match (self.chain.first(), self.chain.last()) {
@@ -288,15 +299,28 @@ pub(crate) fn unwrap_transition_v4(v6: std::net::Ipv6Addr) -> Option<(std::net::
     None
 }
 
+pub(crate) fn unwrap_ip4p_v4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let [s0, s1, _, _, _, _, s6, s7] = v6.segments();
+    (s0 == 0x2001 && s1 == 0x0000)
+        .then(|| std::net::Ipv4Addr::from((u32::from(s6) << 16) | u32::from(s7)))
+}
+
 pub(crate) fn is_https_resolver_ip(policy: & crate::PacketPolicy, ip: std::net::IpAddr) -> bool {
     let canonical = ip.to_canonical();
     if policy.https_resolvers.contains(&canonical.to_string()) {
         return true;
     }
-    if let std::net::IpAddr::V6(v6) = canonical
-        && let Some((v4, _)) = unwrap_transition_v4(v6)
-    {
-        return policy.https_resolvers.contains(&v4.to_string());
+    if let std::net::IpAddr::V6(v6) = canonical {
+        if let Some((v4, _)) = unwrap_transition_v4(v6)
+            && policy.https_resolvers.contains(&v4.to_string())
+        {
+            return true;
+        }
+        if let Some(v4) = unwrap_ip4p_v4(v6)
+            && policy.https_resolvers.contains(&v4.to_string())
+        {
+            return true;
+        }
     }
     false
 }
@@ -322,11 +346,24 @@ pub(crate) fn is_forbidden_direct_ip_with(ip: std::net::IpAddr, allow_loopback: 
         let [o0, o1, _, _] = v4.octets();
         v4.is_private() || (o0 == 100 && (o1 & 0xc0) == 64)
     }
+    let own_addrs = concord_platform::interface_addrs();
+    let is_own_ip = |candidate: IpAddr| {
+        own_addrs
+            .iter()
+            .any(|own| own.to_canonical() == candidate)
+    };
     let canonical = match ip {
         IpAddr::V6(v6) => {
             let [s0, s1, s2, s3, s4, s5, _, _] = v6.segments();
             // RFC 8215 local-use NAT64 (64:ff9b:1::/48) and non-/96 RFC 6052 layouts.
             if s0 == 0x0064 && s1 == 0xff9b && [s2, s3, s4, s5] != [0; 4] {
+                return true;
+            }
+            if let Some(ip4p_v4) = unwrap_ip4p_v4(v6)
+                && (forbidden_v4(ip4p_v4, false)
+                    || private_or_cgnat_v4(ip4p_v4)
+                    || is_own_ip(IpAddr::V4(ip4p_v4)))
+            {
                 return true;
             }
             match unwrap_transition_v4(v6) {
@@ -360,9 +397,7 @@ pub(crate) fn is_forbidden_direct_ip_with(ip: std::net::IpAddr, allow_loopback: 
     if allow_loopback && canonical.is_loopback() {
         return false;
     }
-    concord_platform::interface_addrs()
-        .into_iter()
-        .any(|own| own.to_canonical() == canonical)
+    is_own_ip(canonical)
 }
 
 /// Evaluate the resolved outbound, including nested groups, aliases and Smart

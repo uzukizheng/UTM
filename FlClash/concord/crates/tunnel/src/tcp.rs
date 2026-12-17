@@ -446,7 +446,7 @@ pub(crate) fn new_record(
         0,
     );
     if crate::runtime::guest_packet(&flow.meta.inbound) {
-        record.packet_exit = Some(decision.exit_name());
+        record.packet_exit = Some(decision.packet_signature());
     }
     record.rule_index = decision.rule.as_ref().and_then(|rule| rule.index);
     record.timing = flow.timing.clone();
