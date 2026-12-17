@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-VM domain routing. macOS chooses the default resolver and interface for DIRECT.
 //! No configured or public resolver is tried after a host query.
-use crate::INVALID_PROFILE;
 use concord_config::{Cond, RawConfig, parse_rule};
 use concord_tunnel::HostDns;
 use hickory_proto::op::Message;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -23,8 +22,7 @@ pub struct Domains {
     // First-match order must also hold across overlapping exact and suffix rules.
     by_name: HashMap<String, (usize, Route)>,
     by_suffix: HashMap<String, (usize, Route)>,
-    suffixes: HashSet<String>,
-    exact: HashSet<String>,
+    pub match_proxy: Option<Arc<str>>,
 }
 
 fn normalized(value: &str) -> Option<String> {
@@ -47,56 +45,28 @@ fn normalized(value: &str) -> Option<String> {
 }
 
 impl Domains {
-    pub fn parse(text: &str) -> Result<Self, i32> {
-        let mut result = Self::default();
-        for item in text
-            .split(|c: char| c.is_whitespace() || c == ',' || c == '，')
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(exact) = item.strip_prefix('=') {
-                result
-                    .exact
-                    .insert(normalized(exact).ok_or(INVALID_PROFILE)?);
-            } else {
-                let suffix = item
-                    .strip_prefix("+.")
-                    .or_else(|| item.strip_prefix("*."))
-                    .unwrap_or(item);
-                let suffix = normalized(suffix).ok_or(INVALID_PROFILE)?;
-                if !suffix.contains('.') {
-                    return Err(INVALID_PROFILE);
-                }
-                result.suffixes.insert(suffix);
-            }
-        }
-        Ok(result)
-    }
-
-    pub fn same_exceptions(&self, other: &Self) -> bool {
-        self.exact == other.exact && self.suffixes == other.suffixes
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.suffixes.is_empty()
-            && self.exact.is_empty()
-            && self.by_name.is_empty()
-            && self.by_suffix.is_empty()
+        self.by_name.is_empty() && self.by_suffix.is_empty()
     }
 
     /// Compile only conditions that can be decided from the question alone.
     /// The host grants DIRECT to local rules. An untrusted rule still shadows
     /// those behind it, but cannot grant access to the Mac's DNS.
-    pub fn compile(&mut self, raw: &RawConfig, trusted: usize) -> HashSet<String> {
-        let declared = raw
-            .proxy_groups
-            .iter()
-            .chain(&raw.proxies)
-            .filter_map(|item| item.get("name")?.as_str())
-            .collect::<HashSet<_>>();
+    pub fn compile(
+        raw: &RawConfig,
+        trusted: usize,
+        declared: &HashSet<&str>,
+    ) -> (Self, HashSet<String>) {
+        let mut domains = Self::default();
         let mut exits = HashSet::new();
         for (index, line) in raw.rules.iter().enumerate() {
             let kind = line.split(',').next().unwrap_or_default().trim();
             if kind.eq_ignore_ascii_case("MATCH") {
+                if let Ok(rule) = parse_rule(line)
+                    && declared.contains(rule.target.as_str())
+                {
+                    domains.match_proxy = Some(Arc::from(rule.target));
+                }
                 break;
             }
             if !kind.eq_ignore_ascii_case("DOMAIN") && !kind.eq_ignore_ascii_case("DOMAIN-SUFFIX") {
@@ -107,8 +77,8 @@ impl Domains {
                 continue;
             }
             let (table, name) = match rule.cond {
-                Cond::Domain(name) => (&mut self.by_name, name),
-                Cond::DomainSuffix(name) => (&mut self.by_suffix, name),
+                Cond::Domain(name) => (&mut domains.by_name, name),
+                Cond::DomainSuffix(name) => (&mut domains.by_suffix, name),
                 _ => continue,
             };
             let Some(key) = normalized(&name) else {
@@ -122,7 +92,7 @@ impl Domains {
                 {
                     Route::Host
                 }
-                target if declared.contains(target) && target != "RULES" => {
+                target if declared.contains(target) => {
                     exits.insert(target.to_owned());
                     Route::Proxy(Arc::from(target))
                 }
@@ -130,16 +100,14 @@ impl Domains {
             };
             table.entry(key).or_insert((index, route));
         }
-        exits
+        (domains, exits)
     }
 
     fn route(&self, domain: &str) -> &Route {
         let name = domain.trim_end_matches('.').to_ascii_lowercase();
         let mut selected = self.by_name.get(&name);
-        let mut legacy = self.exact.contains(&name);
         let mut tail = name.as_str();
         loop {
-            legacy |= self.suffixes.contains(tail);
             if let Some(candidate) = self.by_suffix.get(tail)
                 && selected.is_none_or(|earlier| candidate.0 < earlier.0)
             {
@@ -150,54 +118,12 @@ impl Domains {
             };
             tail = rest;
         }
-        match selected {
-            Some((_, Route::Reject)) => &Route::Reject,
-            _ if legacy => &Route::Host,
-            Some((_, route)) => route,
-            None => &Route::Protected,
-        }
+        selected.map_or(&Route::Protected, |(_, route)| route)
     }
 
     fn matches(&self, domain: &str) -> bool {
         matches!(self.route(domain), Route::Host | Route::Reject)
     }
-
-    /// Suggestions only. A downloaded YAML file never writes the host whitelist.
-    pub fn suggestions(raw: &RawConfig) -> BTreeSet<String> {
-        raw.rules
-            .iter()
-            .filter_map(|line| {
-                let kind = line.split(',').next()?.trim();
-                if !kind.eq_ignore_ascii_case("DOMAIN")
-                    && !kind.eq_ignore_ascii_case("DOMAIN-SUFFIX")
-                {
-                    return None;
-                }
-                let rule = parse_rule(line).ok()?;
-                if rule.target != "DIRECT" || rule.src {
-                    return None;
-                }
-                match rule.cond {
-                    Cond::Domain(name) => Some(format!("={}", normalized(&name)?)),
-                    Cond::DomainSuffix(name) => normalized(&name).filter(|s| s.contains('.')),
-                    _ => None,
-                }
-            })
-            .collect()
-    }
-}
-
-/// # Safety
-/// The host lends a NUL-terminated whitelist string until this call returns.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn utm_flclash_valid_host_domains(domains: *const std::ffi::c_char) -> bool {
-    if domains.is_null() {
-        return false;
-    }
-    // SAFETY: the host retains the UTF-8 string for this call.
-    let text = unsafe { std::ffi::CStr::from_ptr(domains) };
-    text.to_str()
-        .is_ok_and(|value| Domains::parse(value).is_ok())
 }
 
 type Lookup = fn(&str, u16, u16) -> io::Result<Message>;
@@ -337,7 +263,9 @@ mod tests {
 
     #[test]
     fn boundaries_and_exact_names_are_explicit() {
-        let list = Domains::parse("Corp.Test.\n=service.other.test, +.dev.test").unwrap();
+        let yaml = b"rules:\n  - DOMAIN-SUFFIX,corp.test,DIRECT\n  - DOMAIN,service.other.test,DIRECT\n  - DOMAIN-SUFFIX,dev.test,DIRECT\n  - MATCH,DIRECT";
+        let (list, _) =
+            Domains::compile(&crate::profile(yaml).unwrap(), usize::MAX, &HashSet::new());
         for name in [
             "corp.test",
             "git.corp.test",
@@ -358,39 +286,17 @@ mod tests {
         ] {
             assert!(!list.matches(name), "{name}");
         }
-        for value in [
-            "*",
-            "+.com",
-            "*.",
-            "a..example",
-            "http://server.test",
-            "192.0.2.1",
-            "name.test:53",
-            "bad#DIRECT",
-        ] {
-            assert!(Domains::parse(value).is_err(), "{value}");
-        }
     }
 
     #[test]
     fn untrusted_rules_do_not_grant_system_dns() {
         let input = b"rules:\n  - DOMAIN-SUFFIX,corp.test,DIRECT\n  - DOMAIN,app.other.test,DIRECT\n  - DOMAIN-SUFFIX,external.test,REJECT\n  - IP-CIDR,10.0.0.0/8,DIRECT\n  - DOMAIN-KEYWORD,corp,DIRECT\n  - MATCH,DIRECT";
-        let (raw, policy) = crate::protection::Protection::default()
+        let (_, policy) = crate::protection::Protection::default()
             .prepare(input)
             .unwrap();
-        assert_eq!(
-            Domains::suggestions(&raw).into_iter().collect::<Vec<_>>(),
-            ["=app.other.test", "corp.test"]
-        );
         assert!(!policy.domains.matches("corp.test"));
         assert!(!policy.domains.matches("app.other.test"));
         assert_eq!(policy.domains.route("external.test"), &Route::Reject);
-        assert!(
-            crate::protection::Protection::parse(
-                br#"{"dns":true,"webRTC":true,"proxy":"","hostDomains":"*" }"#
-            )
-            .is_err()
-        );
     }
 
     #[test]
@@ -476,7 +382,7 @@ mod tests {
         proxy.set_nonblocking(true).unwrap();
         upstream.set_nonblocking(true).unwrap();
         let profile = format!(
-            "proxies:\n  - {{name: PROXY, type: socks5, server: 127.0.0.1, port: {}}}\nhosts:\n  app.corp.test: 192.0.2.1\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [tcp://127.0.0.1:{1}]\n  nameserver-policy:\n    '+.corp.test': tcp://127.0.0.1:{1}\n  fallback: [tcp://127.0.0.1:{1}]\nrules:\n  - MATCH,DIRECT",
+            "proxies:\n  - {{name: PROXY, type: socks5, server: 127.0.0.1, port: {}}}\nhosts:\n  app.corp.test: 192.0.2.1\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [tcp://127.0.0.1:{1}]\n  nameserver-policy:\n    '+.corp.test': tcp://127.0.0.1:{1}\n  fallback: [tcp://127.0.0.1:{1}]\nrules:\n  - DOMAIN-SUFFIX,corp.test,DIRECT\n  - MATCH,PROXY",
             proxy.local_addr().unwrap().port(),
             upstream.local_addr().unwrap().port()
         );
@@ -490,7 +396,10 @@ mod tests {
             });
             let home = tempfile::tempdir().unwrap();
             let settings = crate::protection::Protection {
-                domains: Domains::parse("corp.test").unwrap(),
+                source: crate::sources::Source {
+                    trusted_rules: usize::MAX,
+                    ..Default::default()
+                },
                 dns: enabled,
                 ..Default::default()
             };

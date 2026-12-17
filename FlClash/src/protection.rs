@@ -19,7 +19,6 @@ pub struct Protection {
     pub webrtc: bool,
     pub proxy: String,
     pub source: crate::sources::Source,
-    pub domains: Domains,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,9 +39,8 @@ impl Policy {
     pub fn requires_restart(&self, previous: &Self) -> bool {
         self.packet.local_only != previous.packet.local_only
             || self.packet.guard_webrtc != previous.packet.guard_webrtc
-            || self.packet.dns_proxy.is_some() != previous.packet.dns_proxy.is_some()
+            || self.packet.guard_dns != previous.packet.guard_dns
             || self.packet.https_resolvers != previous.packet.https_resolvers
-            || !self.domains.same_exceptions(&previous.domains)
     }
 }
 
@@ -53,7 +51,6 @@ impl Default for Protection {
             webrtc: true,
             proxy: String::new(),
             source: Default::default(),
-            domains: Domains::default(),
         }
     }
 }
@@ -73,34 +70,20 @@ impl Protection {
         if !self.source.allow_remote {
             raw.general.insert("geo-auto-update".into(), false.into());
         }
-        let mut policy = self.policy(&raw)?;
-        let mut domains = self.domains.clone();
-        if self.dns {
-            policy.dns_routes = Arc::new(domains.compile(&raw, self.source.trusted_rules));
-            // A proxy that accepts hostnames can resolve its own TCP targets.
-            // Preserve an explicit DNS section, including real-IP mode.
-            if !has_dns && policy.dns_proxy.as_deref() != Some("REJECT") {
-                raw.dns.insert("enhanced-mode".into(), "fake-ip".into());
-            }
+        let policy = self.policy(&raw)?;
+        // Preserve the configured resolver mode, including real-IP mode.
+        if self.dns && !has_dns && policy.packet.dns_proxy.as_deref() != Some("REJECT") {
+            raw.dns.insert("enhanced-mode".into(), "fake-ip".into());
         }
-        enforce(&mut raw, &policy)?;
-        Ok((
-            raw,
-            Policy {
-                packet: policy,
-                domains,
-            },
-        ))
+        enforce(&mut raw, &policy.packet)?;
+        Ok((raw, policy))
     }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, i32> {
         let settings: Value = serde_json::from_slice(bytes).map_err(|_| INVALID_PROFILE)?;
         Ok(Self {
             // Source trust comes only from the host call, never a document.
             source: Default::default(),
-            domains: match settings.get("hostDomains") {
-                Some(value) => Domains::parse(value.as_str().ok_or(INVALID_PROFILE)?)?,
-                None => Domains::default(),
-            },
             dns: settings["dns"].as_bool().ok_or(INVALID_PROFILE)?,
             webrtc: settings["webRTC"].as_bool().ok_or(INVALID_PROFILE)?,
             proxy: settings["proxy"]
@@ -110,11 +93,15 @@ impl Protection {
         })
     }
 
-    pub fn policy(&self, raw: &RawConfig) -> Result<PacketPolicy, i32> {
-        let proxy = if self.dns {
-            let declared = |name: &str| {
+    fn policy(&self, raw: &RawConfig) -> Result<Policy, i32> {
+        let mut names = raw
+            .proxy_groups
+            .iter()
+            .chain(&raw.proxies)
+            .filter_map(|item| item.get("name")?.as_str())
+            .filter(|name| {
                 !matches!(
-                    name,
+                    *name,
                     "" | "DIRECT"
                         | "REJECT"
                         | "REJECT-DROP"
@@ -122,52 +109,45 @@ impl Protection {
                         | "COMPATIBLE"
                         | "GLOBAL"
                         | "DNS"
-                ) && raw
-                    .proxy_groups
-                    .iter()
-                    .chain(&raw.proxies)
-                    .any(|item| item.get("name").and_then(Value::as_str) == Some(name))
-            };
-            let target = if !self.proxy.is_empty() {
-                if !declared(&self.proxy) {
+                        | "RULES"
+                )
+            });
+        let first = names.next();
+        let declared: HashSet<_> = first.into_iter().chain(names).collect();
+        let (domains, exits) = Domains::compile(raw, self.source.trusted_rules, &declared);
+        // A YAML proxy route is binding even when the user disables the
+        // separate port guard. Select a default once, never on a dial failure.
+        let proxy = if let Some(name) = &domains.match_proxy {
+            Some(name.clone())
+        } else if self.dns || !exits.is_empty() {
+            let name = if self.dns && !self.proxy.is_empty() {
+                if !declared.contains(self.proxy.as_str()) {
                     return Err(INVALID_PROFILE);
                 }
                 self.proxy.as_str()
+            } else if declared.contains("PROXY") {
+                "PROXY"
             } else {
-                raw.rules
-                    .iter()
-                    .filter_map(|line| {
-                        let mut fields = line.split(',').map(str::trim);
-                        if !fields.next()?.eq_ignore_ascii_case("MATCH") {
-                            return None;
-                        }
-                        fields.next().filter(|name| declared(name))
-                    })
-                    .next()
-                    .or_else(|| declared("PROXY").then_some("PROXY"))
-                    .or_else(|| {
-                        raw.proxy_groups
-                            .iter()
-                            .chain(&raw.proxies)
-                            .filter_map(|item| item.get("name")?.as_str())
-                            .find(|name| declared(name))
-                    })
-                    .unwrap_or("REJECT")
+                first.unwrap_or("REJECT")
             };
-            Some(Arc::from(target))
+            Some(Arc::from(name))
         } else {
             None
         };
-        Ok(PacketPolicy {
-            local_only: !self.source.allow_remote,
-            https_resolvers: Arc::new(if self.dns {
-                https_resolvers(raw)
-            } else {
-                HashSet::new()
-            }),
-            dns_proxy: proxy,
-            dns_routes: Default::default(),
-            guard_webrtc: self.webrtc,
+        Ok(Policy {
+            domains,
+            packet: PacketPolicy {
+                local_only: !self.source.allow_remote,
+                guard_dns: self.dns,
+                guard_webrtc: self.webrtc,
+                https_resolvers: Arc::new(if self.dns {
+                    https_resolvers(raw)
+                } else {
+                    HashSet::new()
+                }),
+                dns_proxy: proxy,
+                dns_routes: Arc::new(exits),
+            },
         })
     }
 }

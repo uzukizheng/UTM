@@ -1251,6 +1251,64 @@ fn domain_rules_choose_the_dns_proxy_and_yaml_chooses_the_resolver() {
 }
 
 #[test]
+fn failed_dns_proxy_never_uses_an_old_host_exception_or_a_direct_upstream() {
+    for guard in [true, false] {
+        for explicit in [true, false] {
+            let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+            let other = TcpListener::bind("127.0.0.1:0").unwrap();
+            let direct = TcpListener::bind("127.0.0.1:0").unwrap();
+            other.set_nonblocking(true).unwrap();
+            direct.set_nonblocking(true).unwrap();
+            let target = direct.local_addr().unwrap().port();
+            let rules = if explicit {
+                "DOMAIN,localhost,Exit\n  - MATCH,Other"
+            } else {
+                "MATCH,Exit"
+            };
+            let yaml = format!(
+                "proxies:\n  - {{name: Exit, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: Other, type: socks5, server: 127.0.0.1, port: {}}}\ndns:\n  enable: true\n  use-hosts: false\n  nameserver: ['tcp://127.0.0.1:{target}#DIRECT']\n  append-system: true\n  fallback: ['tcp://127.0.0.1:{target}#DIRECT']\nrules:\n  - {rules}",
+                proxy.local_addr().unwrap().port(),
+                other.local_addr().unwrap().port(),
+            );
+            let mut privacy = protection::Protection::parse(
+                br#"{"dns":true,"webRTC":true,"proxy":"Other","hostDomains":"=localhost"}"#,
+            )
+            .unwrap();
+            privacy.dns = guard;
+            privacy.source.trusted_rules = usize::MAX;
+            let guest = Guest::with_policy(&yaml, privacy);
+            guest.udp((ROUTER, 53).into(), b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09localhost\x00\x00\x01\x00\x01");
+            let mut peer = socks_request(&proxy);
+            let mut request = [0; 10];
+            peer.read_exact(&mut request).unwrap();
+            assert_eq!(&request[4..8], &[127, 0, 0, 1]);
+            assert_eq!(request[8..], target.to_be_bytes());
+            drop(proxy);
+            peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            drop(peer);
+            let packet = guest.receive();
+            let answer = parse_udp(&parse_ip(&packet[14..]).unwrap()).unwrap();
+            assert_ne!(answer.payload[3] & 15, 0);
+            assert_eq!(&answer.payload[6..8], &[0, 0]);
+            assert!(direct.accept().is_err());
+            assert!(other.accept().is_err());
+        }
+    }
+}
+
+#[test]
+fn rejected_domain_precedes_fake_ip_and_static_hosts() {
+    let guest = Guest::new(
+        "hosts:\n  vm.test: 192.0.2.40\ndns:\n  enable: true\n  enhanced-mode: fake-ip\nrules:\n  - DOMAIN,vm.test,REJECT\n  - MATCH,DIRECT",
+    );
+    guest.udp((ROUTER, 53).into(), PRIVACY_QUERY);
+    let packet = guest.receive();
+    let dns = parse_udp(&parse_ip(&packet[14..]).unwrap()).unwrap();
+    assert_eq!(dns.payload[3] & 15, 5);
+    assert_eq!(&dns.payload[6..8], &[0, 0]);
+}
+
+#[test]
 fn guarded_dns_uses_socks_even_when_policy_and_rules_request_direct() {
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let canary = TcpListener::bind("127.0.0.1:0").unwrap();

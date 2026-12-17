@@ -23,7 +23,6 @@ int32_t utm_flclash_check_local(const uint8_t *profile, size_t size);
 // the fd and the session and must release them separately.
 int32_t utm_flclash_start(const uint8_t *profile, size_t size, const uint8_t *mac, uint32_t network, const char *selections, const char *privacy, UTMFlClashSource source, UTMFlClashSession **session);
 void utm_flclash_stop(UTMFlClashSession *session);
-bool utm_flclash_valid_host_domains(const char *domains);
 
 // A null result indicates failure. The caller releases each JSON result with utm_flclash_free.
 char *utm_flclash_preview(const uint8_t *profile, size_t size);

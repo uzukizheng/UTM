@@ -207,11 +207,7 @@ UTM FlClash</a>
 </thead>
 <tbody><tr>
 <td>首条命中的域名规则为 REJECT 或 REJECT-DROP</td>
-<td>拒绝查询，优先于手动白名单</td>
-</tr>
-<tr>
-<td>命中手动 DNS 白名单</td>
-<td>使用 Mac 默认解析器。只决定 DNS，业务连接仍按规则执行</td>
+<td>直接拒绝查询，优先于静态 hosts 和 Fake IP</td>
 </tr>
 <tr>
 <td>首条命中的域名规则为获信任的 DIRECT</td>
@@ -222,20 +218,24 @@ UTM FlClash</a>
 <td>需要上游查询时由该组或节点承载</td>
 </tr>
 <tr>
+<td>未命中域名规则，首条 MATCH 指向已声明的代理</td>
+<td>跟随 MATCH 指定的代理组或节点</td>
+</tr>
+<tr>
 <td>其余情况</td>
-<td>有外部查询需求时走受保护的默认 DNS 出口</td>
+<td>开启保护时，外部查询走受保护的默认 DNS 出口</td>
 </tr>
 </tbody></table></div>
-<p>本地 DOMAIN 可指定单个名字，DOMAIN-SUFFIX 要有至少两个标签才自动授权宿主解析。手动名单中 <code>corp.test</code> 表示本域及其子域，<code>=app.corp.test</code> 只匹配该主机。手动例外不会随 YAML 规则删除。需要 DNS 随规则切换时，请避免为同一域名保留手动例外。</p>
+<p>本地 <code>DOMAIN,git.corp.test,DIRECT</code> 只匹配该主机。<code>DOMAIN-SUFFIX,corp.test,DIRECT</code> 匹配该域及子域，后缀要有至少两个标签才授权宿主解析。核心只按当前生效的规则决定这些域名的 DNS 出口。旧版本保存的独立域名例外会被忽略，恢复备份时也不会自动生成 DIRECT 规则。</p>
 <p>允许远程来源时，订阅的 DIRECT 可以决定业务流量直连，但不能单独授权 Mac DNS。MATCH,DIRECT、IP、端口、关键字、规则集以及代理组当前选到 DIRECT 也不会自动授权。完整连接规则仍然可以使用这些条件，因此 DNS 和业务出口可能不同。</p>
 <p><strong>再决定怎样回答。</strong></p>
 <ol>
 <li>Mac 路径调用系统默认解析器，优先于 YAML hosts、Fake IP 和 nameserver-policy。超时、失败或域名不存在时，核心不改问公共 DNS 或代理。接口与解析服务器由 macOS 选择，不固定绑定 iOA，也不验证 VPN 是否在线。系统自身选择了哪台 DNS 需要另行核实。</li>
 <li>其他域名可以由静态 hosts、缓存或 Fake IP 在核心本地应答。保护开启、存在代理且完全没有 dns 段时，默认采用 Fake IP。客机拿到合成地址后，核心可将它恢复成域名，支持域名传递的 TCP 代理可以远端解析。拿到合成地址不保证节点可用。显式提供 dns 段时保留配置的解析模式。</li>
 <li>需要真正查询上游时，nameserver-policy 可按域名选服务器，常规查询用 nameserver。默认上游为经代理的 <code>https://1.1.1.1/dns-query</code>，适用于未指定常规上游或 YAML 关闭 DNS 的情况。自定义普通 TCP/UDP DNS 不会自动转换为加密 DNS。代理上游失败不会触发直连 Cloudflare，未配置通用的逐节点 DNS 探测或自动二次重试链。</li>
-<li>没有域名专属出口时先看 VM 手选的默认 DNS 出口。自动选择按 MATCH 所指的已声明代理、名为 PROXY 的组或节点、首个声明的可用组或节点的顺序确定。这里是配置选择顺序，运行中不会凭此顺序轮流切换。代理组自身的自动选择逻辑仍有效。</li>
+<li>没有域名或 MATCH 规则指定代理时，开启保护的 VM 可选择默认 DNS 出口。自动模式优先找名为 PROXY 的组或节点，然后取首个声明的代理组或节点。此顺序只用于加载配置。出口不可用时查询失败，核心不会换成其他默认出口。代理组自身仍可按 YAML 在有效节点间选择。</li>
 <li>受保护上游移除 #DIRECT、网卡指定和附加参数，拒绝 system、DHCP，禁用额外 fallback 和直连解析器。不同出口使用独立连接池。没有代理、最终落到 DIRECT 或节点不可用时，受保护的外部查询失败。节点自身请配置为 IP 或静态 hosts，防止解析节点时绕回系统 DNS。</li>
-<li>关闭 DNS 防泄漏后仍接管 53 和手动例外。自动域名 DNS 分流和强制代理保护停用，其他解析由 YAML 决定，有可能交给 Mac DNS。</li>
+<li>关闭 DNS 防泄漏会解除对客机直连专用端口及已知 DoH 服务的额外拦截。域名分流仍生效，代理查询仍禁止直连回退。如果没有任何域名代理规则且 MATCH 未指定代理，关闭保护后普通上游按 YAML 处理，可能使用 Mac DNS。</li>
 </ol>
 </section>
 <section id="transport">
@@ -321,7 +321,7 @@ UTM FlClash</a>
 <td>继续使用原来有效的设置，不因这次操作断开</td>
 </tr>
 <tr>
-<td>切换来源限制或保护开关、变更手动 DNS 白名单、受保护的 HTTPS 解析器集合改变</td>
+<td>切换来源限制或保护开关，或受保护的 HTTPS 解析器集合改变</td>
 <td>验证成功后重建此 VM 网络会话，现有连接可能全部中断</td>
 </tr>
 </tbody></table></div>
@@ -347,7 +347,7 @@ UTM FlClash</a>
 <li>如果无法启动，先核对是否选中了旧订阅或引用外部数据库的 YAML，检查网卡数量和手动选择的节点是否还存在。</li>
 <li>在「监控 → DNS」核对查询名、返回地址和上游。看到 Fake IP 只能证明核心已应答。</li>
 <li>进入「监控 → 工具」检查 TCP 路由，再到「连接」确认实际协议和代理链。不要用 ping 代替代理测速。</li>
-<li>若内网域名能解析但应用超时，先区分 TCP 和 UDP，再检查系统 VPN、内网路由及防泄漏开关。若修改规则后 DNS 仍走 Mac，核对手动白名单是否保留了该域名。</li>
+<li>若内网域名能解析但应用超时，先区分 TCP 和 UDP，再检查系统 VPN、内网路由及防泄漏开关。若修改规则后 DNS 仍走 Mac，请核对 VM 覆写和源文件中实际最先命中的域名规则，以及客机自己的 DNS 缓存。</li>
 </ol>
 </section>
 <section id="code">

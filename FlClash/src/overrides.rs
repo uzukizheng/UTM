@@ -164,11 +164,13 @@ fn apply(text: &str, edits: &Value) -> Option<Value> {
     // under the VM policy, and the live engine checks again before setup.
     settings.source.allow_remote = true;
     let (candidate, policy) = settings.prepare(yaml.as_bytes()).ok()?;
-    let direct_domains = crate::host_dns::Domains::suggestions(&candidate);
     concord_config::load_raw(candidate, &Default::default()).ok()?;
-    Some(
-        json!({"text":yaml,"targets":targets,"dnsTarget":policy.packet.dns_proxy.as_deref(),"directDomains":direct_domains}),
-    )
+    Some(json!({
+        "text": yaml,
+        "targets": targets,
+        "dnsTarget": policy.packet.dns_proxy.as_deref(),
+        "dnsFollowsMatch": policy.domains.match_proxy.is_some()
+    }))
 }
 
 /// # Safety

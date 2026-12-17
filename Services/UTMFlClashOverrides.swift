@@ -6,30 +6,6 @@ struct UTMFlClashProtection: Codable, Equatable, Sendable {
     var dns = true
     var webRTC = true
     var proxy = ""
-    // Optional so pre-whitelist profiles and encrypted backups still decode.
-    private var hostDomains: String?
-
-    var hostDomainList: String {
-        get { hostDomains ?? "" }
-        set { hostDomains = newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : newValue }
-    }
-
-    var validHostDomains: Bool {
-        !hostDomainList.contains("\0") && utm_flclash_valid_host_domains(hostDomainList)
-    }
-
-    var hostDomainEntries: [String] {
-        hostDomainList.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "，" }).map(String.init)
-    }
-
-    mutating func addHostDomains(_ candidates: [String]) {
-        var entries = hostDomainEntries
-        var seen = Set(entries.map { $0.lowercased() })
-        for candidate in candidates where seen.insert(candidate.lowercased()).inserted {
-            entries.append(candidate)
-        }
-        hostDomainList = entries.joined(separator: "\n")
-    }
 
     func encoded() throws -> String {
         String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
@@ -63,7 +39,7 @@ struct UTMFlClashOverrides: Codable, Equatable, Sendable {
         let text: String
         let targets: [String]
         let dnsTarget: String?
-        let directDomains: [String]
+        let dnsFollowsMatch: Bool
     }
 
     static func file(_ id: UUID) -> URL {

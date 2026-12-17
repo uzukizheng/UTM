@@ -18,9 +18,8 @@ struct VMFlClashOverridesView: View {
     @State private var confirm = false
     @State private var ruleEditor: RuleEdit?
     @State private var showBuilder = false
-    @State private var showHostDNS = false
-    @State private var directDomains: [String] = []
     @State private var targets: [String] = []
+    @State private var matchedDNSProxy: String?
 
     private enum Section { case rules, nodes, groups, privacy, dns, options, script, preview }
     private struct RuleEdit: Identifiable {
@@ -93,9 +92,6 @@ struct VMFlClashOverridesView: View {
                 if let index = rule.index { edits.rules[index] = text } else { edits.rules.append(text) }
             }
         }
-        .sheet(isPresented: $showHostDNS) {
-            VMFlClashHostDNSView(privacy: $edits.privacy, suggestions: directDomains)
-        }
         .sheet(isPresented: $showBuilder) {
             VMFlClashProxyEditor(group: tab == .groups, targets: targets) { line in
                 if tab == .groups {
@@ -115,7 +111,7 @@ struct VMFlClashOverridesView: View {
         }
         .onChange(of: edits) { _ in preview = nil; message = nil }
         .onChange(of: tab) { page in
-            if page == .preview { Task { await check() } }
+            if page == .preview || (page == .privacy && preview == nil) { Task { await check() } }
         }
     }
 
@@ -182,23 +178,16 @@ struct VMFlClashOverridesView: View {
     private var privacyPane: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Button("Intranet DNS Whitelist…") {
-                        Task {
-                            if preview == nil { await check() }
-                            showHostDNS = true
-                        }
-                    }
-                    Text("\(edits.privacy.hostDomainEntries.count) entries").foregroundColor(.secondary)
-                }
-                Text("Optional exceptions use Mac DNS even for subscriptions. If Mac DNS fails, the query fails.")
-                    .foregroundColor(.secondary)
-                Divider()
                 Toggle("DNS leak protection", isOn: $edits.privacy.dns)
                     .toggleStyle(.switch).font(.headline)
-                Text("Local DOMAIN and DOMAIN-SUFFIX rules with DIRECT use Mac DNS. Proxy rules send DNS through their group. Subscription rules cannot enable Mac DNS.")
-                    .font(.caption).foregroundColor(.secondary)
-                if edits.privacy.dns {
+                Text("DNS follows YAML domain rules. Local DIRECT domains use Mac DNS. REJECT blocks the query. A failed proxy never falls back to a direct connection.")
+                    .foregroundColor(.secondary)
+                if let target = matchedDNSProxy {
+                    HStack {
+                        Text("DNS via MATCH").fontWeight(.medium)
+                        Text(verbatim: target).lineLimit(1)
+                    }
+                } else if edits.privacy.dns {
                     HStack {
                         Picker("Default DNS proxy", selection: $edits.privacy.proxy) {
                             Text("Automatic").tag("")
@@ -212,11 +201,12 @@ struct VMFlClashOverridesView: View {
                         }
                     }
                     if preview?.dnsTarget == "REJECT" {
-                        Text("No proxy found. Other upstream queries will be refused.").foregroundColor(.orange)
-                    } else {
-                        Text("Use a proxy IP or static hosts entry. Without an upstream, queries use Cloudflare DoH via proxy. No direct fallback.")
-                            .foregroundColor(.secondary)
+                        Text("No proxy found. Queries requiring a proxy will fail.").foregroundColor(.orange)
                     }
+                }
+                if edits.privacy.dns {
+                    Text("Use a proxy IP or static hosts entry. Without an upstream, queries use Cloudflare DoH via proxy. No direct fallback.")
+                        .foregroundColor(.secondary)
                 }
                 Divider()
                 Toggle("WebRTC leak protection", isOn: $edits.privacy.webRTC)
@@ -262,7 +252,7 @@ struct VMFlClashOverridesView: View {
             }
             preview = result
             targets = result.targets
-            directDomains = result.directDomains
+            matchedDNSProxy = result.dnsFollowsMatch ? result.dnsTarget : nil
         }
         message = ok ? nil : manager.error
     }
@@ -398,69 +388,5 @@ private struct VMFlClashProxyEditor: View {
                 Button("Add") { if let line = line { save(line); dismiss() } }.disabled(line == nil).keyboardShortcut(.defaultAction)
             }
         }.frame(width: 410).padding(20).onAppear { kind = group ? "select" : "socks5" }
-    }
-}
-
-@MainActor
-struct VMFlClashHostDNSView: View {
-    @Binding var privacy: UTMFlClashProtection
-    let suggestions: [String]
-    @Environment(\.dismiss) private var dismiss
-    @State private var draft = UTMFlClashProtection()
-    @State private var invalid = false
-
-    private var remaining: [String] {
-        let entries = Set(draft.hostDomainEntries.map { $0.lowercased() })
-        return suggestions.filter { !entries.contains($0.lowercased()) }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Intranet DNS Whitelist", systemImage: "network").font(.headline)
-            Text("One domain per line. example.com includes subdomains. Use =app.example.com for one exact name.")
-                .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-            TextEditor(text: $draft.hostDomainList)
-                .font(.system(.body, design: .monospaced))
-                .disableAutocorrection(true)
-                .padding(6).background(Color(nsColor: .textBackgroundColor)).cornerRadius(6)
-            HStack {
-                Text("From DIRECT rules").fontWeight(.medium)
-                Spacer()
-                Button("Add All") { draft.addHostDomains(remaining) }.disabled(remaining.isEmpty)
-            }
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    if remaining.isEmpty {
-                        Text("No more explicit DIRECT domains to add.").foregroundColor(.secondary)
-                    }
-                    ForEach(remaining, id: \.self) { item in
-                        HStack {
-                            Text(verbatim: item).lineLimit(1)
-                            Spacer()
-                            Button("Add") { draft.addHostDomains([item]) }.buttonStyle(.borderless)
-                        }.padding(.horizontal, 6)
-                    }
-                }
-            }.frame(height: 82)
-            Text("Only DNS uses the Mac’s default network. Connection rules stay unchanged. Choose Done, then Apply to reconnect this VM. Subscription updates never add entries.")
-                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Button("Clear") { draft.hostDomainList = "" }.disabled(draft.hostDomainList.isEmpty)
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Done") {
-                    guard draft.validHostDomains else { invalid = true; return }
-                    privacy.hostDomainList = draft.hostDomainList
-                    dismiss()
-                }.keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(18).frame(width: 530, height: 398)
-        .onAppear { draft = privacy }
-        .alert("Invalid DNS whitelist", isPresented: $invalid) {
-            Button("OK") {}
-        } message: {
-            Text("Enter domain names without a URL, IP address or port. Prefix an exact hostname with =.")
-        }
     }
 }

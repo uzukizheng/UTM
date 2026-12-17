@@ -756,89 +756,88 @@ extension UTMFlClashTests {
         XCTAssertEqual(try Data(contentsOf: source), config)
     }
 
-    func testProtectedDNSSelectionIsValidatedAndBackedUp() async throws {
+    func testYAMLMatchTakesPriorityOverTheDefaultDNSProxy() async throws {
         let id = UUID()
         let manager = UTMFlClashProfiles(vmID: id)
         defer { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
         let item = UTMFlClashSubscription(name: "Local", address: nil, intervalHours: 0, updated: Date())
         let data = Data(subscriptionProfile.utf8)
-        try await manager.save(item, data: data)
+        let noProxyMatch = Data(subscriptionProfile.replacingOccurrences(of: "MATCH,Region", with: "MATCH,DIRECT").utf8)
+        try await manager.save(item, data: noProxyMatch)
         let url = manager.file(item)
         var edits = UTMFlClashOverrides()
-        XCTAssertEqual(try edits.compose(data).dnsTarget, "Region")
         edits.privacy.proxy = "Tokyo"
         edits.privacy.webRTC = false
         try await manager.saveOverrides(edits, source: url, reset: false)
-        XCTAssertEqual(try edits.compose(data).dnsTarget, "Tokyo")
+        let automatic = try edits.compose(data)
+        XCTAssertTrue(automatic.dnsFollowsMatch)
+        XCTAssertEqual(automatic.dnsTarget, "Region")
+        let fallback = try edits.compose(noProxyMatch)
+        XCTAssertFalse(fallback.dnsFollowsMatch)
+        XCTAssertEqual(fallback.dnsTarget, "Tokyo")
         let snapshot = try UTMFlClashBackup.snapshot(vmID: id, url: url, picks: [:])
         let decoded = try UTMFlClashBackup.open(snapshot.seal(password: "fixture"), password: "fixture")
         XCTAssertEqual(decoded.overrides.privacy, edits.privacy)
         edits.privacy.proxy = "Missing"
-        XCTAssertThrowsError(try edits.compose(data))
+        XCTAssertThrowsError(try edits.compose(noProxyMatch))
         let success = await manager.perform { try await manager.saveOverrides(edits, source: url, reset: false) }
         XCTAssertFalse(success)
         XCTAssertEqual(try UTMFlClashOverrides.read(id).privacy.proxy, "Tokyo")
         edits.privacy.dns = false
-        XCTAssertNil(try edits.compose(data).dnsTarget)
+        XCTAssertNil(try edits.compose(noProxyMatch).dnsTarget)
+        XCTAssertEqual(try edits.compose(data).dnsTarget, "Region")
     }
-}
 
-@MainActor
-extension UTMFlClashTests {
-    func testHostDNSExceptionsAreExplicitPerVMAndSurviveBackups() async throws {
-        let data = Data("""
-        rules:
-          - DOMAIN-SUFFIX,corp.test,DIRECT
-          - DOMAIN,one.private.test,DIRECT
-          - DOMAIN-SUFFIX,other.test,REJECT
-          - MATCH,DIRECT
-        """.utf8)
+    func testOldDomainExceptionsAreDroppedFromOverridesAndRestoredBackups() async throws {
+        typealias Profile = UTMFlClashSubscription
         let a = UUID(), b = UUID()
-        let manager = UTMFlClashProfiles(vmID: a)
         defer {
-            for id in [a, b] { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
+            for id in [a, b] { try? FileManager.default.removeItem(at: Profile.directory(id)) }
         }
-        let item = UTMFlClashSubscription(name: "Local", address: nil, intervalHours: 0, updated: Date())
+        let manager = UTMFlClashProfiles(vmID: a)
+        let item = Profile(name: "Local", address: nil, intervalHours: 0, updated: Date())
+        let data = Data(subscriptionProfile.utf8)
         try await manager.save(item, data: data)
         let url = manager.file(item)
         var edits = UTMFlClashOverrides()
-        let suggestions = try edits.compose(data).directDomains
-        XCTAssertEqual(suggestions, ["=one.private.test", "corp.test"])
-        XCTAssertTrue(edits.privacy.hostDomainList.isEmpty)
-        edits.privacy.hostDomainList = "Corp.Test"
-        edits.privacy.addHostDomains(suggestions)
-        XCTAssertEqual(edits.privacy.hostDomainEntries, ["Corp.Test", "=one.private.test"])
-        try await manager.saveOverrides(edits, source: url, reset: false)
-        XCTAssertEqual(try UTMFlClashOverrides.read(a), edits)
-        XCTAssertTrue(try UTMFlClashOverrides.read(b).privacy.hostDomainList.isEmpty)
+        edits.privacy.webRTC = false
+        edits.privacy.proxy = "Tokyo"
+        edits.rules = ["DOMAIN,local.test,DIRECT"]
+        let plist = try PropertyListEncoder().encode(edits)
+        var legacy = try XCTUnwrap(PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any])
+        var protection = try XCTUnwrap(legacy["protection"] as? [String: Any])
+        protection["hostDomains"] = "corp.test\n=localhost"
+        legacy["protection"] = protection
+        let old = try PropertyListSerialization.data(fromPropertyList: legacy, format: .binary, options: 0)
+        try old.write(to: UTMFlClashOverrides.file(a))
+        let loaded = try UTMFlClashOverrides.read(a)
+        XCTAssertEqual(loaded, edits)
+        XCTAssertFalse(try loaded.privacy.encoded().contains("hostDomains"))
         let backup = try UTMFlClashBackup.snapshot(vmID: a, url: url, picks: [:])
-        let decoded = try UTMFlClashBackup.open(backup.seal(password: "fixture"), password: "fixture")
-        XCTAssertEqual(decoded.overrides.privacy, edits.privacy)
-        var bad = edits
-        XCTAssertTrue(edits.privacy.validHostDomains)
-        bad.privacy.hostDomainList = "*"
-        XCTAssertFalse(bad.privacy.validHostDomains)
-        let applied = await manager.perform { try await manager.saveOverrides(bad, source: url, reset: false) }
-        XCTAssertFalse(applied)
-        XCTAssertEqual(try UTMFlClashOverrides.read(a), edits)
+        let encoded = try PropertyListEncoder().encode(backup)
+        var previous = try XCTUnwrap(PropertyListSerialization.propertyList(from: encoded, format: nil) as? [String: Any])
+        previous["overrides"] = legacy
+        let oldBackup = try PropertyListSerialization.data(fromPropertyList: previous, format: .binary, options: 0)
+        let decoded = try PropertyListDecoder().decode(UTMFlClashBackup.self, from: oldBackup)
+        let destination = UTMFlClashProfiles(vmID: b)
+        let active = try await destination.restore(decoded)
+        XCTAssertNotNil(active)
+        XCTAssertEqual(try UTMFlClashOverrides.read(b), edits)
+        let restored = try Data(contentsOf: UTMFlClashOverrides.file(b))
+        XCTAssertNil(restored.range(of: Data("hostDomains".utf8)))
+        XCTAssertNil(restored.range(of: Data("corp.test".utf8)))
         XCTAssertEqual(try UTMFlClashNetwork.readProfile(url), data)
     }
 
-    func testOldPrivacyKeysAndEmptyWhitelist() throws {
-        let data = Data(#"{"dns":false,"webRTC":true,"proxy":"Region"}"#.utf8)
-        var old = try JSONDecoder().decode(UTMFlClashProtection.self, from: data)
-        XCTAssertTrue(old.hostDomainEntries.isEmpty)
+    func testOldPrivacyDocumentPreservesUnrelatedSettings() throws {
+        let data = Data(#"{"dns":false,"webRTC":true,"proxy":"Region","hostDomains":"*"}"#.utf8)
+        let old = try JSONDecoder().decode(UTMFlClashProtection.self, from: data)
         XCTAssertFalse(old.dns)
         XCTAssertTrue(old.webRTC)
-        old.hostDomainList = "corp.test, dev.test"
-        XCTAssertEqual(old.hostDomainEntries, ["corp.test", "dev.test"])
-        old.hostDomainList = " "
-        XCTAssertEqual(old.hostDomainList, "")
+        XCTAssertEqual(old.proxy, "Region")
+        XCTAssertFalse(try old.encoded().contains("hostDomains"))
     }
-}
 
-@MainActor
-extension UTMFlClashTests {
     func testLocalDirectUsesMacDNSWhileASubscriptionRequiresAnExplicitOverride() async throws {
         let id = UUID()
         let manager = UTMFlClashProfiles(vmID: id)
@@ -881,44 +880,34 @@ extension UTMFlClashTests {
         XCTAssertEqual(try Data(contentsOf: url), yaml)
     }
 
-    func testWhitelistPrecedesYAMLHostsAndCanBeRemovedLive() async throws {
-        let a = UUID(), b = UUID()
+    func testOnlyCurrentDirectRuleCanSelectMacDNSOnReload() async throws {
+        let id = UUID()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".yaml")
-        let yaml = Data("""
-        hosts:
-          localhost: 192.0.2.40
-        dns:
-          enable: true
-          enhanced-mode: fake-ip
-        rules:
-          - MATCH,REJECT
-        """.utf8)
-        try yaml.write(to: url)
         defer {
             try? FileManager.default.removeItem(at: url)
-            try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(a))
+            try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id))
         }
+        let yaml = "hosts:\n  localhost: 192.0.2.40\n" + subscriptionProfile
+        let original = Data(yaml.utf8)
+        try original.write(to: url)
+        let old = Data(#"{"dns":true,"webRTC":true,"proxy":"","hostDomains":"=localhost"}"#.utf8)
         var edits = UTMFlClashOverrides()
-        edits.privacy.hostDomainList = "=localhost"
-        let manager = UTMFlClashProfiles(vmID: a)
+        edits.privacy = try JSONDecoder().decode(UTMFlClashProtection.self, from: old)
+        let manager = UTMFlClashProfiles(vmID: id)
         try await manager.saveOverrides(edits, source: url, reset: false)
-        let left = try await UTMFlClashNetwork.start(for: [adapter(url)], vmID: a)
-        let right = try await UTMFlClashNetwork.start(for: [adapter(url)], vmID: b)
-        let whitelisted = try XCTUnwrap(left)
-        let isolated = try XCTUnwrap(right)
-        func lookup(_ vm: UTMFlClashNetwork) async throws -> String {
+        let instance = try await UTMFlClashNetwork.start(for: [adapter(url)], vmID: id)
+        let vm = try XCTUnwrap(instance)
+        func lookup() async throws -> String {
             try await vm.inspect("lookup", name: "localhost", kind: "A")
         }
-        let first = try await lookup(whitelisted)
-        let second = try await lookup(isolated)
-        let history: [UTMFlClashEvent] = try await whitelisted.inspect("dns")
-        XCTAssertTrue(first.contains("127.0.0.1"), first + history.map(\.detail).joined(separator: ", "))
-        XCTAssertTrue(second.contains("192.0.2.40"), second)
-        try await whitelisted.reload(yaml, selections: [:], privacy: .init())
-        let removed = try await lookup(whitelisted)
-        XCTAssertTrue(removed.contains("192.0.2.40"), removed)
-        try await whitelisted.reload(yaml, selections: [:], privacy: edits.privacy)
-        let restored = try await lookup(whitelisted)
-        XCTAssertTrue(restored.contains("127.0.0.1"), restored)
+        let initial = try await lookup()
+        XCTAssertTrue(initial.contains("192.0.2.40"), initial)
+        for (action, expected) in [("DIRECT", "127.0.0.1"), ("Region", "192.0.2.40")] {
+            edits.rules = ["DOMAIN,localhost,\(action)"]
+            try await vm.reload(edits.applying(to: original), selections: [:], source: edits.source(for: url, vmID: id))
+            let answer = try await lookup()
+            XCTAssertTrue(answer.contains(expected), answer)
+        }
+        XCTAssertEqual(try Data(contentsOf: url), original)
     }
 }

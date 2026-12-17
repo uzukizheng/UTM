@@ -673,7 +673,7 @@
 +                    .contains(&name.trim_end_matches('.').to_ascii_lowercase())
 +            };
 +            let doh = port == 443
-+                && policy.dns_proxy.is_some()
++                && policy.guard_dns
 +                && (flow.meta.dst.domain().is_some_and(resolver)
 +                    || flow.host.as_deref().is_some_and(resolver)
 +                    || flow.sniff_host.as_deref().is_some_and(resolver)
@@ -686,7 +686,7 @@
 +            (policy.guard_webrtc
 +                && (flow.meta.network == Network::Udp
 +                    || matches!(port, 3478 | 5349 | 19302..=19309)))
-+                || (policy.dns_proxy.is_some() && matches!(port, 53 | 853 | 784 | 8853))
++                || (policy.guard_dns && matches!(port, 53 | 853 | 784 | 8853))
 +                || doh
 +        }
 +        concord_common::InboundKind::Inner => flow.special_proxy.as_deref().is_some_and(|name| {
@@ -728,7 +728,9 @@
                          continue;
 --- a/crates/tunnel/src/runtime.rs
 +++ b/crates/tunnel/src/runtime.rs
-@@ -249,2 +249,14 @@
+@@ -247,4 +247,17 @@
+ pub(crate) struct InterceptorSlot(pub Arc<dyn ConnInterceptor>);
++
 +/// Independent of the profile. A packet host installs it before the first resolver
 +/// is built, so a replacement profile cannot weaken the host's network policy.
 +#[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -737,16 +739,14 @@
 +    pub dns_proxy: Option<Arc<str>>,
 +    pub dns_routes: Arc<std::collections::HashSet<String>>,
 +    pub https_resolvers: Arc<std::collections::HashSet<String>>,
++    pub guard_dns: bool,
 +    pub guard_webrtc: bool,
 +}
-+
+
  pub(crate) struct Inner {
 +    pub next_policy: Mutex<(PacketPolicy, Option<Arc<dyn concord_dns::HostDns>>)>,
      pub table: Arc<ConnTable>,
-@@ -257,2 +269,41 @@
-     status_changed: Notify,
-+}
-+
+@@ -260,2 +273,54 @@
 +pub(crate) fn guest_packet(inbound: &concord_common::InboundInfo) -> bool {
 +    inbound.kind == InboundKind::Tun && inbound.name.as_ref() == "UTM"
 +}
@@ -784,8 +784,8 @@
 +    let mut check = pin!(route(&mut flow, runtime, &live, Touch::No));
 +    matches!(check.as_mut().poll(&mut Context::from_waker(Waker::noop())),
 +        Poll::Ready(Ok(next)) if next.exit_name() == *exit && next.leaf.info().kind.is_direct() == record.direct)
- }
-@@ -260,2 +311,15 @@
++}
++
  impl Inner {
 +    /// A handshake can straddle a reload. Check after registration so a later
 +    /// install will see the connection even if it races this check.
@@ -801,14 +801,11 @@
 +    }
 +
      /// The options of the config in force, for work that began in no config of its own; a
-@@ -314,2 +378,3 @@
+@@ -314,2 +379,3 @@
              inner: Arc::new(Inner {
 +                next_policy: Mutex::default(),
                  table,
-@@ -329,4 +394,21 @@
-         &self.inner
-+    }
-+
+@@ -332,1 +398,18 @@
 +    /// Snapshot this pair when building the next resolver. In-flight requests
 +    /// keep their original runtime and a failed setup never changes live routes.
 +    pub fn stage_packet_policy(
@@ -817,8 +814,8 @@
 +        dns: Option<Arc<dyn concord_dns::HostDns>>,
 +    ) {
 +        *concord_common::sync::lock(&self.inner.next_policy) = (policy, dns);
-     }
-
++    }
++
 +    /// The packet host installs this before setup, including first-use downloads.
 +    pub fn allows_resource_downloads(&self) -> bool {
 +        !concord_common::sync::lock(&self.inner.next_policy)
@@ -827,14 +824,14 @@
 +    }
 +
      pub fn set_interceptor(&self, interceptor: Arc<dyn ConnInterceptor>) {
-@@ -346,5 +428,19 @@
+@@ -346,3 +429,17 @@
      pub fn install(&self, runtime: Arc<Runtime>) {
 -        self.inner.runtime.store(Some(runtime));
 +        if self.inner.runtime.swap(Some(runtime)).is_some() {
 +            self.revalidate_packets();
 +        }
-     }
-
++    }
++
 +    /// Also called when rule providers update the current program in place.
 +    pub fn revalidate_packets(&self) {
 +        let Some(current) = self.runtime() else {
@@ -845,9 +842,7 @@
 +                record.close();
 +            }
 +        }
-+    }
-+
-     pub fn clear(&self) {
+     }
 --- a/crates/tunnel/src/target.rs
 +++ b/crates/tunnel/src/target.rs
 @@ -167,2 +167,3 @@

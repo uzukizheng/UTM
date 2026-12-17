@@ -254,6 +254,7 @@ pub struct PacketPolicy {
     pub dns_proxy: Option<Arc<str>>,
     pub dns_routes: Arc<std::collections::HashSet<String>>,
     pub https_resolvers: Arc<std::collections::HashSet<String>>,
+    pub guard_dns: bool,
     pub guard_webrtc: bool,
 }
 

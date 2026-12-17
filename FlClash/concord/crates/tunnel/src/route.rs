@@ -276,7 +276,7 @@ pub(crate) fn enforce_packet_policy(
                     .contains(&name.trim_end_matches('.').to_ascii_lowercase())
             };
             let doh = port == 443
-                && policy.dns_proxy.is_some()
+                && policy.guard_dns
                 && (flow.meta.dst.domain().is_some_and(resolver)
                     || flow.host.as_deref().is_some_and(resolver)
                     || flow.sniff_host.as_deref().is_some_and(resolver)
@@ -289,7 +289,7 @@ pub(crate) fn enforce_packet_policy(
             (policy.guard_webrtc
                 && (flow.meta.network == Network::Udp
                     || matches!(port, 3478 | 5349 | 19302..=19309)))
-                || (policy.dns_proxy.is_some() && matches!(port, 53 | 853 | 784 | 8853))
+                || (policy.guard_dns && matches!(port, 53 | 853 | 784 | 8853))
                 || doh
         }
         concord_common::InboundKind::Inner => flow.special_proxy.as_deref().is_some_and(|name| {
