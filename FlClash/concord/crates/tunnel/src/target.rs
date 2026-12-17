@@ -213,8 +213,16 @@ async fn judge(
         }
         return Ok(Target::Send(Aim::Given(dst), Via::Device));
     }
-    let guard_host = runtime.upstreams.policy.guard_direct_host
-        && crate::runtime::guest_packet(&flow.meta.inbound);
+    let policy = &runtime.upstreams.policy;
+    let guest_pkt = crate::runtime::guest_packet(&flow.meta.inbound);
+    let guard_host = policy.guard_direct_host && guest_pkt;
+    let guard_doh = guest_pkt && dst.port() == 443 && policy.guard_dns;
+    let bad_direct_ip = |ip: IpAddr| {
+        (guard_host
+            && (crate::route::is_forbidden_direct_ip_with(ip, policy.allow_loopback_direct)
+                || runtime.dns.is_fake_ip(ip)))
+            || (guard_doh && crate::route::is_https_resolver_ip(policy, ip))
+    };
     let reject_host_ip = || -> io::Error {
         CoreError::Rejected("direct egress blocked by packet policy".into()).into()
     };
@@ -232,13 +240,13 @@ async fn judge(
         if let Some((ip, owner)) = routed(ip) {
             return Ok(Target::Mesh(ip, owner));
         }
-        if guard_host && crate::route::is_forbidden_direct_ip(ip) {
+        if bad_direct_ip(ip) {
             return Err(reject_host_ip());
         }
         let dst = Address::Socket(SocketAddr::new(ip, dst.port()));
         return Ok(Target::Send(Aim::Given(dst), Via::Device));
     }
-    if subnets.is_none() && !guard_host {
+    if subnets.is_none() && !guard_host && !guard_doh {
         return Ok(Target::Send(Aim::Given(dst), Via::Device));
     }
     let found = candidates(&cx, &dst, version).await?;
@@ -246,14 +254,13 @@ async fn judge(
     if let Some((ip, owner)) = every.find_map(routed) {
         return Ok(Target::Mesh(ip, owner));
     }
-    if guard_host
-        && found
-            .ips()
-            .v4
-            .iter()
-            .chain(&found.ips().v6)
-            .copied()
-            .any(crate::route::is_forbidden_direct_ip)
+    if found
+        .ips()
+        .v4
+        .iter()
+        .chain(&found.ips().v6)
+        .copied()
+        .any(bad_direct_ip)
     {
         return Err(reject_host_ip());
     }

@@ -62,7 +62,7 @@ impl Ethernet {
             return None;
         }
         let runtime = self.tunnel.runtime()?;
-        if runtime.dns.is_fake_ip(dst) || concord_tunnel::is_forbidden_direct_ip(dst) {
+        if runtime.dns.is_fake_ip(dst) {
             return None;
         }
         let permit = self.probes.clone().try_acquire_owned().ok()?;

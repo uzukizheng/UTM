@@ -257,6 +257,7 @@ pub struct PacketPolicy {
     pub guard_dns: bool,
     pub guard_webrtc: bool,
     pub guard_direct_host: bool,
+    pub allow_loopback_direct: bool,
 }
 
 pub(crate) struct Inner {

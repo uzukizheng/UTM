@@ -1756,3 +1756,189 @@ fn remote_geodata_downloads_bootstrap_through_the_configured_proxy() {
     handler.join().unwrap();
     assert!(direct_target.accept().is_err());
 }
+
+#[test]
+fn fake_ip_direct_rules_work_under_guard_direct_host_while_rebinding_and_doh_ips_fail() {
+    use serde_json::json;
+    // 1. Live end-to-end TCP over Fake-IP DIRECT (DOMAIN-KEYWORD does not use Route::Host,
+    // so DNS returns 198.18.x.y while guard_direct_host remains true).
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let accept_thread = std::thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        let mut buf = [0; 5];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+    });
+    let live_yaml = "hosts:\n  ok-keyword.test: 127.0.0.1\ndns:\n  enable: true\n  use-hosts: false\n  enhanced-mode: fake-ip\nproxies:\n  - {name: Exit, type: socks5, server: 127.0.0.1, port: 1}\nrules:\n  - DOMAIN-KEYWORD,ok-keyword,DIRECT\n  - MATCH,Exit";
+    let mut loopback_ok = protection::Protection::default();
+    loopback_ok.allow_loopback_direct = true;
+    let (_, check_policy) = loopback_ok.prepare(live_yaml.as_bytes()).unwrap();
+    assert!(check_policy.packet.guard_direct_host);
+    let guest = Guest::with_policy(live_yaml, loopback_ok);
+    let query =
+        b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x0aok-keyword\x04test\x00\x00\x01\x00\x01";
+    guest.udp((ROUTER, 53).into(), query);
+    let reply = guest.receive();
+    let dns_payload = parse_udp(&parse_ip(&reply[14..]).unwrap()).unwrap().payload;
+    let fake_ip = std::net::Ipv4Addr::new(
+        dns_payload[dns_payload.len() - 4],
+        dns_payload[dns_payload.len() - 3],
+        dns_payload[dns_payload.len() - 2],
+        dns_payload[dns_payload.len() - 1],
+    );
+    assert_eq!(fake_ip.octets()[0], 198);
+    guest.connect((fake_ip.octets(), port).into());
+    accept_thread.join().unwrap();
+
+    // 2. Under strict production policy (allow_loopback_direct = false), public IP DIRECT via
+    // Fake-IP routes cleanly while loopback, fake-ip rebinding, and DoH IP on 443 are rejected.
+    let strict_yaml = r#"
+ipv6: true
+hosts:
+  public-direct.cn: 198.51.100.42
+  rebind-loopback.cn: 127.0.0.1
+  rebind-fake.cn: 198.18.0.77
+  rebind-doh.cn: 223.5.5.5
+proxies:
+  - {name: Exit, type: socks5, server: 127.0.0.1, port: 1}
+rules:
+  - DOMAIN-SUFFIX,cn,DIRECT
+  - MATCH,Exit
+"#;
+    let strict_guest = Guest::new(strict_yaml);
+    let ok_route = strict_guest
+        .0
+        .request(nodes::Request::Monitor(
+            json!({"action":"route","kind":"443","name":"public-direct.cn"}),
+        ))
+        .unwrap();
+    assert!(ok_route.as_str().unwrap().contains("DIRECT"));
+    for blocked in ["rebind-loopback.cn", "rebind-fake.cn", "rebind-doh.cn"] {
+        let route = strict_guest.0.request(nodes::Request::Monitor(
+            json!({"action":"route","kind":"443","name":blocked}),
+        ));
+        assert!(route.is_none(), "{blocked}");
+    }
+    let v6_direct = Guest::new("ipv6: true\nrules:\n  - MATCH,DIRECT");
+    for blocked in ["64:ff9b::101:101", "64:ff9b:1:ff::1", "::ffff:0:127.0.0.1"] {
+        let route = v6_direct.0.request(nodes::Request::Monitor(
+            json!({"action":"route","kind":"443","name":blocked}),
+        ));
+        assert!(route.is_none(), "{blocked}");
+    }
+}
+
+#[test]
+fn sanitization_closes_case_insensitive_empty_fallback_compatible_and_provider_bypasses() {
+    let yaml = r#"
+INTERFACE-NAME: en0
+ROUTING-MARK: 9
+proxies:
+  - {NAME: A, type: socks5, server: 127.0.0.1, port: 1, interface_name: en0, Interface-Name: en1, routing_mark: 7}
+  - {NAME: RawDirect, TYPE: DIRECT}
+proxy-providers:
+  inline_sub:
+    TYPE: inline
+    PAYLOAD:
+      - {name: SubNode, type: socks5, server: 127.0.0.1, port: 2, interface_name: en0, routing-mark: 3}
+      - {name: SubDirect, type: direct}
+proxy-groups:
+  - {name: VisibleSelect, type: select, proxies: [DIRECT, A]}
+  - {name: HiddenSelect, type: select, hidden: true, proxies: [DIRECT, COMPATIBLE, A]}
+  - {name: NestedAuto, TYPE: fallback, PROXIES: [VisibleSelect, COMPATIBLE, RawDirect, SubDirect], EMPTY-FALLBACK: DIRECT}
+  - {name: ProviderAuto, type: url-test, USE: [inline_sub]}
+rules:
+  - MATCH,NestedAuto
+"#;
+    let raw = profile(yaml.as_bytes()).unwrap();
+    assert_eq!(
+        raw.general.get("interface-name").and_then(|v| v.as_str()),
+        Some("")
+    );
+    assert!(
+        !raw.proxies[0]
+            .keys()
+            .any(|k| k.to_ascii_lowercase().replace('_', "-").contains("interface"))
+    );
+    let sub = &raw.proxy_providers["inline_sub"];
+    let sub_node = sub["PAYLOAD"][0].as_object().unwrap();
+    assert!(
+        !sub_node
+            .keys()
+            .any(|k| k.to_ascii_lowercase().replace('_', "-").contains("interface"))
+    );
+    assert_eq!(sub["override"]["interface-name"], "");
+    assert_eq!(sub["override"]["routing-mark"], 0);
+    assert_eq!(raw.proxy_groups[0]["empty-fallback"], "REJECT");
+    assert_eq!(
+        raw.proxy_groups[1]["proxies"],
+        serde_json::json!(["A"])
+    );
+    assert_eq!(
+        raw.proxy_groups[2]["PROXIES"],
+        serde_json::json!(["REJECT"])
+    );
+    assert_eq!(raw.proxy_groups[2]["empty-fallback"], "REJECT");
+    assert_eq!(raw.proxy_groups[3]["exclude-type"], "direct");
+    assert_eq!(raw.proxy_groups[3]["empty-fallback"], "REJECT");
+
+    // Omitted behavior or uppercase PAYLOAD inline rule-providers with GEOSITE must fail LOCAL_ONLY.
+    for bypassed in [
+        "rule-providers:\n  p: {type: inline, payload: ['GEOSITE,cn']}\nrules: ['MATCH,REJECT']",
+        "rule-providers:\n  p: {TYPE: inline, BEHAVIOR: CLASSICAL, PAYLOAD: ['GEOIP,CN']}\nrules: ['MATCH,REJECT']",
+    ] {
+        assert_eq!(
+            protection::Protection::default()
+                .prepare(bypassed.as_bytes())
+                .unwrap_err(),
+            LOCAL_ONLY,
+            "{bypassed}"
+        );
+    }
+}
+
+#[test]
+fn remote_bootstrap_filters_stale_provider_selections_and_strips_dns_rule_dependencies() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let direct_target = TcpListener::bind("127.0.0.1:0").unwrap();
+    direct_target.set_nonblocking(true).unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let target_port = direct_target.local_addr().unwrap().port();
+    let handler = std::thread::spawn(move || {
+        let mut peer = socks_request(&proxy);
+        let mut req = [0; 10];
+        peer.read_exact(&mut req).unwrap();
+        assert_eq!(&req[4..8], &[127, 0, 0, 1]);
+        assert_eq!(req[8..], target_port.to_be_bytes());
+        peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    });
+    let yaml = format!(
+        r#"
+geox-url:
+  geosite: 'http://127.0.0.1:{target_port}/geosite.dat'
+proxies:
+  - {{name: StaticExit, type: socks5, server: 127.0.0.1, port: {proxy_port}}}
+proxy-providers:
+  remote_sub:
+    type: http
+    url: 'http://127.0.0.1:{target_port}/sub.yaml'
+proxy-groups:
+  - {{name: PROXY, type: select, proxies: [StaticExit], use: [remote_sub]}}
+dns:
+  enable: true
+  nameserver: ['https://1.1.1.1/dns-query']
+  nameserver-policy:
+    'geosite:test': 'https://1.1.1.1/dns-query'
+rules:
+  - GEOSITE,test,PROXY
+  - MATCH,PROXY
+"#
+    );
+    let mut settings = protection::Protection::default();
+    settings.source.allow_remote = true;
+    let selected = nodes::Picks::from([("PROXY".to_owned(), "ProviderOnlyNode".to_owned())]);
+    assert!(start_protected(yaml.into_bytes(), MAC, selected, settings).is_err());
+    handler.join().unwrap();
+    assert!(direct_target.accept().is_err());
+}

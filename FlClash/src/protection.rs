@@ -105,7 +105,7 @@ impl Protection {
             .proxy_groups
             .iter()
             .chain(&raw.proxies)
-            .filter_map(|item| item.get("name")?.as_str())
+            .filter_map(|item| crate::field(item, "name")?.as_str())
             .filter(|name| {
                 !matches!(
                     *name,
@@ -142,16 +142,17 @@ impl Protection {
             None
         };
         #[cfg(test)]
-        let guard_direct_host = !self.allow_loopback_direct;
+        let allow_loopback_direct = self.allow_loopback_direct;
         #[cfg(not(test))]
-        let guard_direct_host = true;
+        let allow_loopback_direct = false;
         Ok(Policy {
             domains,
             packet: PacketPolicy {
                 local_only: !self.source.allow_remote,
                 guard_dns: self.dns,
                 guard_webrtc: self.webrtc,
-                guard_direct_host,
+                guard_direct_host: true,
+                allow_loopback_direct,
                 https_resolvers: Arc::new(if self.dns {
                     https_resolvers(raw)
                 } else {
@@ -241,7 +242,7 @@ fn https_resolvers(raw: &RawConfig) -> HashSet<String> {
                     let name = up.host.trim_end_matches('.').to_ascii_lowercase();
                     hosts.insert(
                         name.parse::<std::net::IpAddr>()
-                            .map_or(name, |ip| ip.to_string()),
+                            .map_or(name, |ip| ip.to_canonical().to_string()),
                     );
                 }
             }
@@ -267,7 +268,7 @@ fn https_resolvers(raw: &RawConfig) -> HashSet<String> {
         "direct-nameserver",
         "fallback",
     ] {
-        if let Some(value) = raw.dns.get(key) {
+        if let Some(value) = crate::field(&raw.dns, key) {
             add(&mut hosts, value);
         }
     }
@@ -316,24 +317,34 @@ pub fn enforce(raw: &mut RawConfig, policy: &PacketPolicy) -> Result<(), i32> {
     let dns = &mut raw.dns;
     let defaults = RawConfig::default();
     let blocked = &**proxy == "REJECT";
+    let enabled = crate::field(dns, "enable") == Some(&Value::Bool(true));
+    let configured_ns = crate::field(dns, "nameserver");
     let main = if blocked {
         json!([REFUSE])
-    } else if dns["enable"] != true || dns["nameserver"] == defaults.dns["nameserver"] {
+    } else if !enabled || configured_ns == defaults.dns.get("nameserver") {
         json!([SECURE_DEFAULT])
+    } else if let Some(ns) = configured_ns {
+        protected_list(ns)?
     } else {
-        protected_list(&dns["nameserver"])?
+        json!([SECURE_DEFAULT])
     };
-    if let Some(entries) = dns
-        .get_mut("nameserver-policy")
-        .and_then(Value::as_object_mut)
-    {
-        for servers in entries.values_mut() {
-            *servers = if blocked {
-                json!([REFUSE])
-            } else {
-                protected_list(servers)?
-            };
+    let next_policy = match crate::field(dns, "nameserver-policy") {
+        Some(Value::Object(entries)) => {
+            let mut updated = entries.clone();
+            for servers in updated.values_mut() {
+                *servers = if blocked {
+                    json!([REFUSE])
+                } else {
+                    protected_list(servers)?
+                };
+            }
+            Some(Value::Object(updated))
         }
+        _ => None,
+    };
+    if let Some(updated) = next_policy {
+        crate::remove_ci(dns, "nameserver-policy");
+        dns.insert("nameserver-policy".into(), updated);
     }
     for key in [
         "fallback",
@@ -341,6 +352,7 @@ pub fn enforce(raw: &mut RawConfig, policy: &PacketPolicy) -> Result<(), i32> {
         "direct-nameserver",
         "proxy-server-nameserver-policy",
     ] {
+        crate::remove_ci(dns, key);
         dns.insert(key.into(), defaults.dns[key].clone());
     }
     for key in [
@@ -350,7 +362,16 @@ pub fn enforce(raw: &mut RawConfig, policy: &PacketPolicy) -> Result<(), i32> {
         "direct-nameserver-follow-policy",
         "prefer-h3",
     ] {
+        crate::remove_ci(dns, key);
         dns.insert(key.into(), false.into());
+    }
+    for key in [
+        "enable",
+        "nameserver",
+        "proxy-server-nameserver",
+        "default-nameserver",
+    ] {
+        crate::remove_ci(dns, key);
     }
     dns.insert("enable".into(), true.into());
     dns.insert("nameserver".into(), main);

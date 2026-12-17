@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-VM domain routing. macOS chooses the default resolver and interface for DIRECT.
 //! No configured or public resolver is tried after a host query.
+use concord_common::cidr::parse_prefix;
 use concord_config::{
     Cond, RawConfig,
     domain::wildcard_match,
     filter::{Matcher, compile_pattern},
     parse_rule,
+    rule::parse_entry,
 };
 use concord_rules::domain_set::{DomainSet, DomainSetBuilder};
 use concord_tunnel::HostDns;
@@ -18,6 +20,7 @@ use tokio::sync::Semaphore;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Route {
     Host,
+    DirectProtected,
     Reject,
     Proxy(Arc<str>),
     Protected,
@@ -55,6 +58,7 @@ enum ExtraCond {
     And(Vec<ExtraCond>),
     Or(Vec<ExtraCond>),
     Not(Box<ExtraCond>),
+    Never,
     NonDomain,
     OpaqueDomain,
 }
@@ -90,13 +94,20 @@ impl ExtraCond {
                     Tri::False
                 }
             }
-            Self::Regex(re) => {
-                if re.matcher.is_match(name) {
-                    Tri::True
-                } else {
-                    Tri::False
+            Self::Regex(re) => match &re.matcher {
+                Matcher::Plain(r) => {
+                    if r.is_match(name) {
+                        Tri::True
+                    } else {
+                        Tri::False
+                    }
                 }
-            }
+                Matcher::Fancy(r) => match r.is_match(name) {
+                    Ok(true) => Tri::True,
+                    Ok(false) => Tri::False,
+                    Err(_) => Tri::Unknown,
+                },
+            },
             Self::DomainSet(set) => {
                 if set.has(name) {
                     Tri::True
@@ -131,6 +142,7 @@ impl ExtraCond {
                 Tri::False => Tri::True,
                 Tri::Unknown => Tri::Unknown,
             },
+            Self::Never => Tri::False,
             Self::NonDomain | Self::OpaqueDomain => Tri::Unknown,
         }
     }
@@ -139,6 +151,7 @@ impl ExtraCond {
 #[derive(Clone)]
 enum CompiledRuleSet {
     Domain(Option<Arc<DomainSet>>),
+    Mixed(Option<Arc<DomainSet>>),
     Classical(Vec<ExtraCond>),
     IpOnly,
     OpaqueDomain,
@@ -177,17 +190,15 @@ fn normalized(value: &str) -> Option<String> {
 fn compile_rule_sets(raw: &RawConfig) -> HashMap<String, CompiledRuleSet> {
     let mut raw_sets = HashMap::new();
     for (name, map) in &raw.rule_providers {
-        let kind = map
-            .get("type")
+        let kind = crate::field(map, "type")
             .and_then(|v| v.as_str())
             .unwrap_or("http")
             .trim();
-        let behavior = map
-            .get("behavior")
+        let behavior = crate::field(map, "behavior")
             .and_then(|v| v.as_str())
-            .unwrap_or("domain")
-            .trim();
-        if behavior.eq_ignore_ascii_case("ipcidr") {
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if behavior.is_some_and(|b| b.eq_ignore_ascii_case("ipcidr")) {
             raw_sets.insert(name.clone(), CompiledRuleSet::IpOnly);
             continue;
         }
@@ -195,23 +206,45 @@ fn compile_rule_sets(raw: &RawConfig) -> HashMap<String, CompiledRuleSet> {
             raw_sets.insert(name.clone(), CompiledRuleSet::OpaqueDomain);
             continue;
         }
-        let entries: Vec<&str> = map
-            .get("payload")
+        let entries: Vec<&str> = crate::field(map, "payload")
             .and_then(|v| v.as_array())
             .map(|list| list.iter().filter_map(|v| v.as_str()).collect())
             .unwrap_or_default();
-        if behavior.eq_ignore_ascii_case("domain") {
-            let mut builder = DomainSetBuilder::new();
-            for entry in entries {
-                let trimmed = entry.trim().trim_end_matches('.');
-                if !trimmed.is_empty() && builder.insert(trimmed).is_err() {
-                    raw_sets.insert(name.clone(), CompiledRuleSet::OpaqueDomain);
-                    break;
+        match behavior {
+            Some(b) if b.eq_ignore_ascii_case("domain") => {
+                let mut builder = DomainSetBuilder::new();
+                for entry in entries {
+                    if !entry.contains('/') {
+                        let _ = builder.insert(entry);
+                    }
                 }
+                raw_sets.insert(
+                    name.clone(),
+                    CompiledRuleSet::Domain(builder.build().map(Arc::new)),
+                );
             }
-            raw_sets
-                .entry(name.clone())
-                .or_insert_with(|| CompiledRuleSet::Domain(builder.build().map(Arc::new)));
+            None if !entries.iter().any(|entry| entry.contains(',')) => {
+                let mut builder = DomainSetBuilder::new();
+                let (mut has_domains, mut has_ips) = (false, false);
+                for entry in entries {
+                    if parse_prefix(entry).is_some() || entry.parse::<std::net::IpAddr>().is_ok() {
+                        has_ips = true;
+                    } else {
+                        has_domains = true;
+                        if !entry.contains('/') {
+                            let _ = builder.insert(entry);
+                        }
+                    }
+                }
+                let compiled = match (has_domains, has_ips) {
+                    (false, false) => CompiledRuleSet::Domain(None),
+                    (true, false) => CompiledRuleSet::Domain(builder.build().map(Arc::new)),
+                    (false, true) => CompiledRuleSet::IpOnly,
+                    (true, true) => CompiledRuleSet::Mixed(builder.build().map(Arc::new)),
+                };
+                raw_sets.insert(name.clone(), compiled);
+            }
+            _ => {}
         }
     }
     // Compile inline classical rule-sets in a second pass so nested RULE-SET
@@ -221,56 +254,45 @@ fn compile_rule_sets(raw: &RawConfig) -> HashMap<String, CompiledRuleSet> {
         if raw_sets.contains_key(name) {
             continue;
         }
-        let behavior = map
-            .get("behavior")
+        let behavior = crate::field(map, "behavior")
             .and_then(|v| v.as_str())
-            .unwrap_or("domain")
-            .trim();
-        if !behavior.eq_ignore_ascii_case("classical") {
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if behavior.is_some_and(|b| !b.eq_ignore_ascii_case("classical")) {
             raw_sets.insert(name.clone(), CompiledRuleSet::OpaqueDomain);
             continue;
         }
-        let entries: Vec<&str> = map
-            .get("payload")
+        let entries: Vec<&str> = crate::field(map, "payload")
             .and_then(|v| v.as_array())
             .map(|list| list.iter().filter_map(|v| v.as_str()).collect())
             .unwrap_or_default();
         let mut compiled = Vec::new();
+        let mut has_non_domain = false;
         for entry in entries {
-            let line = format!("{},DIRECT", entry.trim());
-            match parse_rule(&line) {
-                Ok(rule) => {
-                    let cond = compile_cond(&rule.cond, rule.src, &snapshot);
-                    if cond != ExtraCond::NonDomain {
-                        compiled.push(cond);
-                    }
+            if let Ok(rule) = parse_entry(entry) {
+                match compile_cond(&rule.cond, &snapshot) {
+                    ExtraCond::Never => {}
+                    ExtraCond::NonDomain => has_non_domain = true,
+                    cond => compiled.push(cond),
                 }
-                Err(_) => compiled.push(ExtraCond::OpaqueDomain),
             }
+        }
+        if has_non_domain {
+            compiled.push(ExtraCond::NonDomain);
         }
         raw_sets.insert(name.clone(), CompiledRuleSet::Classical(compiled));
     }
     raw_sets
 }
 
-fn compile_cond(
-    cond: &Cond,
-    src: bool,
-    sets: &HashMap<String, CompiledRuleSet>,
-) -> ExtraCond {
-    if src {
-        return ExtraCond::NonDomain;
-    }
+fn compile_cond(cond: &Cond, sets: &HashMap<String, CompiledRuleSet>) -> ExtraCond {
     match cond {
-        Cond::Domain(name) => normalized(name).map_or(ExtraCond::NonDomain, ExtraCond::Domain),
-        Cond::DomainSuffix(name) => {
-            let trimmed = name.trim_start_matches('.');
-            normalized(trimmed).map_or(ExtraCond::NonDomain, ExtraCond::Suffix)
-        }
+        Cond::Domain(name) => normalized(name).map_or(ExtraCond::Never, ExtraCond::Domain),
+        Cond::DomainSuffix(name) => normalized(name).map_or(ExtraCond::Never, ExtraCond::Suffix),
         Cond::DomainKeyword(kw) => {
             let kw = kw.to_ascii_lowercase();
             if kw.is_empty() {
-                ExtraCond::NonDomain
+                ExtraCond::Never
             } else {
                 ExtraCond::Keyword(kw)
             }
@@ -278,7 +300,7 @@ fn compile_cond(
         Cond::DomainWildcard(pat) => {
             let pat = pat.trim_end_matches('.').to_ascii_lowercase();
             if pat.is_empty() {
-                ExtraCond::NonDomain
+                ExtraCond::Never
             } else {
                 ExtraCond::Wildcard(pat.into_bytes())
             }
@@ -291,16 +313,17 @@ fn compile_cond(
         }),
         Cond::RuleSet(name) => match sets.get(name) {
             Some(CompiledRuleSet::Domain(Some(set))) => ExtraCond::DomainSet(set.clone()),
-            Some(CompiledRuleSet::Domain(None)) | Some(CompiledRuleSet::IpOnly) => {
-                ExtraCond::NonDomain
+            Some(CompiledRuleSet::Domain(None)) => ExtraCond::Never,
+            Some(CompiledRuleSet::IpOnly) => ExtraCond::NonDomain,
+            Some(CompiledRuleSet::Mixed(Some(set))) => {
+                ExtraCond::Or(vec![ExtraCond::DomainSet(set.clone()), ExtraCond::NonDomain])
             }
-            Some(CompiledRuleSet::Classical(items)) => {
-                if items.is_empty() {
-                    ExtraCond::NonDomain
-                } else {
-                    ExtraCond::Or(items.clone())
-                }
-            }
+            Some(CompiledRuleSet::Mixed(None)) => ExtraCond::NonDomain,
+            Some(CompiledRuleSet::Classical(items)) => match items.as_slice() {
+                [] => ExtraCond::Never,
+                [ExtraCond::NonDomain] => ExtraCond::NonDomain,
+                _ => ExtraCond::Or(items.clone()),
+            },
             Some(CompiledRuleSet::OpaqueDomain) | None => ExtraCond::OpaqueDomain,
         },
         Cond::GeoSite(_)
@@ -309,11 +332,10 @@ fn compile_cond(
         | Cond::UserAgent(_)
         | Cond::Script { .. } => ExtraCond::OpaqueDomain,
         Cond::And(children) => {
-            let items: Vec<_> = children
-                .iter()
-                .map(|c| compile_cond(c, false, sets))
-                .collect();
-            if items.iter().all(|c| *c == ExtraCond::NonDomain) {
+            let items: Vec<_> = children.iter().map(|c| compile_cond(c, sets)).collect();
+            if items.contains(&ExtraCond::Never) {
+                ExtraCond::Never
+            } else if items.iter().all(|c| *c == ExtraCond::NonDomain) {
                 ExtraCond::NonDomain
             } else {
                 ExtraCond::And(items)
@@ -322,23 +344,22 @@ fn compile_cond(
         Cond::Or(children) => {
             let items: Vec<_> = children
                 .iter()
-                .map(|c| compile_cond(c, false, sets))
+                .map(|c| compile_cond(c, sets))
+                .filter(|c| *c != ExtraCond::Never)
                 .collect();
-            if items.iter().all(|c| *c == ExtraCond::NonDomain) {
+            if items.is_empty() {
+                ExtraCond::Never
+            } else if items.iter().all(|c| *c == ExtraCond::NonDomain) {
                 ExtraCond::NonDomain
             } else {
                 ExtraCond::Or(items)
             }
         }
-        Cond::Not(inner) => {
-            let compiled = compile_cond(inner, false, sets);
-            if compiled == ExtraCond::NonDomain {
-                ExtraCond::NonDomain
-            } else {
-                ExtraCond::Not(Box::new(compiled))
-            }
-        }
-        Cond::Flagged { cond, src, .. } => compile_cond(cond, *src, sets),
+        Cond::Not(inner) => match compile_cond(inner, sets) {
+            ExtraCond::NonDomain => ExtraCond::NonDomain,
+            compiled => ExtraCond::Not(Box::new(compiled)),
+        },
+        Cond::Flagged { cond, .. } => compile_cond(cond, sets),
         _ => ExtraCond::NonDomain,
     }
 }
@@ -379,15 +400,10 @@ impl Domains {
                 }
                 continue;
             };
-            if rule.src {
-                continue;
-            }
             if matches!(rule.cond, Cond::Domain(_) | Cond::DomainSuffix(_)) {
                 let (table, raw_name) = match &rule.cond {
                     Cond::Domain(name) => (&mut domains.by_name, name.as_str()),
-                    Cond::DomainSuffix(name) => {
-                        (&mut domains.by_suffix, name.trim_start_matches('.'))
-                    }
+                    Cond::DomainSuffix(name) => (&mut domains.by_suffix, name.as_str()),
                     _ => unreachable!(),
                 };
                 let Some(key) = normalized(raw_name) else {
@@ -401,6 +417,7 @@ impl Domains {
                     {
                         Route::Host
                     }
+                    "DIRECT" => Route::DirectProtected,
                     target if declared.contains(target) => {
                         exits.insert(target.to_owned());
                         Route::Proxy(Arc::from(target))
@@ -410,12 +427,13 @@ impl Domains {
                 table.entry(key).or_insert((index, route));
                 continue;
             }
-            let compiled = compile_cond(&rule.cond, false, &sets);
-            if compiled == ExtraCond::NonDomain {
+            let compiled = compile_cond(&rule.cond, &sets);
+            if matches!(compiled, ExtraCond::NonDomain | ExtraCond::Never) {
                 continue;
             }
             let route = match rule.target.as_str() {
                 "REJECT" | "REJECT-DROP" => Route::Reject,
+                "DIRECT" => Route::DirectProtected,
                 target if declared.contains(target) => {
                     exits.insert(target.to_owned());
                     Route::Proxy(Arc::from(target))
@@ -450,14 +468,16 @@ impl Domains {
             }
             match cond.eval(&name) {
                 Tri::True => {
-                    return if host_shadowed && *route == Route::Host {
+                    return if *route == Route::DirectProtected
+                        || (host_shadowed && *route == Route::Host)
+                    {
                         &Route::Protected
                     } else {
                         route
                     };
                 }
                 Tri::Unknown => {
-                    if *route != Route::Host {
+                    if !matches!(route, Route::Host | Route::DirectProtected) {
                         host_shadowed = true;
                     }
                 }
@@ -466,6 +486,7 @@ impl Domains {
         }
         match selected {
             Some((_, Route::Host)) if host_shadowed => &Route::Protected,
+            Some((_, Route::DirectProtected)) => &Route::Protected,
             Some((_, route)) => route,
             None => &Route::Protected,
         }
@@ -897,6 +918,64 @@ rules:
             opaque_domains.route("git.late.corp.test"),
             &Route::Protected
         );
+    }
+
+    #[test]
+    fn host_dns_matches_concord_for_omitted_behavior_negation_src_and_leading_dot() {
+        let yaml = br#"
+proxies:
+  - {name: Exit, type: socks5, server: 127.0.0.1, port: 1}
+rule-providers:
+  auto_classical:
+    TYPE: inline
+    PAYLOAD: ['DOMAIN-KEYWORD,secret']
+  empty_set:
+    type: inline
+    behavior: domain
+    payload: []
+  mixed_classical:
+    type: inline
+    payload: ['DOMAIN,only-a.corp.test', 'DST-PORT,8443']
+rules:
+  - RULE-SET,auto_classical,REJECT
+  - DOMAIN-KEYWORD,src-tagged,Exit,src
+  - DOMAIN-SUFFIX,.leading-dot.test,DIRECT
+  - GEOSITE,apple,DIRECT
+  - DOMAIN-SUFFIX,corp.test,DIRECT
+  - NOT,((RULE-SET,mixed_classical)),Exit
+  - DOMAIN-SUFFIX,after-mixed.test,DIRECT
+  - MATCH,Exit
+"#;
+        let (raw, _) = crate::read_profile(yaml).unwrap();
+        let declared = HashSet::from(["Exit"]);
+        let (domains, _) = Domains::compile(&raw, usize::MAX, &declared);
+        // Omitted behavior with rule lines auto-detects as classical and blocks Route::Host.
+        assert_eq!(domains.route("api.secret.corp.test"), &Route::Reject);
+        // `,src` on a domain rule still matches target hostnames in Concord.
+        assert_eq!(
+            domains.route("api.src-tagged.corp.test"),
+            &Route::Proxy(Arc::from("Exit"))
+        );
+        // Leading dot `.leading-dot.test` never matches in Concord, so must not grant Mac DNS.
+        assert_eq!(domains.route("a.leading-dot.test"), &Route::Protected);
+        // Earlier unknown DIRECT rule (GEOSITE,apple,DIRECT) must not strip Mac DNS from corp.test.
+        assert_eq!(domains.route("git.corp.test"), &Route::Host);
+        // Negating a classical set with a port rule is Unknown (shadows Host, not false True).
+        assert_eq!(domains.route("git.after-mixed.test"), &Route::Protected);
+
+        // Negating an impossible domain condition or empty rule-set matches everything in Concord.
+        for all_match_rule in ["NOT,((DOMAIN,1.2.3.4)),Exit", "NOT,((RULE-SET,empty_set)),Exit"] {
+            let text = format!(
+                "proxies:\n  - {{name: Exit, type: socks5, server: 127.0.0.1, port: 1}}\nrule-providers:\n  empty_set: {{type: inline, behavior: domain, payload: []}}\nrules:\n  - {all_match_rule}\n  - DOMAIN-SUFFIX,corp.test,DIRECT\n  - MATCH,Exit\n"
+            );
+            let (raw, _) = crate::read_profile(text.as_bytes()).unwrap();
+            let (compiled, _) = Domains::compile(&raw, usize::MAX, &declared);
+            assert_eq!(
+                compiled.route("git.corp.test"),
+                &Route::Proxy(Arc::from("Exit")),
+                "{all_match_rule}"
+            );
+        }
     }
 
     #[test]
