@@ -16,6 +16,7 @@ concord-common = { path = "concord/crates/common" }
 concord-config = { path = "concord/crates/config" }
 concord-engine = { path = "concord/crates/engine" }
 concord-net = { path = "concord/crates/net" }
+concord-rules = { path = "concord/crates/rules" }
 concord-tunnel = { path = "concord/crates/tunnel" }
 concord-netstack = { path = "concord/crates/netstack" }
 socket2 = "0.6"

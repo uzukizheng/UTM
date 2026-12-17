@@ -213,6 +213,11 @@ async fn judge(
         }
         return Ok(Target::Send(Aim::Given(dst), Via::Device));
     }
+    let guard_host = runtime.upstreams.policy.guard_direct_host
+        && crate::runtime::guest_packet(&flow.meta.inbound);
+    let reject_host_ip = || -> io::Error {
+        CoreError::Rejected("direct egress blocked by packet policy".into()).into()
+    };
     let subnets = mesh.filter(|mesh| mesh.has_subnets());
     let routed = |ip| Some((ip, subnets?.subnet(ip)?));
     let cx = DialCx::new(env, Initiator::Direct, None).with_trace(Some(&flow.timing));
@@ -227,16 +232,30 @@ async fn judge(
         if let Some((ip, owner)) = routed(ip) {
             return Ok(Target::Mesh(ip, owner));
         }
+        if guard_host && crate::route::is_forbidden_direct_ip(ip) {
+            return Err(reject_host_ip());
+        }
         let dst = Address::Socket(SocketAddr::new(ip, dst.port()));
         return Ok(Target::Send(Aim::Given(dst), Via::Device));
     }
-    if subnets.is_none() {
+    if subnets.is_none() && !guard_host {
         return Ok(Target::Send(Aim::Given(dst), Via::Device));
     }
     let found = candidates(&cx, &dst, version).await?;
     let mut every = found.ips().v4.iter().chain(&found.ips().v6).copied();
     if let Some((ip, owner)) = every.find_map(routed) {
         return Ok(Target::Mesh(ip, owner));
+    }
+    if guard_host
+        && found
+            .ips()
+            .v4
+            .iter()
+            .chain(&found.ips().v6)
+            .copied()
+            .any(crate::route::is_forbidden_direct_ip)
+    {
+        return Err(reject_host_ip());
     }
     Ok(Target::Send(Aim::Found(found), Via::Device))
 }

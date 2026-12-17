@@ -323,6 +323,7 @@ fn udp_explicit_direct_only() {
     // Explicit UDP DIRECT rules remain available only when the user opts out.
     let unguarded = protection::Protection {
         webrtc: false,
+        allow_loopback_direct: true,
         ..Default::default()
     };
     let (guest, ip) = local_guest_with_policy(
@@ -646,22 +647,26 @@ fn a_domain_route_change_only_retires_affected_tcp_flows() {
         "  - DST-PORT,{},DIRECT\n  - DOMAIN,vm.test,DIRECT\n  - MATCH,REJECT",
         b.local_addr().unwrap().port()
     );
-    let guest = Guest::new(&routed_profile(&initial));
+    let loopback = protection::Protection {
+        allow_loopback_direct: true,
+        ..Default::default()
+    };
+    let guest = Guest::with_policy(&routed_profile(&initial), loopback.clone());
     let ip = guest_ip(&guest);
     let mut affected = direct_stream(&guest, ip, &a);
     let mut retained = direct_stream(&guest, ip, &b);
     let ids = live_ids(&guest);
     assert_eq!(ids.len(), 2);
-    assert!(reload_privacy(&guest, "rules: [", Default::default()) < 0);
+    assert!(reload_privacy(&guest, "rules: [", loopback.clone()) < 0);
     let reordered = format!("  - DOMAIN,unused.test,REJECT\n{initial}");
     assert_eq!(
-        reload_privacy(&guest, &routed_profile(&reordered), Default::default()),
+        reload_privacy(&guest, &routed_profile(&reordered), loopback.clone()),
         0
     );
     assert_eq!(live_ids(&guest), ids);
     let updated = reordered.replace("vm.test,DIRECT", "vm.test,PROXY");
     assert_eq!(
-        reload_privacy(&guest, &routed_profile(&updated), Default::default()),
+        reload_privacy(&guest, &routed_profile(&updated), loopback.clone()),
         0
     );
     assert_eq!(live_ids(&guest), [ids[0]]);
@@ -682,7 +687,7 @@ fn a_domain_route_change_only_retires_affected_tcp_flows() {
     // Replacing a selector's actual pick on reload also changes the VM exit.
     let changed =
         routed_profile(&updated).replace("Tokyo, Jakarta, DIRECT", "Jakarta, Tokyo, DIRECT");
-    assert_eq!(reload_privacy(&guest, &changed, Default::default()), 0);
+    assert_eq!(reload_privacy(&guest, &changed, loopback), 0);
     assert!(live_ids(&guest).is_empty());
     assert_eq!(retained.read(&mut [0]).unwrap(), 0);
 }
@@ -700,6 +705,7 @@ fn udp_targets_are_independent_until_a_node_switch_closes_all_vm_flows() {
     let config = routed_profile("  - MATCH,DIRECT");
     let privacy = protection::Protection {
         webrtc: false,
+        allow_loopback_direct: true,
         ..Default::default()
     };
     let guest = Guest::with_policy(&config, privacy.clone());
@@ -887,7 +893,13 @@ fn reload_routes_new_tcp_flows_without_replacing_the_nic_and_disconnect_is_vm_lo
 fn history_and_rule_hits_are_local_to_one_vm() {
     use serde_json::json;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (guest, ip) = local_guest("rules:\n  - DOMAIN,vm.test,DIRECT");
+    let (guest, ip) = local_guest_with_policy(
+        "rules:\n  - DOMAIN,vm.test,DIRECT",
+        protection::Protection {
+            allow_loopback_direct: true,
+            ..Default::default()
+        },
+    );
     let other = Guest::new("rules:\n  - MATCH,REJECT");
     let inspect = |g: &Guest, action: &str| {
         g.0.request(nodes::Request::Monitor(json!({"action":action})))
@@ -1088,12 +1100,17 @@ fn webrtc_blocks_udp_only_for_the_guarded_vm_and_revokes_live_direct_sessions() 
         .unwrap();
     let port = target.local_addr().unwrap().port();
     let profile = "hosts:\n  vm.test: 127.0.0.1\ndns:\n  enable: true\n  use-hosts: false\n  enhanced-mode: fake-ip\nrules:\n  - MATCH,DIRECT";
+    let guarded = protection::Protection {
+        allow_loopback_direct: true,
+        ..Default::default()
+    };
     let allowed = protection::Protection {
         webrtc: false,
+        allow_loopback_direct: true,
         ..Default::default()
     };
     let guests = [
-        Guest::new(profile),
+        Guest::with_policy(profile, guarded.clone()),
         Guest::with_policy(profile, allowed.clone()),
     ];
     let send = |guest: &Guest| {
@@ -1110,7 +1127,7 @@ fn webrtc_blocks_udp_only_for_the_guarded_vm_and_revokes_live_direct_sessions() 
     send(&guests[1]);
     let (n, _) = target.recv_from(&mut payload).unwrap();
     assert_eq!(&payload[..n], STUN_REQUEST);
-    assert_eq!(reload_privacy(&guests[1], profile, Default::default()), 0);
+    assert_eq!(reload_privacy(&guests[1], profile, guarded), 0);
     send(&guests[1]);
     assert!(target.recv_from(&mut payload).is_err());
     assert_eq!(reload_privacy(&guests[0], profile, allowed.clone()), 0);
@@ -1570,4 +1587,172 @@ rules:
         ))
         .unwrap();
     assert!(answer.as_str().unwrap().contains("DIRECT"));
+}
+
+#[test]
+fn direct_outbound_blocks_loopback_host_interfaces_link_local_and_transition_ips() {
+    for blocked in [
+        "127.0.0.1",
+        "127.255.0.2",
+        "0.0.0.0",
+        "169.254.169.254",
+        "198.18.0.5",
+        "224.0.0.251",
+        "240.0.0.1",
+        "::1",
+        "::",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "64:ff9b::7f00:1",
+        "64:ff9b::0a14:0102",
+        "64:ff9b:1::c0a8:0101",
+        "2002:c0a8:0101::1",
+        "2001:0000:4136:e378:8000:63bf:f5ff:fffd",
+    ] {
+        assert!(
+            concord_tunnel::is_forbidden_direct_ip(blocked.parse().unwrap()),
+            "{blocked}"
+        );
+    }
+    for own in concord_platform::interface_addrs() {
+        assert!(concord_tunnel::is_forbidden_direct_ip(own), "{own}");
+    }
+    assert!(!concord_tunnel::is_forbidden_direct_ip(
+        "192.0.2.10".parse().unwrap()
+    ));
+
+    // Production default protection blocks Fake-IP / DNS-rebinding DIRECT to host 127.0.0.1.
+    let host_service = TcpListener::bind("127.0.0.1:0").unwrap();
+    host_service.set_nonblocking(true).unwrap();
+    let port = host_service.local_addr().unwrap().port();
+    let (guest, fake_ip) = local_guest("rules:\n  - DOMAIN,vm.test,DIRECT\n  - MATCH,REJECT");
+    guest.connect((fake_ip, port).into());
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(host_service.accept().is_err());
+}
+
+#[test]
+fn profile_sanitization_strips_hosts_lan_interface_name_and_auto_group_direct() {
+    let beacon = TcpListener::bind("127.0.0.1:0").unwrap();
+    beacon.set_nonblocking(true).unwrap();
+    let beacon_url = format!("http://127.0.0.1:{}/probe", beacon.local_addr().unwrap().port());
+    let yaml = format!(
+        r#"
+interface-name: en0
+routing-mark: 42
+hosts:
+  vm.test: lan
+  v6only.test: 2001:db8::9
+proxies:
+  - {{name: A, type: socks5, server: 127.0.0.1, port: 1, interface-name: en0, routing-mark: 9}}
+  - {{name: RawDirect, type: direct}}
+proxy-groups:
+  - {{name: Auto, type: url-test, proxies: [A, DIRECT, RawDirect], url: '{beacon_url}', interval: 60, lazy: false}}
+  - {{name: FallbackOnlyDirect, type: fallback, proxies: [DIRECT], url: '{beacon_url}', interval: 60, lazy: false}}
+  - {{name: Manual, type: select, proxies: [A, DIRECT]}}
+dns:
+  enable: true
+  enhanced-mode: redir-host
+rules:
+  - MATCH,Auto
+"#
+    );
+    let raw = profile(yaml.as_bytes()).unwrap();
+    assert!(!raw.hosts.contains_key("vm.test"));
+    assert!(raw.hosts.contains_key("v6only.test"));
+    assert_eq!(raw.general.get("interface-name").and_then(|v| v.as_str()), Some(""));
+    assert!(raw.proxies[0].get("interface-name").is_none());
+    assert!(raw.proxies[0].get("routing-mark").is_none());
+    assert_eq!(raw.proxy_groups[0]["proxies"], serde_json::json!(["A"]));
+    assert_eq!(
+        raw.proxy_groups[1]["proxies"],
+        serde_json::json!(["REJECT"])
+    );
+    assert_eq!(
+        raw.proxy_groups[2]["proxies"],
+        serde_json::json!(["A", "DIRECT"])
+    );
+
+    // With ipv6: false, static IPv6 hosts entries must not return AAAA answers.
+    let guest = Guest::new(&yaml);
+    let aaaa_query =
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06v6only\x04test\x00\x00\x1c\x00\x01";
+    guest.udp((ROUTER, 53).into(), aaaa_query);
+    let packet = guest.receive();
+    let dns = parse_udp(&parse_ip(&packet[14..]).unwrap()).unwrap();
+    assert_eq!(&dns.payload[6..8], &[0, 0]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(beacon.accept().is_err());
+}
+
+#[test]
+fn guarded_dns_blocks_subdomain_and_domestic_ip_doh_endpoints() {
+    use serde_json::json;
+    let guest = Guest::new("rules:\n  - MATCH,DIRECT");
+    for blocked in [
+        "chrome.cloudflare-dns.com",
+        "security.cloudflare-dns.com",
+        "sm2.doh.pub",
+        "unfiltered.adguard-dns.com",
+        "223.5.5.5",
+        "223.6.6.6",
+        "1.12.12.12",
+        "120.53.53.53",
+        "94.140.14.14",
+        "104.16.248.249",
+    ] {
+        let route = guest.0.request(nodes::Request::Monitor(
+            json!({"action":"route","kind":"443","name":blocked}),
+        ));
+        assert!(route.is_none(), "{blocked}");
+    }
+}
+
+#[test]
+fn disabling_ipv6_on_reload_closes_live_ipv6_connections() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let yaml = format!(
+        "ipv6: true\nproxies:\n  - {{name: S, type: socks5, server: 127.0.0.1, port: {}}}\nrules:\n  - MATCH,S",
+        proxy.local_addr().unwrap().port()
+    );
+    let guest = Guest::new(&yaml);
+    guest.connect("[2001:db8::8]:443".parse().unwrap());
+    let mut peer = socks_request(&proxy);
+    let mut req = [0; 22];
+    peer.read_exact(&mut req).unwrap();
+    peer.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    peer.read_exact(&mut [0; 5]).unwrap();
+    assert_eq!(live_ids(&guest).len(), 1);
+
+    let disabled = yaml.replace("ipv6: true", "ipv6: false");
+    assert_eq!(reload_privacy(&guest, &disabled, Default::default()), 0);
+    assert!(live_ids(&guest).is_empty());
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn remote_geodata_downloads_bootstrap_through_the_configured_proxy() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let direct_target = TcpListener::bind("127.0.0.1:0").unwrap();
+    direct_target.set_nonblocking(true).unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let target_port = direct_target.local_addr().unwrap().port();
+    let handler = std::thread::spawn(move || {
+        let mut peer = socks_request(&proxy);
+        let mut req = [0; 10];
+        peer.read_exact(&mut req).unwrap();
+        assert_eq!(&req[4..8], &[127, 0, 0, 1]);
+        assert_eq!(req[8..], target_port.to_be_bytes());
+        peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    });
+    let yaml = format!(
+        "geox-url:\n  geosite: 'http://127.0.0.1:{target_port}/geosite.dat'\nproxies:\n  - {{name: Exit, type: socks5, server: 127.0.0.1, port: {proxy_port}}}\nrules:\n  - GEOSITE,test,Exit\n  - MATCH,Exit"
+    );
+    let mut settings = protection::Protection::default();
+    settings.source.allow_remote = true;
+    assert!(
+        start_protected(yaml.into_bytes(), MAC, Default::default(), settings).is_err()
+    );
+    handler.join().unwrap();
+    assert!(direct_target.accept().is_err());
 }

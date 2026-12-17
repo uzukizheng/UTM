@@ -12,6 +12,9 @@ use std::time::Duration;
 // evaluations to select an explicit IP or catch-all DIRECT rule, never infer
 // permission from a port, transport, default, or proxy group.
 pub(crate) async fn permits_echo(tunnel: &Tunnel, source: IpAddr, dest: IpAddr) -> bool {
+    if concord_tunnel::is_forbidden_direct_ip(dest) {
+        return false;
+    }
     for network in [Network::Tcp, Network::Udp] {
         let mut inbound = InboundInfo::new(InboundKind::Tun);
         inbound.name = Arc::from("UTM");
@@ -59,11 +62,7 @@ impl Ethernet {
             return None;
         }
         let runtime = self.tunnel.runtime()?;
-        if runtime.dns.is_fake_ip(dst)
-            || dst.is_multicast()
-            || dst.is_loopback()
-            || dst.is_unspecified()
-        {
+        if runtime.dns.is_fake_ip(dst) || concord_tunnel::is_forbidden_direct_ip(dst) {
             return None;
         }
         let permit = self.probes.clone().try_acquire_owned().ok()?;

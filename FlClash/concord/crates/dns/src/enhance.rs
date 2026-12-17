@@ -240,8 +240,13 @@ impl Resolver {
         let query = asked.query();
         let mut resp = msg::empty_answer(asked.message());
         match query.query_type {
-            RecordType::A | RecordType::AAAA => {
+            RecordType::A => {
                 self.push_ips(&mut resp, query, host, &record.ips, HOSTS_TTL);
+            }
+            RecordType::AAAA => {
+                if self.enhancer.ipv6 {
+                    self.push_ips(&mut resp, query, host, &record.ips, HOSTS_TTL);
+                }
             }
             RecordType::CNAME => {
                 if let Some(cname) = msg::cname_record(&query.name, HOSTS_TTL, &record.domain) {

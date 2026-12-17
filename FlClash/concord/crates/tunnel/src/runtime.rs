@@ -256,6 +256,7 @@ pub struct PacketPolicy {
     pub https_resolvers: Arc<std::collections::HashSet<String>>,
     pub guard_dns: bool,
     pub guard_webrtc: bool,
+    pub guard_direct_host: bool,
 }
 
 pub(crate) struct Inner {
@@ -410,6 +411,22 @@ impl Tunnel {
         !concord_common::sync::lock(&self.inner.next_policy)
             .0
             .local_only
+    }
+
+    /// Default outbound for unpinned resource downloads when a packet policy is active.
+    pub fn resource_proxy(&self) -> Option<Arc<str>> {
+        let policy = concord_common::sync::lock(&self.inner.next_policy)
+            .0
+            .clone();
+        if policy.local_only {
+            return Some(Arc::from("REJECT"));
+        }
+        let proxy = policy.dns_proxy?;
+        if &*proxy == "REJECT" {
+            return Some(proxy);
+        }
+        let runtime = self.runtime()?;
+        runtime.outbounds.node(&proxy).is_some().then_some(proxy)
     }
 
     pub fn set_interceptor(&self, interceptor: Arc<dyn ConnInterceptor>) {

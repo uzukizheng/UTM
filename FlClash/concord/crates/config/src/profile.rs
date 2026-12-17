@@ -80,7 +80,15 @@ pub struct Profile {
 
 impl Profile {
     pub fn rejected_empty() -> Profile {
-        let raw = RawConfig::default();
+        let mut raw = RawConfig::default();
+        raw.dns.insert("enable".into(), true.into());
+        raw.dns.insert("use-system-hosts".into(), false.into());
+        raw.dns.insert(
+            "nameserver".into(),
+            serde_json::json!(["https://1.1.1.1/dns-query"]),
+        );
+        raw.dns
+            .insert("default-nameserver".into(), serde_json::json!(["1.1.1.1"]));
         let mut profile =
             load_raw(raw, &LoadOptions::default()).unwrap_or_else(|_| Profile::bare());
         profile.refuse_all = true;

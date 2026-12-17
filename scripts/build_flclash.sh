@@ -17,7 +17,9 @@ export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 if [ "${DEVELOPER_DIR:-}" = "$(env -u DEVELOPER_DIR xcode-select -p)" ]; then
     unset DEVELOPER_DIR
 fi
-for arch in ${ARCHS:-$(uname -m)}; do
+ARCH_LIST="${ARCHS:-$(uname -m)}"
+set --
+for arch in $ARCH_LIST; do
     if [ "$arch" = "$(uname -m)" ]; then
         cargo build --release --locked
         library=target/release/libutm_flclash.a

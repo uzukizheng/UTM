@@ -256,6 +256,83 @@ pub(crate) async fn lookup_process(flow: &mut FlowState, runtime: &Runtime) {
         .put(key, flow.process.clone(), Instant::now());
 }
 
+/// True when `ip` targets loopback, link-local/metadata, multicast, unspecified,
+/// Fake-IP benchmarking space, the host's own network interfaces, or an IPv6
+/// transition address (NAT64, 6to4, Teredo, ISATAP, IPv4-mapped) wrapping a
+/// forbidden or private IPv4 address.
+pub fn is_forbidden_direct_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    fn forbidden_v4(v4: Ipv4Addr) -> bool {
+        let [o0, o1, _, _] = v4.octets();
+        v4.is_loopback()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || v4.is_link_local()
+            || o0 == 0
+            || o0 >= 240
+            || (o0 == 198 && (o1 & 0xfe) == 18)
+    }
+    fn private_or_cgnat_v4(v4: Ipv4Addr) -> bool {
+        let [o0, o1, _, _] = v4.octets();
+        v4.is_private() || (o0 == 100 && (o1 & 0xc0) == 64)
+    }
+    fn transition_v4(v6: Ipv6Addr) -> Option<(Ipv4Addr, bool)> {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return Some((v4, false));
+        }
+        let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
+        if [s0, s1, s2, s3, s4, s5] == [0; 6] && (s6 != 0 || s7 > 1) {
+            return Some((Ipv4Addr::from((u32::from(s6) << 16) | u32::from(s7)), true));
+        }
+        if (s0 == 0x0064 && s1 == 0xff9b && [s2, s3, s4, s5] == [0; 4])
+            || (s0 == 0x0064 && s1 == 0xff9b && s2 == 1)
+        {
+            return Some((Ipv4Addr::from((u32::from(s6) << 16) | u32::from(s7)), true));
+        }
+        if s0 == 0x2002 {
+            return Some((Ipv4Addr::from((u32::from(s1) << 16) | u32::from(s2)), true));
+        }
+        if s0 == 0x2001 && s1 == 0x0000 {
+            let raw = ((u32::from(s6) << 16) | u32::from(s7)) ^ 0xffff_ffff;
+            return Some((Ipv4Addr::from(raw), true));
+        }
+        if (s4 & 0xfdff) == 0 && s5 == 0x5efe {
+            return Some((Ipv4Addr::from((u32::from(s6) << 16) | u32::from(s7)), true));
+        }
+        None
+    }
+    let canonical = match ip {
+        IpAddr::V6(v6) => match transition_v4(v6) {
+            Some((v4, tunnelled)) => {
+                if forbidden_v4(v4) || (tunnelled && private_or_cgnat_v4(v4)) {
+                    return true;
+                }
+                IpAddr::V4(v4)
+            }
+            None => {
+                if v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || v6.is_unicast_link_local()
+                {
+                    return true;
+                }
+                IpAddr::V6(v6)
+            }
+        },
+        IpAddr::V4(v4) => {
+            if forbidden_v4(v4) {
+                return true;
+            }
+            IpAddr::V4(v4)
+        }
+    };
+    concord_platform::interface_addrs()
+        .into_iter()
+        .any(|own| own.to_canonical() == canonical)
+}
+
 /// Evaluate the resolved outbound, including nested groups, aliases and Smart
 /// retries. Only VM packets and the protected resolver are subject to this veto.
 pub(crate) fn enforce_packet_policy(
@@ -271,9 +348,20 @@ pub(crate) fn enforce_packet_policy(
         concord_common::InboundKind::Tun => {
             let port = flow.meta.dst.port();
             let resolver = |name: &str| {
-                policy
-                    .https_resolvers
-                    .contains(&name.trim_end_matches('.').to_ascii_lowercase())
+                let host = name.trim_end_matches('.').to_ascii_lowercase();
+                if policy.https_resolvers.contains(&host) {
+                    return true;
+                }
+                if host.parse::<std::net::IpAddr>().is_err() {
+                    let mut rest = host.as_str();
+                    while let Some((_, parent)) = rest.split_once('.') {
+                        if policy.https_resolvers.contains(parent) {
+                            return true;
+                        }
+                        rest = parent;
+                    }
+                }
+                false
             };
             let doh = port == 443
                 && policy.guard_dns
@@ -286,11 +374,15 @@ pub(crate) fn enforce_packet_policy(
                         .ip()
                         .or(flow.dst_ip)
                         .is_some_and(|ip| resolver(&ip.to_string())));
+            let host_ip = policy.guard_direct_host
+                && (flow.meta.dst.ip().is_some_and(is_forbidden_direct_ip)
+                    || flow.dst_ip.is_some_and(is_forbidden_direct_ip));
             (policy.guard_webrtc
                 && (flow.meta.network == Network::Udp
                     || matches!(port, 3478 | 5349 | 19302..=19309)))
                 || (policy.guard_dns && matches!(port, 53 | 853 | 784 | 8853))
                 || doh
+                || host_ip
         }
         concord_common::InboundKind::Inner => flow.special_proxy.as_deref().is_some_and(|name| {
             policy.dns_proxy.as_deref() == Some(name) || policy.dns_routes.contains(name)

@@ -66,9 +66,14 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
         "external-controller",
         "allow-lan",
         "memory-watchdog",
+        "interface-name",
+        "routing-mark",
     ] {
-        raw.general
-            .insert(key.into(), defaults.general[key].clone());
+        if let Some(default) = defaults.general.get(key) {
+            raw.general.insert(key.into(), default.clone());
+        } else {
+            raw.general.remove(key);
+        }
     }
     raw.general.insert("find-process-mode".into(), "off".into());
     raw.general.insert("ipv6".into(), ipv6.into());
@@ -76,6 +81,80 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
         raw.dns.insert("ipv6".into(), false.into());
     }
     raw.dns.insert("listen".into(), "".into());
+    raw.hosts.retain(|_, value| {
+        let is_lan = |v: &serde_json::Value| {
+            v.as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("lan"))
+        };
+        !is_lan(value)
+            && !value
+                .as_array()
+                .is_some_and(|items| items.iter().any(is_lan))
+    });
+    for proxy in &mut raw.proxies {
+        proxy.remove("interface-name");
+        proxy.remove("routing-mark");
+    }
+    for provider in raw.proxy_providers.values_mut() {
+        if let Some(over) = provider.get_mut("override").and_then(|v| v.as_object_mut()) {
+            over.remove("interface-name");
+            over.remove("routing-mark");
+        }
+    }
+    let direct_nodes: std::collections::HashSet<String> = raw
+        .proxies
+        .iter()
+        .filter_map(|p| {
+            let kind = p.get("type")?.as_str()?;
+            kind.eq_ignore_ascii_case("direct")
+                .then(|| p.get("name")?.as_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect();
+    for group in &mut raw.proxy_groups {
+        let auto = group
+            .get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|kind| !kind.eq_ignore_ascii_case("select"));
+        if !auto {
+            continue;
+        }
+        let uses_providers = group
+            .get("use")
+            .and_then(|v| v.as_array())
+            .is_some_and(|u| !u.is_empty())
+            || group
+                .get("include-all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || group
+                .get("include-all-proxies")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || group
+                .get("include-all-providers")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if let Some(list) = group.get_mut("proxies").and_then(|v| v.as_array_mut())
+            && !list.is_empty()
+        {
+            list.retain(|entry| {
+                entry.as_str().is_none_or(|name| {
+                    !name.eq_ignore_ascii_case("DIRECT") && !direct_nodes.contains(name)
+                })
+            });
+            if list.is_empty() && !uses_providers {
+                list.push(serde_json::Value::String("REJECT".into()));
+            }
+        }
+        if uses_providers {
+            let excluded = match group.get("exclude-type").and_then(|v| v.as_str()) {
+                Some(existing) if !existing.trim().is_empty() => format!("{existing}|direct"),
+                _ => "direct".to_owned(),
+            };
+            group.insert("exclude-type".into(), excluded.into());
+        }
+    }
     raw.tun = defaults.tun;
     raw.mesh.clear();
     raw.mitm = defaults.mitm;
@@ -91,6 +170,42 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
         raw.general.remove(key);
     }
     Ok((raw, has_dns))
+}
+
+fn bootstrap_profile(raw: &RawConfig) -> Option<RawConfig> {
+    if raw.proxies.is_empty() {
+        return None;
+    }
+    let mut boot = RawConfig {
+        general: raw.general.clone(),
+        dns: raw.dns.clone(),
+        hosts: raw.hosts.clone(),
+        tls: raw.tls.clone(),
+        proxies: raw.proxies.clone(),
+        proxy_groups: raw.proxy_groups.clone(),
+        ..RawConfig::default()
+    };
+    for group in &mut boot.proxy_groups {
+        group.remove("use");
+        group.remove("include-all-providers");
+        let has_all = group
+            .get("include-all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || group
+                .get("include-all-proxies")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let empty = group
+            .get("proxies")
+            .and_then(|v| v.as_array())
+            .is_none_or(Vec::is_empty);
+        if empty && !has_all {
+            group.insert("proxies".into(), serde_json::json!(["REJECT"]));
+        }
+    }
+    boot.rules.push("MATCH,REJECT");
+    Some(boot)
 }
 
 async fn install(engine: &Arc<Engine>, raw: RawConfig, selected: nodes::Picks) -> Result<(), i32> {
@@ -154,6 +269,11 @@ impl Link {
         let stop = CancellationToken::new();
         let configure = async {
             engine.init_async(path, 0).await.map_err(|_| START_FAILED)?;
+            if !policy.packet.local_only
+                && let Some(boot) = bootstrap_profile(&raw)
+            {
+                let _ = install(&engine, boot, selected.clone()).await;
+            }
             install(&engine, raw, selected).await?;
             engine.set_rule_stats_enabled(true);
             // No system TUN or host listeners.
@@ -388,12 +508,14 @@ pub unsafe extern "C" fn utm_flclash_start(
 /// The caller must pass a live handle returned by utm_flclash_start exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn utm_flclash_stop(session: *mut Session) {
-    if !session.is_null() {
-        // SAFETY: exclusive ownership returns to Rust at the end of the VM's lifetime.
-        let session = unsafe { Box::from_raw(session) };
-        session.stop.cancel();
-        let _ = session.thread.join();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !session.is_null() {
+            // SAFETY: exclusive ownership returns to Rust at the end of the VM's lifetime.
+            let session = unsafe { Box::from_raw(session) };
+            session.stop.cancel();
+            let _ = session.thread.join();
+        }
+    }));
 }
 
 #[cfg(test)]

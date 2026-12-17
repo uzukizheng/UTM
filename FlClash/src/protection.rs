@@ -19,6 +19,8 @@ pub struct Protection {
     pub webrtc: bool,
     pub proxy: String,
     pub source: crate::sources::Source,
+    #[cfg(test)]
+    pub allow_loopback_direct: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,6 +42,7 @@ impl Policy {
         self.packet.local_only != previous.packet.local_only
             || self.packet.guard_webrtc != previous.packet.guard_webrtc
             || self.packet.guard_dns != previous.packet.guard_dns
+            || self.packet.guard_direct_host != previous.packet.guard_direct_host
             || self.packet.https_resolvers != previous.packet.https_resolvers
     }
 }
@@ -51,6 +54,8 @@ impl Default for Protection {
             webrtc: true,
             proxy: String::new(),
             source: Default::default(),
+            #[cfg(test)]
+            allow_loopback_direct: false,
         }
     }
 }
@@ -90,6 +95,8 @@ impl Protection {
                 .as_str()
                 .ok_or(INVALID_PROFILE)?
                 .to_owned(),
+            #[cfg(test)]
+            allow_loopback_direct: false,
         })
     }
 
@@ -134,12 +141,17 @@ impl Protection {
         } else {
             None
         };
+        #[cfg(test)]
+        let guard_direct_host = !self.allow_loopback_direct;
+        #[cfg(not(test))]
+        let guard_direct_host = true;
         Ok(Policy {
             domains,
             packet: PacketPolicy {
                 local_only: !self.source.allow_remote,
                 guard_dns: self.dns,
                 guard_webrtc: self.webrtc,
+                guard_direct_host,
                 https_resolvers: Arc::new(if self.dns {
                     https_resolvers(raw)
                 } else {
@@ -158,24 +170,63 @@ fn https_resolvers(raw: &RawConfig) -> HashSet<String> {
     let mut hosts: HashSet<String> = [
         "cloudflare-dns.com",
         "mozilla.cloudflare-dns.com",
+        "chrome.cloudflare-dns.com",
         "one.one.one.one",
         "1.1.1.1",
         "1.0.0.1",
+        "1.1.1.2",
+        "1.0.0.2",
+        "1.1.1.3",
+        "1.0.0.3",
+        "104.16.248.249",
+        "104.16.249.249",
         "2606:4700:4700::1111",
         "2606:4700:4700::1001",
+        "2606:4700:4700::1112",
+        "2606:4700:4700::1002",
+        "2606:4700:4700::1113",
+        "2606:4700:4700::1003",
         "dns.google",
+        "dns.google.com",
+        "8888.google",
         "8.8.8.8",
         "8.8.4.4",
         "2001:4860:4860::8888",
         "2001:4860:4860::8844",
+        "quad9.net",
         "dns.quad9.net",
         "9.9.9.9",
+        "9.9.9.10",
+        "9.9.9.11",
         "149.112.112.112",
+        "149.112.112.10",
+        "149.112.112.11",
         "2620:fe::fe",
         "2620:fe::9",
+        "2620:fe::10",
+        "2620:fe::11",
+        "alidns.com",
         "dns.alidns.com",
+        "223.5.5.5",
+        "223.6.6.6",
+        "2400:3200::1",
+        "2400:3200:baba::1",
         "doh.pub",
+        "sm2.doh.pub",
+        "1.12.12.12",
+        "120.53.53.53",
+        "adguard-dns.com",
         "dns.adguard-dns.com",
+        "94.140.14.14",
+        "94.140.15.15",
+        "2a10:50c0::ad1:ff",
+        "2a10:50c0::ad2:ff",
+        "doh.opendns.com",
+        "208.67.222.222",
+        "208.67.220.220",
+        "nextdns.io",
+        "dns.nextdns.io",
+        "doh.360.cn",
     ]
     .into_iter()
     .map(str::to_owned)

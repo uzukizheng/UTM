@@ -197,7 +197,12 @@ pub(super) async fn control(
                         next.stage(&engine.packet_tunnel());
                         let enabled = raw.general["ipv6"] == true;
                         let level = crate::monitor::Monitor::profile_level(&raw);
-                        let result = crate::install(engine, raw, picks).await;
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(45),
+                            crate::install(engine, raw, picks),
+                        )
+                        .await
+                        .unwrap_or(Err(crate::START_FAILED));
                         if result.is_ok() {
                             stamp = engine.route_view().stamp;
                             refresh_routes(engine, subnet, &mut last, RouteUpdate::Installed);
@@ -207,6 +212,9 @@ pub(super) async fn control(
                             policy.stage(&engine.packet_tunnel());
                         }
                         if result.is_ok() && *ipv6.borrow() != enabled {
+                            if !enabled {
+                                switched(engine);
+                            }
                             ipv6.send_replace(enabled);
                         }
                         result
@@ -348,8 +356,10 @@ pub unsafe extern "C" fn utm_flclash_nodes(
 /// The caller returns an owned JSON string from the two functions above exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn utm_flclash_free(result: *mut c_char) {
-    if !result.is_null() {
-        // SAFETY: response allocated this string with CString::into_raw.
-        drop(unsafe { CString::from_raw(result) });
-    }
+    let _ = std::panic::catch_unwind(|| {
+        if !result.is_null() {
+            // SAFETY: response allocated this string with CString::into_raw.
+            drop(unsafe { CString::from_raw(result) });
+        }
+    });
 }

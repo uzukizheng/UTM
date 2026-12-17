@@ -66,19 +66,36 @@ impl Realm {
     }
 
     async fn stun_servers(&self, cx: &DialCx<'_>) -> io::Result<Vec<SocketAddr>> {
+        let ipv6 = cx.env.ipv6;
         let lookups = self.stun.iter().map(|server| async move {
             let (host, port) = match Address::parse(server) {
-                Some(Address::Socket(addr)) => return Ok(vec![addr]),
+                Some(Address::Socket(addr)) => {
+                    return Ok(if addr.is_ipv4() || ipv6 {
+                        vec![addr]
+                    } else {
+                        Vec::new()
+                    });
+                }
                 Some(Address::Domain(host, port)) => (host.to_string(), port),
                 None => (server.clone(), DEFAULT_STUN_PORT),
             };
             if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-                return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
+                let ip = ip.to_canonical();
+                return Ok(if ip.is_ipv4() || ipv6 {
+                    vec![SocketAddr::new(ip, port)]
+                } else {
+                    Vec::new()
+                });
             }
+            let version = if ipv6 {
+                IpVersion::Dual
+            } else {
+                IpVersion::Ipv4
+            };
             let found = cx
                 .env
                 .resolver
-                .lookup(&host, IpVersion::Dual, Initiator::Proxy)
+                .lookup(&host, version, Initiator::Proxy)
                 .await
                 .map_err(|err| context(err, format!("resolve STUN server: {server}")))?;
             Ok::<_, io::Error>(
@@ -114,7 +131,12 @@ impl Realm {
         };
         let mut families = Vec::new();
         let mut errors = Vec::new();
-        for v4 in [true, false] {
+        let allowed: &[bool] = if cx.env.ipv6 {
+            &[true, false]
+        } else {
+            &[true]
+        };
+        for &v4 in allowed {
             let wanted: Vec<SocketAddr> = servers
                 .iter()
                 .copied()

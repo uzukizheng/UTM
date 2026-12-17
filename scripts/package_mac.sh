@@ -142,8 +142,9 @@ if [ "$MODE" == "app-store" ]; then
 	cp "$SIGNED/UTM.pkg" "$OUTPUT/UTM.pkg"
 else
 	if [ "$PRODUCT_BUNDLE_PREFIX" = "com.utmapp.flclash" ]; then
-		mv "$SIGNED/UTM.app" "$SIGNED/UTM FlClash.app"
-		hdiutil create -ov -fs HFS+ -srcfolder "$SIGNED/UTM FlClash.app" -volname "UTM FlClash" "$OUTPUT/UTM-FlClash.dmg"
+		mkdir -p "$SIGNED/dmg"
+		mv "$SIGNED/UTM.app" "$SIGNED/dmg/UTM FlClash.app"
+		hdiutil create -ov -fs HFS+ -srcfolder "$SIGNED/dmg" -volname "UTM FlClash" "$OUTPUT/UTM-FlClash.dmg"
 		rm -rf "$SIGNED"
 		exit 0
 	fi

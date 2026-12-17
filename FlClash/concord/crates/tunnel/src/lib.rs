@@ -18,6 +18,7 @@ use concord_common::intercept;
 
 pub use concord_dns::HostDns;
 pub use dns_upstream::DnsUpstreams;
+pub use route::is_forbidden_direct_ip;
 pub use runtime::Parts as RuntimeParts;
 pub use runtime::{
     DEFAULT_UDP_TIMEOUT, ExplainFlow, LiveOptions, PacketPolicy, RouteExplanation, Runtime, Tunnel,

@@ -204,10 +204,12 @@ impl Fetcher for FetchAs<'_> {
         let mut hops = Vec::new();
         let exchange = async {
             for _ in 0..MAX_REDIRECTS {
+                let fallback_proxy = self.fetcher.tunnel.resource_proxy();
+                let via = request.via_proxy.as_deref().or(fallback_proxy.as_deref());
                 let stream = self
                     .fetcher
                     .tunnel
-                    .dial_inner(&hop.target.address(), request.via_proxy.as_deref())
+                    .dial_inner(&hop.target.address(), via)
                     .await
                     .map_err(dial_error)?;
                 let mut connection =
