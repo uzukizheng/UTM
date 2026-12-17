@@ -14,9 +14,17 @@ This fork links the Rust core from [FlClash 0.9.6](https://github.com/concord-ne
 2. 关机后选择「编辑 → 网络 → 网络模式 → FlClash」，只保留一张网卡。点「选择 YAML…」选择可信的本地配置，或在「配置管理…」里新建 YAML 并点「使用」，保存后启动。客机使用 DHCP，测试时请停用客机内的其他代理。
 3. 每台虚拟机独立保存 YAML 的只读书签和节点选择。两台虚拟机可以共用一份 YAML，互相切换不会改变对方的出口，也不会修改 YAML。重新启动时读取文件和本机选择，导出到另一台 Mac 后需要重新选择。配置丢失、解析失败、已选节点失效或多网卡都会阻止启动。
 4. 使用 `mode: rule` 和非空 `rules`，未指定模式时默认为 rule。显式 `DIRECT` 和代理组内的直连选项仍受防泄漏开关约束。没有匹配规则的连接会被拒绝。代理节点不可用时不会切换到共享网络。切换节点后，这台虚拟机的所有旧连接会立即断开。应用重连时重新匹配规则。
-5. Apple Virtualization 与 QEMU 都使用每台虚拟机独立的引擎，处理 IPv4 TCP、UDP 和端口 53 的 DNS。两种后端都禁用 USB 转发。QEMU 自定义参数只允许一对 `-append` 和 Linux 内核参数，避免另加网络后端。已保存的共享网络、端口转发等参数不会传给 FlClash 网卡。
+5. Apple Virtualization 与 QEMU 都使用每台虚拟机独立的引擎，处理 IPv4 TCP、UDP 和端口 53 的 DNS。两种后端都禁用 USB 转发。QEMU 自定义参数只允许一对 `-append` 和 Linux 内核参数，避免另加网络后端。已保存的共享网络、端口转发等参数不会传给 FlClash 网卡。**生产防泄漏与远程连接场景请仅使用 Apple Virtualization 后端**（QEMU 后端已知限制见下节）。
 6. 在源配置或高级覆写里明确写入 `ipv6: true` 才会启用 IPv6。客机通过路由通告自动获得 `fd75:746d:127:1::/64` 内的地址，DNS 地址为 `fd75:746d:127:1::1`，IPv6 TCP 和 UDP 同样经过当前核心。返回 IPv6 DNS 结果还受 `dns.ipv6` 控制。关闭 IPv6 时撤回路由通告，立即停止转发 IPv6 数据。
 7. 网关只回答本链路的 ping。对于外部 IP，Concord 没有单独的 ICMP 规则类型，因此仅在 TCP、UDP 两种评估都明确命中 IP 或 MATCH 直连规则时，使用 Concord 的 ICMP 套接字等待目标应答。代理组、端口规则、Fake IP 和未匹配目标不会获得模拟成功响应。代理节点的 TCP 连接是否可用请通过节点测速判断。
+
+### QEMU 后端已知限制（建议仅使用 Apple Virtualization）
+
+虽然 QEMU 虚拟机在配置层同样接入了每台 VM 独立的 FlClash 私有数据报套接字，但受限于 QEMU 进程模型与 SPICE 协议架构，存在以下固有坑点与边界，**不建议在防 IP 泄漏敏感场景或移动弱网远程场景中使用 QEMU 后端**：
+
+- **子进程沙盒出站边界不如 Apple Virtualization 封闭**：Apple Virtualization 的客机网卡完全终结于主进程内嵌的 `VZFileHandleNetworkDeviceAttachment` 私有套接字对，不存在额外宿主进程出站面；而 macOS 上的 QEMU 运行在独立的 `QEMULauncher`（`QEMUHelper` XPC）子进程内，因历史 SPICE/辅助组件需要，该子进程沙盒仍保留 `(allow network-outbound)` 权限。尽管界面与启动校验已拦截多网卡、USB 透传及非 `-append` 自定义参数，沙盒层仍无法像 Apple Virtualization 那样对子进程自身的意外联网提供操作系统级兜底封死。
+- **远程连接（UTM Remote）能力受限**：QEMU 远程画面依赖独立的 SPICE TCP 端口直连，**不支持走 UTM Remote Relay 中继**，在宿主机或客户端有线/无线网络切换、跨网段及蜂窝弱网环境下容易断连，也无法使用 Apple Virtualization 专属的硬件 H.264/HEVC 自适应码率推流、音频看门狗恢复与鼠标移动流水线优化；iOS 端进入 QEMU 全屏运行画面后工具栏内也不提供 `FlClash…` 快捷切节点入口（仅在库详情页提供）。
+- **实践建议**：凡有严格防 IP/DNS 泄漏、宿主机 SmartVPN 共存下有线/无线频繁切换或跨网远程办公需求的虚拟机，请统一使用 **Apple Virtualization** 创建与运行。
 
 ## 虚拟机 IPv4 网段
 
