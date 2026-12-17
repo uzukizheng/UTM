@@ -54,3 +54,39 @@ Before opening or updating a PR, run **`/utm-review`** then **`/utm-submit`** �
 canonical instructions in `.agents/skills/{utm-review,utm-submit}/SKILL.md` (thin
 shims in `.claude/commands/` and `.opencode/command/`). If your agent doesn't
 auto-load them, read and follow those `SKILL.md` files directly.
+
+## FlClash zero-leak invariants — never weaken
+
+`UTM FlClash` enforces a strict **Fail-Closed (zero IP/DNS leak)** security model for
+Apple Virtualization guests (`FlClash/ZeroLeakArchitecture.md`). During code changes
+or reviews, **never treat the following intentional fail-closed behaviors as
+"usability/compatibility bugs" and never relax them**:
+
+1. **Proxy groups selecting `DIRECT` MUST fail-closed (lose DNS/network):** Any rule
+   routed via a proxy group (`select` or otherwise, e.g. `PROXY` or `🎯 全球直连`)
+   whose active member is `DIRECT` (or a `{type: direct}` node) is intentionally
+   blocked from making `#RULES` direct DNS dials by `enforce_packet_policy`, and
+   never receives host split-DNS (`Route::Host`). Whitelist `DIRECT` is authorized
+   **only** by explicit local `,DIRECT` rules — never by group selection.
+2. **`proxy-server-nameserver` MUST stay `rcode://refused`:** Proxy server endpoints
+   must use literal IPs or static `hosts:` entries. Resolving a proxy server's
+   domain before the proxy tunnel exists would bootstrap over the host network/VPN
+   and leak the proxy domain; never fall back to system DNS or unproxied DoH, even
+   when port guards (`privacy.dns`) are toggled off.
+3. **Host split-DNS (`dns_open(NULL)`) is restricted to explicit local `DOMAIN` and
+   multi-label (`>= 2` labels) `DOMAIN-SUFFIX` `,DIRECT` rules:** Never expand host
+   DNS authorization to `RULE-SET`, single-label suffixes (e.g. `corp`, `com`),
+   wildcards/keywords/regexes, `nameserver-policy: system`, or remote subscriptions.
+4. **Strict direct-egress & fallback vetoes + SmartVPN/roaming coexistence:**
+   - Keep `198.18.0.0/15` (expired Fake-IP leak guard), loopback, link-local,
+     host interface IPs, and tunnelled/IP4P (`2001:0::/32`, NAT64, 6to4, ISATAP)
+     private/host addresses blocked on `DIRECT`, and keep `experimental`
+     (`dialer-ip4p-convert`) disabled.
+   - Keep `MATCH,REJECT` appended to both `rules` and every `sub-rules` list, strip
+     `DIRECT`/`COMPATIBLE`/`direct`/`rematch` from automatic and hidden groups using
+     Concord's lenient YAML coercions, and keep `Tunnel::resource_proxy()`
+     fail-closed (`REJECT`, never `None`/`DIRECT`) when bootstrap lacks the proxy.
+   - **Never bind `DIRECT` sockets on macOS to a physical interface (`IP_BOUND_IF`):**
+     host `interface-name`/`routing-mark` are stripped so explicit corporate
+     `DIRECT` whitelist traffic traverses the host's SmartVPN `utun` tunnel and
+     survives wired (`enX`) ↔ Wi-Fi (`en0`) switching seamlessly.

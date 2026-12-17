@@ -2,15 +2,23 @@
 
 This fork links the Rust core from [FlClash 0.9.6](https://github.com/concord-net/FlClash/tree/dc3f620159197a3bfeb99f6d70185266d314de42) into the macOS UTM executable. Its network settings use SwiftUI. It does not launch the Flutter app, a proxy daemon or a host VPN. The operating system still manages its own virtualization services.
 
-## 网络规则
+## 网络规则与零泄漏架构
 
-[阅读 Markdown 说明](NetworkRules.md) · [离线 HTML 版](NetworkRules.html)
+[零泄漏纵深防御架构与红线契约](ZeroLeakArchitecture.md) · [阅读 Markdown 规则说明](NetworkRules.md) · [离线 HTML 版](NetworkRules.html)
+
+`UTM FlClash` 为每台 Apple Virtualization 虚拟机提供**进程内五层 Fail-Closed（宁可断网、绝不漏 IP）纵深防御**：
+- **物理与启动零回退**：唯一 `VZFileHandleNetworkDeviceAttachment` 终结于进程内私有 `UnixDatagram` 套接字对，禁多网卡与 USB 透传，配置缺失/节点失效直接阻断开机，绝不回退 `Shared`（`vmnet`）。
+- **配置与宽松语法全量清洗**：`rules` 与全部 `sub-rules` 末尾强制追加 `MATCH,REJECT`，`empty-fallback` 强制 `REJECT`，按 Concord 同款宽松标量语义剥离全部自动组与隐藏组的 `DIRECT` / `COMPATIBLE` / `direct` / `rematch` 出口，并清空 `interface-name`、`routing-mark`、`tun`、`listeners` 与 `experimental`（禁用 `ip4p`）。
+- **Split-DNS 三值遮蔽与零引导泄漏**：全端口 53 透明劫持；仅本地显式 `DOMAIN` 与多标签 `DOMAIN-SUFFIX` 直连白名单可调用宿主机 `dns_open(NULL)`（无缝走宿主机 SmartVPN 分流 DNS），其余查询强制经代理出口 `#RULES` 连接池承载，`proxy-server-nameserver` 固定 `rcode://refused` 杜绝节点域名引导期泄漏，并封锁直连 `853/784/8853` 及已知 DoH 端点。
+- **解析后二次验真与宿主机漫游共存**：Fake-IP / 域名直连解析出真实 IP 后二次拦截宿主机本机接口 IP、回环、链路本地、`198.18.0.0/15` 及 IPv6 过渡/IP4P 封装私网地址（免疫 DNS Rebinding），默认封锁全部客机 UDP 直连与 TCP STUN/TURN 端口；同时宿主机 `DIRECT` 套接字不绑死物理网卡，天然沿系统路由进入 SmartVPN `utun` 并在有线/无线切换间无缝漫游。
+
+> **防退化声明（特性而非 Bug）**：① 任何 `select` 代理组选中 `DIRECT` 时受保护 DNS 必定拦截断网（直连白名单只能在本地配置中显式写 `,DIRECT` 规则，不能经代理组中转）；② 代理节点 `server:` 必须填字面量 IP 或静态 `hosts`（防引导期 DNS 泄漏，关掉端口守卫也不会放开域名解析）；③ `RULE-SET`、单标签后缀、通配符或远程订阅不自动授予宿主机 DNS；④ `198.18.0.0/15` 与宿主机自身网卡 IP 永久禁止直连。完整原理解析见 [ZeroLeakArchitecture.md](ZeroLeakArchitecture.md)。
 
 每台 VM 的「仅限本地配置」默认开启，包括没有单独授权的旧 VM。此时只接受本地 YAML、手动覆写和写在同一配置中的 inline 节点或规则。禁止订阅下载、更新、使用订阅缓存、外部提供者和依赖下载的 GeoSite、GeoIP、ASN 数据库。内置的 GEOIP,LAN 不依赖下载。已有订阅保留，启动前请切换到本地 YAML。若某台 VM 确实需要远程来源，可在「配置管理…」或运行中「配置」页面单独关闭限制。授权只保存在这台 Mac 上，不从备份或订阅继承。
 
 ## 使用
 
-1. 使用独立的 **UTM FlClash.app**，应用标识为 `com.utmapp.flclash.UTM`。首次测试请新建 Apple 或 QEMU 虚拟机，或使用关机后的虚拟机副本。打开原来的同一个 `.utm` 包会共用它的磁盘和设置。
+1. 使用独立的 **UTM FlClash.app**，应用标识为 `com.utmapp.flclash.UTM`。首次测试请新建 Apple 虚拟机，或在原版 `UTM.app` 将存量 Apple 虚拟机**完整关机**后，用 APFS 写时复制秒级克隆到融合版容器（`cp -c -R ~/Library/Containers/com.utmapp.UTM/Data/Documents/你的VM.utm ~/Library/Containers/com.utmapp.flclash.UTM/Data/Documents/`，几乎不占额外磁盘空间且保留原版随时可回退；直接原地打开同一个 `.utm` 包并保存 `FlClash` 模式后，原版 `UTM.app` 将无法识别该配置，且如有共享目录需在融合版重新点选一次授权）。
 2. 关机后选择「编辑 → 网络 → 网络模式 → FlClash」，只保留一张网卡。点「选择 YAML…」选择可信的本地配置，或在「配置管理…」里新建 YAML 并点「使用」，保存后启动。客机使用 DHCP，测试时请停用客机内的其他代理。
 3. 每台虚拟机独立保存 YAML 的只读书签和节点选择。两台虚拟机可以共用一份 YAML，互相切换不会改变对方的出口，也不会修改 YAML。重新启动时读取文件和本机选择，导出到另一台 Mac 后需要重新选择。配置丢失、解析失败、已选节点失效或多网卡都会阻止启动。
 4. 使用 `mode: rule` 和非空 `rules`，未指定模式时默认为 rule。显式 `DIRECT` 和代理组内的直连选项仍受防泄漏开关约束。没有匹配规则的连接会被拒绝。代理节点不可用时不会切换到共享网络。切换节点后，这台虚拟机的所有旧连接会立即断开。应用重连时重新匹配规则。
@@ -28,7 +36,7 @@ This fork links the Rust core from [FlClash 0.9.6](https://github.com/concord-ne
 
 ## 虚拟机 IPv4 网段
 
-在「编辑 → 网络 → FlClash」选自动或手动。默认从 `192.168.127.0/30` 开始，启动时避开 Mac 已启用网卡及具体 IPv4 路由。手动网段必须是对齐的私有 /30，例如 `172.22.8.4/30`。冲突时提示并拒绝启动。请让客机使用 DHCP。运行中点地球图标的「配置」可查看实际分配的地址。
+在「编辑 → 网络 → FlClash」选自动或手动。默认从 `192.168.127.0/30` 开始，启动时避开 Mac 已启用网卡及具体 IPv4 路由（自动忽略 `/1`–`/7` VPN 兜底路由；若企业 VPN 下发全量 RFC1918 宽泛汇总路由占满全部私网池，则回退为仅避开本机网卡网段与 `/17`–`/32` 具体窄路由）。手动网段必须是对齐的私有 /30，例如 `172.22.8.4/30`。冲突时提示并拒绝启动。请让客机使用 DHCP。运行中点地球图标的「配置」可查看实际分配的地址。
 
 每台虚拟机的用户态链路独立，没有默认的虚拟机间转发。不同虚拟机既可复用同一段，也可单独指定网段。切换 Wi-Fi 或 VPN 不会给运行中的客机重编号，需完整关机再启动才重新选址。
 
@@ -38,7 +46,7 @@ This fork links the Rust core from [FlClash 0.9.6](https://github.com/concord-ne
 
 开关由宿主程序单独传给核心。YAML、订阅、脚本、代理组内的 DIRECT 和直连模式都不能关闭它们。预览展示应用防泄漏策略之前的 YAML。启动、热加载、切换配置和恢复备份都经过相同的保护检查。保护开关或受保护的 HTTPS 解析器集合改变时，核心会先验证新设置，再关闭该虚拟机原有的网络连接和 DNS 会话。原网卡保持不变，应用可能需要重连。验证失败时继续使用原来的设置。
 
-- **DNS 分流**。核心接管客机向任意地址发出的 TCP/UDP 53 请求。按生效的 YAML 规则顺序匹配 `DOMAIN` 和 `DOMAIN-SUFFIX`，遇到 `MATCH` 停止。明确的本地 `DIRECT` 域名使用 Mac 默认 DNS，解析失败就返回失败。命中代理组或节点时，通过该出口连接 DNS 上游。域名规则指定 `REJECT` 或 `REJECT-DROP` 时拒绝查询。具体限制见下文。
+- **DNS 分流**。核心接管客机向任意地址发出的 TCP/UDP 53 请求，按生效的 YAML 规则顺序对首条 `MATCH` 之前的规则做三值评估（前置关键字、通配符、正则、内联规则集与组合规则会严格遮蔽其后的直连后缀），遇到 `MATCH` 停止。仅明确的本地 `DOMAIN` 与多标签 `DOMAIN-SUFFIX` `DIRECT` 规则使用 Mac 默认 DNS，解析失败就返回失败。命中代理组或节点时，通过该出口连接 DNS 上游（若代理组当前选到 `DIRECT`，按防泄漏策略直接拒绝查询）。域名规则指定 `REJECT` 或 `REJECT-DROP` 时拒绝查询。具体限制见下文。
 - **默认 DNS 出口**。没有命中域名规则时，优先跟随首条 `MATCH` 指向的代理组或节点。没有这样的代理规则时，防泄漏设置才允许指定默认代理。自动模式优先使用名为 `PROXY` 的组或节点，再选首个声明的代理组或节点。这个顺序只用于加载配置。已选代理故障时，核心不会改用其他默认出口、Mac DNS 或直连公共 DNS。代理组自身可按 YAML 在有效节点间选择。节点地址须使用 IP 或静态 hosts 映射。
 - **代理端解析**。没有 `dns` 段且存在代理时，开启 Fake IP。支持传递域名的代理可以在远端解析 TCP 目标。Fake IP 是核心本地合成的地址，收到它不代表代理已连通。指定 `dns` 段时保留其解析模式。需要真实 DNS 记录且未指定上游或 YAML 关闭 DNS 时，默认经代理请求 `https://1.1.1.1/dns-query`。代理断线时不会直连 Cloudflare 或改用 Mac DNS。
 - **自定义 DNS**。`nameserver` 和 `nameserver-policy` 选择服务器，分流规则决定出口。可配置 DoH 或 DoT。普通 UDP/TCP 上游不会自动变成加密 DNS。代理 DNS 查询忽略 `#DIRECT`、接口名、附加参数和额外的 fallback，拒绝 system 和 dhcp 上游。不同出口使用独立的 DNS 连接池。保护还会阻止客机直连端口 853、784、8853 及常用或已配置的 DoH 端点（443）。
@@ -100,7 +108,7 @@ rules:
 
 运行中的虚拟机使用独立的 FlClash 窗口。点地球图标、虚拟机菜单或菜单栏入口都能回到同一台 VM 的窗口。拖动标题栏可移到另一块屏幕，拖动边缘可调整大小。首次打开会尽量避开虚拟机画面，以后记住窗口位置和大小。点击标题栏的图钉可以置顶，再点一次取消。
 
-切回虚拟机操作时，「连接」和「监控 → 流量」仍按秒刷新。关闭窗口只停止界面刷新，虚拟机及其网络继续运行。暂停、停止或断开虚拟机会关闭对应窗口。Mac 远程端的「连接」也会自动刷新，实际间隔取决于网络响应。
+切回虚拟机操作时，「连接」和「监控 → 流量」仍按秒刷新。关闭窗口只停止界面刷新，虚拟机及其网络继续运行。暂停、停止或断开虚拟机会关闭对应窗口。Mac 和 iOS 远程端的「连接」也会自动刷新，实际间隔取决于网络响应。
 
 打开「连接」可查看此虚拟机的活动 TCP 和 UDP 连接，每秒刷新一次。可按协议筛选，或搜索域名、IP、节点和规则。选中一行可查看来源、目标、代理链和命中规则。「断开连接」只影响选中项。「全部断开…」确认后会关闭当前虚拟机的所有客机连接，包括筛选隐藏的行。应用可能自动重连。顶部为该核心会话的累计上传和下载量，表格内为单条连接的流量。关闭面板后停止刷新，不持久化连接历史。
 
