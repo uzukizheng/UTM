@@ -333,6 +333,137 @@ final class UTMRemoteMessageTests: XCTestCase {
         serverPeer.close()
         clientPeer.close()
     }
+
+    /// Pointer moves and scroll deltas pipeline up to `maxInFlightContinuous` without waiting on RTT, coalesce
+    /// excess moves and scroll steps once the window is full, and preserve exact click/key causal wire order.
+    func testInputSenderPipelinesMovesCoalescesOverflowAndPreservesClickKeyOrder() async throws {
+        final class MockInputTransport: UTMRemoteInputTransport, @unchecked Sendable {
+            let supportsDisplayKeySequences = true
+            private let lock = NSLock()
+            private(set) var wireLog: [String] = []
+            private var ackGates: [AsyncStream<Void>.Continuation] = []
+            var onWireEnqueue: ((Int) -> Void)?
+
+            private func record(_ entry: String) -> AsyncStream<Void> {
+                let (stream, cont) = AsyncStream<Void>.makeStream()
+                lock.lock()
+                wireLog.append(entry)
+                let count = wireLog.count
+                ackGates.append(cont)
+                let callback = onWireEnqueue
+                lock.unlock()
+                callback?(count)
+                return stream
+            }
+
+            func releaseNextAck() {
+                lock.lock()
+                let gate = ackGates.isEmpty ? nil : ackGates.removeFirst()
+                lock.unlock()
+                gate?.finish()
+            }
+
+            func releaseAllAcks() {
+                lock.lock()
+                let gates = ackGates
+                ackGates.removeAll()
+                lock.unlock()
+                for gate in gates {
+                    gate.finish()
+                }
+            }
+
+            func enqueueDisplayPointer(id: UUID, sequence: UInt32, x: Double, y: Double, buttons: Int) throws -> @Sendable () async throws -> Void {
+                let stream = record("ptr:\(sequence):\(Int((x * 100).rounded())):\(buttons)")
+                return {
+                    for await _ in stream { break }
+                }
+            }
+
+            func enqueueDisplayScroll(id: UUID, deltaX: Double, deltaY: Double, isLines: Bool) throws -> @Sendable () async throws -> Void {
+                let stream = record("scr:\(Int(deltaX.rounded())):\(Int(deltaY.rounded()))")
+                return {
+                    for await _ in stream { break }
+                }
+            }
+
+            func sendDisplayKey(id: UUID, scanCode: Int, isDown: Bool) async throws {}
+
+            func sendDisplayKeys(id: UUID, keys: [(scanCode: Int, isDown: Bool)]) async throws {
+                lock.lock()
+                wireLog.append("keys:" + keys.map { "\($0.scanCode):\($0.isDown ? "d" : "u")" }.joined(separator: ","))
+                let count = wireLog.count
+                let callback = onWireEnqueue
+                lock.unlock()
+                callback?(count)
+            }
+
+            func sendDisplayText(id: UUID, text: String) async throws {}
+            func pasteDisplayClipboard(id: UUID, text: String?, pastes: Bool) async throws -> String? { nil }
+            func copyDisplayClipboard(id: UUID) async throws -> String? { nil }
+        }
+
+        let transport = MockInputTransport()
+        let meter = UTMRemoteTrafficMeter()
+        let sender = UTMRemoteInputSender(id: UUID(), server: transport, traffic: meter)
+
+        let limit = UTMRemoteInputSender.maxInFlightContinuous
+        // Simulate `limit` (8) trackpad/mouse frames arriving across separate UI frames while 0 ACKs have returned:
+        // every one of the 8 frames must go onto the wire immediately without waiting for an RTT!
+        for step in 1...limit {
+            let sent = expectation(description: "frame \(step) sent without waiting for previous ACK")
+            transport.onWireEnqueue = { count in
+                if count == step {
+                    sent.fulfill()
+                }
+            }
+            sender.send(.pointer(CGPoint(x: Double(step) / 100.0, y: 0.5), buttons: 0))
+            await fulfillment(of: [sent], timeout: 1.0)
+        }
+        transport.onWireEnqueue = nil
+        XCTAssertEqual(transport.wireLog.count, limit)
+        XCTAssertEqual(transport.wireLog.first, "ptr:1:1:0")
+        XCTAssertEqual(transport.wireLog.last, "ptr:\(limit):\(limit):0")
+
+        // Now all 8 pipeline slots are occupied with 0 ACKs returned: moves 9..20 must coalesce into one latest move (x=20).
+        for step in (limit + 1)...20 {
+            sender.send(.pointer(CGPoint(x: Double(step) / 100.0, y: 0.5), buttons: 0))
+        }
+
+        // While the window is still full, queue a button click (down + up), 3 scroll steps (which should sum),
+        // and a key tap: none of the button transitions may be overwritten by coalescing.
+        sender.send(.pointer(CGPoint(x: 0.25, y: 0.5), buttons: 1))
+        sender.send(.pointer(CGPoint(x: 0.25, y: 0.5), buttons: 0))
+        sender.send(.scroll(deltaX: 1, deltaY: -4, isLines: false))
+        sender.send(.scroll(deltaX: 2, deltaY: -6, isLines: false))
+        sender.send(.scroll(deltaX: 3, deltaY: -10, isLines: false))
+        sender.send(.keys([(0x1E, true), (0x1E, false)]))
+
+        let allDelivered = expectation(description: "coalesced move, click, summed scroll, and key delivered in order")
+        // Expected remaining items: 1 coalesced move (x=20) + 2 click transitions + 1 summed scroll + 1 key batch = limit + 5
+        let expectedTotal = limit + 5
+        transport.onWireEnqueue = { count in
+            if count == expectedTotal {
+                allDelivered.fulfill()
+            }
+        }
+        // Releasing 4 in-flight ACKs frees 4 slots for the 4 continuous events (coalesced move, down, up, scroll),
+        // allowing `drain()` to reach and send `.keys` immediately in exact causal order.
+        for _ in 0..<4 {
+            transport.releaseNextAck()
+        }
+        await fulfillment(of: [allDelivered], timeout: 1.0)
+        transport.releaseAllAcks()
+
+        let tail = Array(transport.wireLog.suffix(5))
+        XCTAssertEqual(tail, [
+            "ptr:9:20:0",
+            "ptr:10:25:1",
+            "ptr:11:25:0",
+            "scr:6:-20",
+            "keys:30:d,30:u",
+        ])
+    }
 }
 
 private final class InMemoryDuplexPipe: @unchecked Sendable {

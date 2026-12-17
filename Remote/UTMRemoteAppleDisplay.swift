@@ -91,7 +91,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// Guards the connection and the input that goes on it: a connection made again replaces both.
     private let connectionLock = NSLock()
     private var _server: UTMRemoteClient.Remote
-    private var _input: InputSender
+    private var _input: UTMRemoteInputSender
     /// Turns presses into taps, and repeats a held key here: see `KeyTapper`.
     private lazy var keyTapper = KeyTapper(modifiers: Self.modifierScanCodes, toggles: [Self.capsLockScanCode]) { [weak self] keys in
         self?.input.send(.keys(keys))
@@ -177,7 +177,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         return _server
     }
 
-    private var input: InputSender {
+    private var input: UTMRemoteInputSender {
         connectionLock.lock()
         defer {
             connectionLock.unlock()
@@ -189,7 +189,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         self.id = id
         self.name = name
         self._server = server
-        self._input = InputSender(id: id, server: server, traffic: traffic)
+        self._input = UTMRemoteInputSender(id: id, server: server, traffic: traffic)
         self._isRelayed = Published(initialValue: server.isRelayed)
         self._usesFlClash = Published(initialValue: usesFlClash)
         layer.videoGravity = .resizeAspect
@@ -687,7 +687,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private func replaceConnection(with server: UTMRemoteClient.Remote) {
         connectionLock.lock()
         _server = server
-        _input = InputSender(id: id, server: server, traffic: traffic)
+        _input = UTMRemoteInputSender(id: id, server: server, traffic: traffic)
         connectionLock.unlock()
         // a key held across the old connection no longer repeats; pressed again, it does
         stopKeyRepeat()
@@ -1003,9 +1003,26 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     }
 }
 
-/// Sends input in the order it is queued, one message at a time: queueing happens at once, under a
-/// lock, so that a key's release can never overtake its press, nor one typed character another.
-private final class InputSender: @unchecked Sendable {
+protocol UTMRemoteInputTransport: AnyObject, Sendable {
+    var supportsDisplayKeySequences: Bool { get }
+    func enqueueDisplayPointer(id: UUID, sequence: UInt32, x: Double, y: Double, buttons: Int) throws -> @Sendable () async throws -> Void
+    func enqueueDisplayScroll(id: UUID, deltaX: Double, deltaY: Double, isLines: Bool) throws -> @Sendable () async throws -> Void
+    func sendDisplayKey(id: UUID, scanCode: Int, isDown: Bool) async throws
+    func sendDisplayKeys(id: UUID, keys: [(scanCode: Int, isDown: Bool)]) async throws
+    func sendDisplayText(id: UUID, text: String) async throws
+    func pasteDisplayClipboard(id: UUID, text: String?, pastes: Bool) async throws -> String?
+    func copyDisplayClipboard(id: UUID) async throws -> String?
+}
+
+/// Sends input in the order it is queued. Pointer moves and scroll deltas are pipelined up to a
+/// bounded in-flight window so high-RTT links (such as a relay) keep smooth 60 Hz cursor motion and
+/// single-RTT clicks; once the window fills, further pure moves coalesce into the latest position and
+/// scroll steps accumulate deltas instead of building a backlog. Synchronous wire enqueueing ensures
+/// clicks, keys and clipboard actions still arrive on the Mac in exact causal order.
+final class UTMRemoteInputSender: @unchecked Sendable {
+    /// Maximum unacknowledged pointer/scroll messages allowed in flight (~416 bytes at 8 messages).
+    static let maxInFlightContinuous = 8
+
     enum Event {
         case pointer(CGPoint, buttons: Int)
         case scroll(deltaX: Double, deltaY: Double, isLines: Bool)
@@ -1018,8 +1035,14 @@ private final class InputSender: @unchecked Sendable {
         case copy(reply: @Sendable (String?) -> Void)
     }
 
+    private enum NextAction {
+        case send(Event, isContinuous: Bool)
+        case waitForSlot
+        case stop
+    }
+
     private let id: UUID
-    private let server: UTMRemoteClient.Remote
+    private let server: any UTMRemoteInputTransport
     private let traffic: UTMRemoteTrafficMeter
     private let lock = NSLock()
     private var queued: [Event] = []
@@ -1028,10 +1051,13 @@ private final class InputSender: @unchecked Sendable {
     private var buttons = 0
     private var buttonsBefore = 0
     private var isSending = false
+    private var isSendingKeys = false
+    private var inFlightContinuous = 0
+    private var drainWakeup: CheckedContinuation<Void, Never>?
     private var sequence: UInt32 = 0
     private var isKeyPathLogged = false
 
-    init(id: UUID, server: UTMRemoteClient.Remote, traffic: UTMRemoteTrafficMeter) {
+    init(id: UUID, server: any UTMRemoteInputTransport, traffic: UTMRemoteTrafficMeter) {
         self.id = id
         self.server = server
         self.traffic = traffic
@@ -1042,6 +1068,11 @@ private final class InputSender: @unchecked Sendable {
         // a move replaces a move still waiting with the same buttons
         if case .pointer(_, let buttons) = event, case .pointer = queued.last, buttons == self.buttons, buttons == buttonsBefore {
             queued[queued.count - 1] = event
+        } else if case .scroll(let deltaX, let deltaY, let isLines) = event,
+                  case .scroll(let waitingX, let waitingY, let waitingLines) = queued.last,
+                  isLines == waitingLines {
+            // scroll steps waiting behind a full pipeline accumulate rather than trailing after the fingers lift
+            queued[queued.count - 1] = .scroll(deltaX: waitingX + deltaX, deltaY: waitingY + deltaY, isLines: isLines)
         } else if case .keys(let keys) = event, case .keys(let waiting) = queued.last {
             // keys still waiting go out with these, in one message
             queued[queued.count - 1] = .keys(waiting + keys)
@@ -1054,7 +1085,12 @@ private final class InputSender: @unchecked Sendable {
         }
         let isStarting = !isSending
         isSending = true
+        let wakeup = isStarting ? nil : drainWakeup
+        if wakeup != nil {
+            drainWakeup = nil
+        }
         lock.unlock()
+        wakeup?.resume()
         if isStarting {
             Task {
                 await drain()
@@ -1062,11 +1098,14 @@ private final class InputSender: @unchecked Sendable {
         }
     }
 
-    /// Whether keys wait to be sent, behind others still on their way.
+    /// Whether keys are currently in flight or waiting to be sent.
     var hasQueuedKeys: Bool {
         lock.lock()
         defer {
             lock.unlock()
+        }
+        if isSendingKeys {
+            return true
         }
         return queued.contains { event in
             if case .keys = event {
@@ -1076,64 +1115,154 @@ private final class InputSender: @unchecked Sendable {
         }
     }
 
-    /// The next event to send, or nil when there is none and sending stops.
-    private func next() -> Event? {
+    private static func isContinuous(_ event: Event) -> Bool {
+        switch event {
+        case .pointer, .scroll:
+            return true
+        case .keys, .text, .paste, .copy:
+            return false
+        }
+    }
+
+    private func nextAction() -> NextAction {
         lock.lock()
         defer {
             lock.unlock()
         }
-        guard !queued.isEmpty else {
+        guard let first = queued.first else {
             isSending = false
-            return nil
+            return .stop
         }
-        return queued.removeFirst()
+        if Self.isContinuous(first) {
+            guard inFlightContinuous < Self.maxInFlightContinuous else {
+                return .waitForSlot
+            }
+            inFlightContinuous += 1
+            return .send(queued.removeFirst(), isContinuous: true)
+        }
+        if case .keys = first {
+            isSendingKeys = true
+        }
+        return .send(queued.removeFirst(), isContinuous: false)
+    }
+
+    private func waitForContinuousSlot() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            let stillBlocked = !queued.isEmpty
+                && Self.isContinuous(queued[0])
+                && inFlightContinuous >= Self.maxInFlightContinuous
+            if stillBlocked {
+                drainWakeup = continuation
+                lock.unlock()
+            } else {
+                lock.unlock()
+                continuation.resume()
+            }
+        }
+    }
+
+    private func continuousDidFinish() {
+        lock.lock()
+        inFlightContinuous = max(0, inFlightContinuous - 1)
+        let wakeup = drainWakeup
+        drainWakeup = nil
+        lock.unlock()
+        wakeup?.resume()
+    }
+
+    private func keysDidFinish() {
+        lock.lock()
+        isSendingKeys = false
+        lock.unlock()
     }
 
     private func drain() async {
-        while let event = next() {
-            traffic.didSend(Self.size(of: event))
-            let start = DispatchTime.now().uptimeNanoseconds
-            do {
-                switch event {
-                case .pointer(let point, let buttons):
-                    sequence &+= 1
-                    try await server.sendDisplayPointer(id: id, sequence: sequence, x: Double(point.x), y: Double(point.y), buttons: buttons)
-                case .scroll(let deltaX, let deltaY, let isLines):
-                    try await server.sendDisplayScroll(id: id, deltaX: deltaX, deltaY: deltaY, isLines: isLines)
-                case .keys(let keys):
-                    let isSequenced = server.capabilities?.contains(.hasDisplayKeySequences) == true
-                    if !isKeyPathLogged {
-                        isKeyPathLogged = true
-                        logger.debug("remote display \(id) keys: \(isSequenced ? "sent as taps" : "one at a time, as the Mac lacks key sequences")")
-                    }
-                    if isSequenced {
-                        try await server.sendDisplayKeys(id: id, keys: keys)
-                    } else {
-                        // a Mac without it would never answer, and the input after would wait for good
-                        for key in keys {
-                            try await server.sendDisplayKey(id: id, scanCode: key.scanCode, isDown: key.isDown)
+        while true {
+            switch nextAction() {
+            case .stop:
+                return
+            case .waitForSlot:
+                await waitForContinuousSlot()
+            case .send(let event, let isContinuous):
+                traffic.didSend(Self.size(of: event))
+                let start = DispatchTime.now().uptimeNanoseconds
+                if isContinuous {
+                    do {
+                        let waitAck: @Sendable () async throws -> Void
+                        switch event {
+                        case .pointer(let point, let buttons):
+                            sequence &+= 1
+                            waitAck = try server.enqueueDisplayPointer(id: id, sequence: sequence, x: Double(point.x), y: Double(point.y), buttons: buttons)
+                        case .scroll(let deltaX, let deltaY, let isLines):
+                            waitAck = try server.enqueueDisplayScroll(id: id, deltaX: deltaX, deltaY: deltaY, isLines: isLines)
+                        default:
+                            continuousDidFinish()
+                            continue
                         }
-                    }
-                case .text(let text):
-                    try await server.sendDisplayText(id: id, text: text)
-                case .paste(let text, let pastes, let reply):
-                    do {
-                        reply(try await server.pasteDisplayClipboard(id: id, text: text, pastes: pastes))
+                        let traffic = traffic
+                        Task { [weak self] in
+                            defer {
+                                self?.continuousDidFinish()
+                            }
+                            do {
+                                try await waitAck()
+                                traffic.didMeasureRoundTrip(DispatchTime.now().uptimeNanoseconds - start)
+                            } catch {
+                                logger.debug("remote display input failed: \(error.localizedDescription)")
+                            }
+                        }
                     } catch {
-                        reply(error.localizedDescription)
-                        throw error
+                        continuousDidFinish()
+                        logger.debug("remote display input failed: \(error.localizedDescription)")
                     }
-                case .copy(let reply):
-                    do {
-                        reply(try await server.copyDisplayClipboard(id: id))
-                    } catch {
-                        reply(error.localizedDescription)
-                        throw error
+                    continue
+                }
+
+                defer {
+                    if case .keys = event {
+                        keysDidFinish()
                     }
                 }
-                traffic.didMeasureRoundTrip(DispatchTime.now().uptimeNanoseconds - start)
-            } catch {
-                logger.debug("remote display input failed: \(error.localizedDescription)")
+                do {
+                    switch event {
+                    case .pointer, .scroll:
+                        break
+                    case .keys(let keys):
+                        let isSequenced = server.supportsDisplayKeySequences
+                        if !isKeyPathLogged {
+                            isKeyPathLogged = true
+                            logger.debug("remote display \(id) keys: \(isSequenced ? "sent as taps" : "one at a time, as the Mac lacks key sequences")")
+                        }
+                        if isSequenced {
+                            try await server.sendDisplayKeys(id: id, keys: keys)
+                        } else {
+                            // a Mac without it would never answer, and the input after would wait for good
+                            for key in keys {
+                                try await server.sendDisplayKey(id: id, scanCode: key.scanCode, isDown: key.isDown)
+                            }
+                        }
+                    case .text(let text):
+                        try await server.sendDisplayText(id: id, text: text)
+                    case .paste(let text, let pastes, let reply):
+                        do {
+                            reply(try await server.pasteDisplayClipboard(id: id, text: text, pastes: pastes))
+                        } catch {
+                            reply(error.localizedDescription)
+                            throw error
+                        }
+                    case .copy(let reply):
+                        do {
+                            reply(try await server.copyDisplayClipboard(id: id))
+                        } catch {
+                            reply(error.localizedDescription)
+                            throw error
+                        }
+                    }
+                    traffic.didMeasureRoundTrip(DispatchTime.now().uptimeNanoseconds - start)
+                } catch {
+                    logger.debug("remote display input failed: \(error.localizedDescription)")
+                }
             }
         }
     }

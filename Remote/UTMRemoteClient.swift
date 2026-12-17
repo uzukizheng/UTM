@@ -609,7 +609,7 @@ extension UTMRemoteClient {
 }
 
 extension UTMRemoteClient {
-    class Remote {
+    class Remote: @unchecked Sendable, UTMRemoteInputTransport {
         typealias M = UTMRemoteMessageServer
         private let peer: UTMRemotePeer<UTMRemoteMessageClient>
         /// The connection `peer` runs on.
@@ -618,6 +618,10 @@ extension UTMRemoteClient {
         /// Connected through a relay, where `host` is the relay and the Mac's other ports are unreachable.
         let isRelayed: Bool
         private(set) var capabilities: UTMCapabilities?
+
+        var supportsDisplayKeySequences: Bool {
+            capabilities?.contains(.hasDisplayKeySequences) == true
+        }
         /// Requests waiting for their replies, which end when the connection is closed here.
         private let requests = PendingRequests()
 
@@ -775,8 +779,30 @@ extension UTMRemoteClient {
             _ = try await send(M.SendDisplayPointer.self, .init(id: id, sequence: sequence, x: x, y: y, buttons: buttons))
         }
 
+        func enqueueDisplayPointer(id: UUID, sequence: UInt32, x: Double, y: Double, buttons: Int) throws -> @Sendable () async throws -> Void {
+            let encoded = try M.SendDisplayPointer.Request(id: id, sequence: sequence, x: x, y: y, buttons: buttons).encode()
+            let reply = peer.enqueuePreencoded(id: M.SendDisplayPointer.id.rawValue, data: encoded)
+            let requests = requests
+            return {
+                _ = try await requests.wait {
+                    try await reply.wait()
+                }
+            }
+        }
+
         func sendDisplayScroll(id: UUID, deltaX: Double, deltaY: Double, isLines: Bool) async throws {
             _ = try await send(M.SendDisplayScroll.self, .init(id: id, deltaX: deltaX, deltaY: deltaY, isLines: isLines))
+        }
+
+        func enqueueDisplayScroll(id: UUID, deltaX: Double, deltaY: Double, isLines: Bool) throws -> @Sendable () async throws -> Void {
+            let encoded = try M.SendDisplayScroll.Request(id: id, deltaX: deltaX, deltaY: deltaY, isLines: isLines).encode()
+            let reply = peer.enqueuePreencoded(id: M.SendDisplayScroll.id.rawValue, data: encoded)
+            let requests = requests
+            return {
+                _ = try await requests.wait {
+                    try await reply.wait()
+                }
+            }
         }
 
         func sendDisplayKey(id: UUID, scanCode: Int, isDown: Bool) async throws {
