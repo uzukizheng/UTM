@@ -338,8 +338,6 @@ class VMDisplayWindowController: NSWindowController, UTMVirtualMachineDelegate {
         }
     }
     
-    private weak var flClashSheet: NSWindow?
-
     private var flClashVM: (any UTMFlClashMachine)? {
         guard let machine = vm as? any UTMFlClashMachine, machine.flClashSettings != nil else { return nil }
         return machine
@@ -352,25 +350,13 @@ class VMDisplayWindowController: NSWindowController, UTMVirtualMachineDelegate {
     }
 
     @objc func showFlClashNodes() {
-        guard let window = window, window.attachedSheet == nil, vm.state == .started else { return }
-        let close = { [weak window] in
-            if let sheet = window?.attachedSheet { window?.endSheet(sheet) }
-        }
-        let controller: NSViewController
-        if let machine = flClashVM {
-            controller = NSHostingController(rootView: VMFlClashNodesView(source: .running(machine), vmName: machine.name, close: close))
-        } else if let server = remoteFlClashServer {
-            controller = NSHostingController(rootView: UTMRemoteFlClash(server: server, id: vm.id, name: vm.name, close: close))
-        } else { return }
-        let sheet = NSWindow(contentViewController: controller)
-        sheet.setContentSize(controller.view.fittingSize)
-        flClashSheet = sheet
-        window.beginSheet(sheet)
+        guard let vm, let window, flClashVM != nil || remoteFlClashServer != nil else { return }
+        VMFlClashWindows.shared.show(for: vm, beside: window, server: remoteFlClashServer)
     }
 
     func enterSuspended(isBusy busy: Bool) {
-        if let sheet = flClashSheet, window?.attachedSheet === sheet {
-            window?.endSheet(sheet)
+        if !isSecondary, let vm {
+            VMFlClashWindows.shared.close(for: vm)
         }
         overlayView.isHidden = false
         let playDescription = NSLocalizedString("Start", comment: "VMDisplayWindowController")
@@ -569,6 +555,9 @@ extension VMDisplayWindowController: NSWindowDelegate {
     }
     
     func windowWillClose(_ notification: Notification) {
+        if !isSecondary, let vm {
+            VMFlClashWindows.shared.close(for: vm)
+        }
         if !isSecondary && stopsVirtualMachineOnClose {
             self.vm.requestVmStop(force: true)
         }

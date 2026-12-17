@@ -12,6 +12,29 @@ final class UTMFlClashTests: XCTestCase {
         return network
     }
 
+    @MainActor func testMonitorPlacementKeepsTheGuestClearOnEitherScreen() {
+        let size = NSSize(width: 738, height: 552)
+        let minimum = NSSize(width: 604, height: 452)
+        for offset in [CGFloat(-1728), 0] {
+            let screen = NSRect(x: offset, y: 26, width: 1728, height: 1000)
+            for guest in [
+                NSRect(x: offset + 20, y: 120, width: 800, height: 600),
+                NSRect(x: offset + 990, y: 80, width: 720, height: 750),
+                NSRect(x: offset + 20, y: 380, width: 1040, height: 600),
+                NSRect(x: offset + 500, y: 50, width: 720, height: 440)
+            ] {
+                let frame = VMFlClashWindows.initialFrame(size: size, minimum: minimum, beside: guest, in: screen)
+                XCTAssertTrue(screen.contains(frame))
+                XCTAssertFalse(frame.intersects(guest))
+                XCTAssertGreaterThanOrEqual(frame.width, minimum.width)
+                XCTAssertGreaterThanOrEqual(frame.height, minimum.height)
+            }
+            let full = VMFlClashWindows.initialFrame(size: size, minimum: minimum, beside: screen, in: screen)
+            XCTAssertTrue(screen.contains(full))
+            XCTAssertEqual(full.size, size)
+        }
+    }
+
     func testExclusiveAdapterAndMissingProfile() throws {
         let network = adapter(URL(fileURLWithPath: "/test.yaml"))
         XCTAssertThrowsError(try UTMAppleConfigurationNetwork.flClashAdapter(in: [adapter()]))

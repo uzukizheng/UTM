@@ -5,6 +5,8 @@ import SwiftUI
 /// The same picker edits a stopped VM's draft or asks one running VM's engine.
 @MainActor
 struct VMFlClashNodesView: View {
+    static let minimumWindowContentSize = NSSize(width: 604, height: 420)
+
     enum Source {
         case settings(Binding<UTMFlClashSettings>, UUID)
         case running(any UTMFlClashMachine)
@@ -73,7 +75,8 @@ struct VMFlClashNodesView: View {
                         Text("Monitor").tag(Tab.monitor)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 416)
+                    .labelsHidden()
+                    .frame(minWidth: 280, idealWidth: 380, maxWidth: 416)
                     .disabled(busy || testing != nil)
                 }
                 Spacer()
@@ -120,18 +123,21 @@ struct VMFlClashNodesView: View {
                             VMFlClashOverridesView(manager: vm.flClashProfiles, source: url)
                         }
                 }
-                Button("Done") {
-                    if case .settings(let network, _) = source {
+                if case .settings(let network, _) = source {
+                    Button("Done") {
                         network.wrappedValue.flClashSelections = draft
+                        close()
                     }
-                    close()
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(busy || needsReset || error != nil)
+                } else {
+                    Button("Close", action: close).disabled(busy)
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(busy || (!running && (needsReset || error != nil)))
             }
             .padding(14)
         }
-        .frame(width: running ? 738 : 648, height: running ? 520 : 468)
+        .frame(minWidth: running ? Self.minimumWindowContentSize.width : 648, maxWidth: running ? .infinity : 648,
+               minHeight: running ? Self.minimumWindowContentSize.height : 468, maxHeight: running ? .infinity : 468)
         .background(Color(nsColor: .windowBackgroundColor))
         .onDisappear { batch?.cancel() }
         .task(id: tab) {
@@ -142,7 +148,7 @@ struct VMFlClashNodesView: View {
                 draft = network.wrappedValue.flClashSelections
             }
             await refresh()
-            // A subscription refresh or automatic group can change while the sheet is open.
+            // A subscription refresh or automatic group can change while the window is open.
             while running && !Task.isCancelled {
                 do {
                     try await Task.sleep(nanoseconds: 5_000_000_000)

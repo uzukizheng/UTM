@@ -3507,3 +3507,4 @@ VMWizardOSMacView */
 "Allow Remote Profiles" = "允许远程配置";
 "Remote profiles can change rules, nodes and DNS settings. Changing this setting reconnects a running VM." = "远程配置可更改分流规则、节点和 DNS 设置。切换此选项会重连正在运行的虚拟机。";
 "Create a local YAML profile or choose a file in Network settings." = "新建本地 YAML 配置，或在网络设置中选择文件。";
+"Keep FlClash on Top" = "置顶 FlClash 窗口";

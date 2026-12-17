@@ -3,14 +3,12 @@
 import SwiftUI
 import Carbon.HIToolbox
 
-/// Opens an existing VM's sheet, or a standalone panel for a headless guest.
 /// A global shortcut presents a chooser so it never switches a different VM.
 @MainActor
-final class VMFlClashShortcuts: NSObject, NSWindowDelegate {
+final class VMFlClashShortcuts: NSObject {
     static let shared = VMFlClashShortcuts()
     static let preference = "FlClashGlobalShortcut"
     private weak var data: UTMData?
-    private var windows: [UUID: NSWindow] = [:]
     private var key: EventHotKeyRef?
     private var handler: EventHandlerRef?
 
@@ -80,31 +78,121 @@ final class VMFlClashShortcuts: NSObject, NSWindowDelegate {
     }
 
     func show(_ item: VMData) {
-        guard let machine = item.wrapped as? any UTMFlClashMachine, machine.state == .started,
-              machine.flClashSettings != nil else { return }
+        guard let machine = item.wrapped as? any UTMFlClashMachine, machine.flClashSettings != nil else { return }
+        let display = data?.vmWindows[item] as? VMDisplayWindowController
+        VMFlClashWindows.shared.show(for: machine, beside: display?.window)
+    }
+}
+
+/// Multiple displays and the menu bar share one monitor per VM session.
+@MainActor
+final class VMFlClashWindows: NSObject, NSWindowDelegate {
+    static let shared = VMFlClashWindows()
+    private var windows: [ObjectIdentifier: NSWindow] = [:]
+
+    func show(for vm: any UTMVirtualMachine, beside display: NSWindow?, server: UTMRemoteClient.Remote? = nil) {
+        guard vm.state == .started else { return }
         NSApp.activate(ignoringOtherApps: true)
-        if let controller = data?.vmWindows[item] as? VMDisplayWindowController {
-            controller.showWindow(nil)
-            controller.showFlClashNodes()
-        } else if let window = windows[item.id] {
+        let key = ObjectIdentifier(vm)
+        if let window = windows[key] {
+            if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
-        } else {
-            let id = item.id
-            let view = VMFlClashNodesView(source: .running(machine), vmName: machine.name) { [weak self] in
-                self?.windows[id]?.close()
-            }
-            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
-            window.title = machine.name + " · FlClash"
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-            windows[id] = window
-            window.center()
-            window.makeKeyAndOrderFront(nil)
+            return
         }
+
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
+        window.title = vm.name + " · FlClash"
+        let close: () -> Void = { [weak window] in window?.performClose(nil) }
+        let minimum: NSSize
+        if let machine = vm as? any UTMFlClashMachine, machine.flClashSettings != nil {
+            let view = VMFlClashNodesView(source: .running(machine), vmName: vm.name, close: close)
+            window.contentViewController = NSHostingController(rootView: view)
+            minimum = VMFlClashNodesView.minimumWindowContentSize
+            window.setContentSize(NSSize(width: 738, height: 520))
+        } else if let server {
+            let view = UTMRemoteFlClash(server: server, id: vm.id, name: vm.name, close: close)
+            window.contentViewController = NSHostingController(rootView: view)
+            minimum = UTMRemoteFlClash.minimumWindowContentSize
+            window.setContentSize(NSSize(width: 544, height: 468))
+        } else {
+            return
+        }
+        window.minSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: minimum)).size
+        addPin(to: window)
+        window.delegate = self
+        windows[key] = window
+        let name = "FlClash.\(server == nil ? "local" : "remote").\(vm.id)"
+        if !window.setFrameUsingName(name) {
+            if let display, display.isVisible, !display.isMiniaturized, let screen = display.screen {
+                let frame = Self.initialFrame(size: window.frame.size, minimum: window.minSize,
+                                              beside: display.frame, in: screen.visibleFrame)
+                window.setFrame(frame, display: false)
+            } else {
+                window.center()
+            }
+        }
+        window.setFrameAutosaveName(name)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func close(for vm: any UTMVirtualMachine) {
+        guard let window = windows[ObjectIdentifier(vm)] else { return }
+        if let sheet = window.attachedSheet { window.endSheet(sheet, returnCode: .cancel) }
+        window.close()
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard let closing = notification.object as? NSWindow else { return }
-        windows = windows.filter { $0.value !== closing }
+        guard let window = notification.object as? NSWindow else { return }
+        windows = windows.filter { $0.value !== window }
+        // Detach the hosting view now so SwiftUI cancels its polling tasks.
+        window.contentViewController = nil
+    }
+
+    private func addPin(to window: NSWindow) {
+        let label = NSLocalizedString("Keep FlClash on Top", comment: "FlClash window")
+        guard let image = NSImage(systemSymbolName: "pin", accessibilityDescription: label) else { return }
+        let button = NSButton(image: image, target: self, action: #selector(togglePin(_:)))
+        button.setButtonType(.toggle)
+        button.alternateImage = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: label)
+        button.isBordered = false
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        button.frame.size = NSSize(width: 36, height: 24)
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.layoutAttribute = .right
+        accessory.view = button
+        window.addTitlebarAccessoryViewController(accessory)
+    }
+
+    @objc private func togglePin(_ button: NSButton) {
+        button.window?.level = button.state == .on ? .floating : .normal
+    }
+
+    /// Use free space alongside the display first. Never move or resize the guest.
+    static func initialFrame(size: NSSize, minimum: NSSize, beside guest: NSRect, in screen: NSRect) -> NSRect {
+        let gap: CGFloat = 12
+        let right = screen.maxX - guest.maxX - gap
+        let left = guest.minX - screen.minX - gap
+        let above = screen.maxY - guest.maxY - gap
+        let below = guest.minY - screen.minY - gap
+        var frame = NSRect(origin: .zero, size: size)
+        if max(left, right) >= minimum.width {
+            frame.size.width = min(size.width, max(left, right))
+            frame.origin.x = right >= left ? guest.maxX + gap : guest.minX - gap - frame.width
+            frame.origin.y = guest.maxY - frame.height
+        } else {
+            if max(above, below) >= minimum.height {
+                frame.size.height = min(size.height, max(above, below))
+            }
+            frame.origin.x = right >= left ? screen.maxX - frame.width : screen.minX
+            frame.origin.y = above > below ? screen.maxY - frame.height : screen.minY
+        }
+        frame.origin.x = max(screen.minX, min(frame.minX, screen.maxX - frame.width))
+        frame.origin.y = max(screen.minY, min(frame.minY, screen.maxY - frame.height))
+        return frame
     }
 }

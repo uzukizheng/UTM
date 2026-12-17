@@ -47,6 +47,8 @@ import IOKit.pwr_mgt
             if state == .started {
                 hasStarted = true
                 didStart()
+            } else {
+                VMFlClashWindows.shared.close(for: self.vm)
             }
             if state == .paused {
                 releaseIdleSleepAssertion()

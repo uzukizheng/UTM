@@ -62,6 +62,10 @@ struct UTMRemoteFlClash: View {
     @State private var search = ""
     @State private var pending = false
     @State private var failed = false
+    #if os(macOS)
+    static let minimumWindowContentSize = NSSize(width: 440, height: 340)
+    @State private var requestVersion = 0
+    #endif
     @State private var delays: [String: [String: Int]] = [:]
 
     var body: some View {
@@ -96,7 +100,28 @@ struct UTMRemoteFlClash: View {
         }
         .padding()
         #if os(macOS)
-        .frame(width: 544, height: 468)
+        .frame(minWidth: Self.minimumWindowContentSize.width, maxWidth: .infinity,
+               minHeight: Self.minimumWindowContentSize.height, maxHeight: .infinity)
+        .task(id: page) {
+            guard page == .connections else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: failed ? 5_000_000_000 : 1_000_000_000) } catch { return }
+                guard !pending else { continue }
+                let version = requestVersion
+                do {
+                    let reply = try await UTMRemoteClient.withDeadline(10) {
+                        try await server.flClash(id: id, action: .connections)
+                    }
+                    guard !Task.isCancelled, version == requestVersion else { continue }
+                    if let list = reply.connections {
+                        rows = list.rows
+                        failed = false
+                    }
+                } catch {
+                    if !Task.isCancelled && version == requestVersion { failed = true }
+                }
+            }
+        }
         #endif
         .onAppear(perform: refresh)
         .onChange(of: page) { _ in search = ""; refresh() }
@@ -175,6 +200,9 @@ struct UTMRemoteFlClash: View {
 
     private func send(_ action: Control.Action) {
         guard !pending else { return }
+        #if os(macOS)
+        requestVersion &+= 1
+        #endif
         pending = true
         failed = false
         Task {
