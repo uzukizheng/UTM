@@ -250,6 +250,7 @@ pub(crate) struct InterceptorSlot(pub Arc<dyn ConnInterceptor>);
 /// is built, so a replacement profile cannot weaken the host's network policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PacketPolicy {
+    pub local_only: bool,
     pub dns_proxy: Option<Arc<str>>,
     pub dns_routes: Arc<std::collections::HashSet<String>>,
     pub https_resolvers: Arc<std::collections::HashSet<String>>,
@@ -401,6 +402,13 @@ impl Tunnel {
         dns: Option<Arc<dyn concord_dns::HostDns>>,
     ) {
         *concord_common::sync::lock(&self.inner.next_policy) = (policy, dns);
+    }
+
+    /// The packet host installs this before setup, including first-use downloads.
+    pub fn allows_resource_downloads(&self) -> bool {
+        !concord_common::sync::lock(&self.inner.next_policy)
+            .0
+            .local_only
     }
 
     pub fn set_interceptor(&self, interceptor: Arc<dyn ConnInterceptor>) {

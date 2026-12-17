@@ -172,12 +172,84 @@ extension UTMFlClashTests {
         """
     }
 
+    func testLocalOnlyBlocksDownloadsAndCachesForJustOneVM() async throws {
+        let id = UUID()
+        let other = UUID()
+        let subscription = UTMFlClashSubscription(name: "External", address: URL(string: "https://example.invalid/sub"),
+                                                  intervalHours: 1, updated: .distantPast)
+        var requests = 0
+        let manager = UTMFlClashProfiles(vmID: id) { _ in
+            requests += 1
+            return Data(self.subscriptionProfile.utf8)
+        }
+        defer { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
+        XCTAssertTrue(manager.localOnly)
+        XCTAssertTrue(UTMFlClashProfiles.localOnly(for: nil))
+        let blocked = await manager.perform { try await manager.update(subscription) }
+        XCTAssertFalse(blocked)
+        XCTAssertEqual(manager.failure, .localOnly)
+        XCTAssertEqual(requests, 0)
+        try await manager.setLocalOnly(false)
+        XCTAssertTrue(UTMFlClashProfiles(vmID: other).localOnly)
+        XCTAssertFalse(UTMFlClashProfiles(vmID: id).localOnly)
+        try await manager.update(subscription)
+        XCTAssertEqual(requests, 1)
+        let url = manager.file(subscription)
+        let saved = try Data(contentsOf: url)
+        try await manager.setLocalOnly(true)
+        let batch = await manager.perform { try await manager.updateAll() }
+        XCTAssertFalse(batch)
+        XCTAssertEqual(requests, 1)
+        XCTAssertThrowsError(try UTMFlClashNetwork.readProfile(url))
+        do {
+            _ = try await UTMFlClashNetwork.start(for: [adapter(url)], vmID: id)
+            XCTFail("A cached subscription must not start")
+        } catch let error as UTMFlClashError { XCTAssertEqual(error, .localOnly) }
+        do {
+            _ = try await UTMFlClashNetwork.preview(url, vmID: id)
+            XCTFail("A cached subscription must not be offered for node selection")
+        } catch let error as UTMFlClashError { XCTAssertEqual(error, .localOnly) }
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+        XCTAssertThrowsError(try UTMFlClashNetwork.readProfile(XCTUnwrap(subscription.address)))
+    }
+
+    func testExternalListsCannotBeIntroducedByLocalFilesOrScripts() async throws {
+        let id = UUID()
+        let manager = UTMFlClashProfiles(vmID: id)
+        let local = UTMFlClashSubscription(name: "Static", address: nil, intervalHours: 0, updated: Date())
+        defer { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
+        let rules = Data(subscriptionProfile.utf8)
+        try await manager.save(local, data: rules)
+        let file = manager.file(local)
+        let original = try Data(contentsOf: file)
+        let invalid = Data("rules: [\"GEOSITE,gfw,REJECT\", \"MATCH,DIRECT\"]".utf8)
+        let accepted = await manager.perform { try await manager.save(local, data: invalid) }
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(manager.failure, .remoteResources)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        var settings = UTMFlClashOverrides()
+        settings.script = "function main(c) { c.rules.unshift('GEOSITE,gfw,REJECT'); return c; }"
+        let applied = await manager.perform { try await manager.saveOverrides(settings, source: file, reset: false) }
+        XCTAssertFalse(applied)
+        XCTAssertEqual(manager.failure, .remoteResources)
+        XCTAssertEqual(try UTMFlClashOverrides.read(id), .init())
+        let started = try await UTMFlClashNetwork.start(for: [adapter(file)], vmID: id)
+        let live = try XCTUnwrap(started)
+        do {
+            try await live.reload(invalid, selections: [:])
+            XCTFail("Geodata must be rejected before reload")
+        } catch let error as UTMFlClashError { XCTAssertEqual(error, .remoteResources) }
+        let groups = try await live.groups()
+        XCTAssertEqual(groups.first?.current, "Tokyo")
+    }
+
     func testSubscriptionStorageIsolationUpdateAndDelete() async throws {
         let id = UUID()
         let url = try XCTUnwrap(URL(string: "https://example.invalid/subscription?token=fixture"))
         let sub = UTMFlClashSubscription(name: "Test", address: url, intervalHours: 6, updated: .distantPast)
         let manager = UTMFlClashProfiles(vmID: id) { _ in Data(self.subscriptionProfile.utf8) }
         defer { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
+        try await manager.setLocalOnly(false)
         try await manager.update(sub)
         let file = manager.file(sub)
         let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
@@ -193,7 +265,7 @@ extension UTMFlClashTests {
         XCTAssertFalse(manual.isDue(at: .distantFuture))
         try await manager.update(manual)
         XCTAssertEqual(try UTMFlClashSubscription.list(for: id).map(\.name), ["Renamed"])
-        let groups = try await UTMFlClashNetwork.preview(file)
+        let groups = try await UTMFlClashNetwork.preview(file, vmID: id)
         XCTAssertEqual(groups.first?.name, "Region")
         let previous = try Data(contentsOf: file)
         let bad = UTMFlClashProfiles(vmID: id) { _ in Data("rules: [".utf8) }
@@ -220,6 +292,7 @@ extension UTMFlClashTests {
             try? FileManager.default.removeItem(at: root)
             try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id))
         }
+        try await manager.setLocalOnly(false)
         try await manager.update(sub)
         config.information.name = "test"
         config.system.boot = try UTMAppleConfigurationBoot(for: .linux)
@@ -242,7 +315,7 @@ extension UTMFlClashTests {
         for data in [encoded, exported] {
             XCTAssertNil(data.range(of: Data("no-export-token".utf8)))
         }
-        let instance = try await UTMFlClashNetwork.start(for: vm.config.networks)
+        let instance = try await UTMFlClashNetwork.start(for: vm.config.networks, vmID: id)
         let groups = try await instance?.groups()
         XCTAssertEqual(groups?.first?.current, "Tokyo")
     }
@@ -371,6 +444,7 @@ extension UTMFlClashTests {
         let address = try XCTUnwrap(URL(string: "https://example.invalid/private-subscription"))
         let item = Profile(name: "One", address: address, intervalHours: 24, updated: Date())
         let local = Profile(name: "Two", address: nil, intervalHours: 0, updated: Date())
+        try await manager.setLocalOnly(false)
         try await manager.save(item, data: Data(subscriptionProfile.utf8))
         try await manager.save(local, data: Data("rules:\n  - MATCH,REJECT".utf8))
         var edits = UTMFlClashOverrides()
@@ -386,6 +460,11 @@ extension UTMFlClashTests {
         XCTAssertThrowsError(try UTMFlClashBackup.open(modified, password: "test passphrase"))
         let decoded = try UTMFlClashBackup.open(bytes, password: "test passphrase")
         let target = UTMFlClashProfiles(vmID: other)
+        let blocked = await target.perform { _ = try await target.restore(decoded) }
+        XCTAssertFalse(blocked)
+        XCTAssertEqual(target.failure, .localOnly)
+        XCTAssertTrue(try Profile.list(for: other).isEmpty)
+        try await target.setLocalOnly(false)
         let active = try await target.restore(decoded)
         XCTAssertEqual(decoded.selections["Region"], "Tokyo")
         XCTAssertNotEqual(Profile.identifier(active, for: other), item.id)
@@ -415,6 +494,7 @@ extension UTMFlClashTests {
             return Data("rules:\n  - MATCH,REJECT".utf8)
         }
         let original = Data(subscriptionProfile.utf8)
+        try await manager.setLocalOnly(false)
         for name in ["broken", "local", "working"] {
             let item = Profile(name: name, address: name == "local" ? nil : URL(string: "https://example.invalid/" + name), intervalHours: 0, updated: Date())
             try await manager.save(item, data: original)
@@ -682,6 +762,7 @@ extension UTMFlClashTests {
         try yaml.write(to: url)
         let source = UTMFlClashSubscription(name: "Test", address: URL(string: "https://example.invalid/test"),
                                              intervalHours: 0, updated: Date())
+        try await manager.setLocalOnly(false)
         try await manager.save(source, data: yaml)
         let subscription = manager.file(source)
         let local = try await UTMFlClashNetwork.start(for: [adapter(url)], vmID: UUID())
@@ -694,12 +775,12 @@ extension UTMFlClashTests {
         XCTAssertTrue(protected.contains("192.0.2.40"), protected)
         var edits = UTMFlClashOverrides()
         edits.rules = ["DOMAIN,localhost,DIRECT"]
-        let count = try edits.trustedRuleCount(for: subscription)
-        XCTAssertEqual(count, 1)
-        try await network.reload(edits.applying(to: yaml), selections: [:], trustedRules: count)
+        let origin = try edits.source(for: subscription, vmID: id)
+        XCTAssertEqual(origin.trustedRules, 1)
+        try await network.reload(edits.applying(to: yaml), selections: [:], source: origin)
         let approved: String = try await network.inspect("lookup", name: "localhost", kind: "A")
         XCTAssertTrue(approved.contains("127.0.0.1"), approved)
-        try await network.reload(yaml, selections: [:], trustedRules: 0)
+        try await network.reload(yaml, selections: [:], source: UTMFlClashSource(trustedRules: 0, allowRemote: true, subscription: true))
         let removed: String = try await network.inspect("lookup", name: "localhost", kind: "A")
         XCTAssertTrue(removed.contains("192.0.2.40"), removed)
         XCTAssertEqual(try Data(contentsOf: url), yaml)

@@ -135,11 +135,13 @@ struct VMFlClashMonitorView: View {
             Text("Checks contact ipify or the services tested via this engine. Results describe the selected route, not every guest connection.")
                 .font(.caption).foregroundColor(.secondary)
             HStack {
-                Menu("Update Geodata") {
-                    ForEach(["MMDB", "ASN", "GEOSITE"], id: \.self) { kind in
-                        Button(kind) { run("geo", name: kind) }
-                    }
-                }.fixedSize()
+                if !vm.flClashProfiles.localOnly {
+                    Menu("Update Geodata") {
+                        ForEach(["MMDB", "ASN", "GEOSITE"], id: \.self) { kind in
+                            Button(kind) { run("geo", name: kind) }
+                        }
+                    }.fixedSize()
+                }
                 if operation { ProgressView().controlSize(.small) }
             }
             ScrollView {
@@ -180,7 +182,9 @@ struct VMFlClashMonitorView: View {
                 if item.kind == "Proxy" {
                     Button("Health Check") { run("health", name: item.label) }
                 }
-                Button("Update") { run("update", name: item.label, kind: item.kind ?? "") }
+                if !vm.flClashProfiles.localOnly {
+                    Button("Update") { run("update", name: item.label, kind: item.kind ?? "") }
+                }
             }
         }.padding(.vertical, 8).padding(.horizontal, 4).disabled(operation)
     }

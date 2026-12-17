@@ -12,6 +12,8 @@ enum UTMFlClashError: LocalizedError {
     case extraNetwork
     case missingProfile
     case invalidProfile
+    case localOnly
+    case remoteResources
     case unavailable
     case staleSelection
     case rejectedSelection
@@ -38,6 +40,10 @@ enum UTMFlClashError: LocalizedError {
             return NSLocalizedString("FlClash requires a single network adapter. Remove the other adapters before saving.", comment: "FlClash")
         case .missingProfile:
             return NSLocalizedString("Select a readable FlClash YAML profile in Network settings.", comment: "FlClash")
+        case .localOnly:
+            return NSLocalizedString("Local profiles only. Select a local YAML file or create a profile for this VM. Saved subscriptions are blocked.", comment: "FlClash")
+        case .remoteResources:
+            return NSLocalizedString("This VM only accepts local rules and nodes. Remove external providers and GeoSite, GeoIP or ASN database rules.", comment: "FlClash")
         case .invalidProfile:
             return NSLocalizedString("FlClash could not load this profile. Check the YAML, rule mode, rules and proxy names.", comment: "FlClash")
         case .staleSelection:
@@ -92,15 +98,20 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         return try await background {
             let revision = fileRevision(url)
             let edits = try vmID.map(UTMFlClashOverrides.read) ?? .init()
-            return try UTMFlClashNetwork(profile: edits.applying(to: readProfile(url)), macAddress: macAddress,
+            let source = try edits.source(for: url, vmID: vmID)
+            let data = try readProfile(url, allowRemote: source.allowRemote)
+            return try UTMFlClashNetwork(profile: edits.applying(to: data), macAddress: macAddress,
                                         selections: settings.flClashSelections, revision: revision, privacy: edits.privacy,
-                                        trustedRules: edits.trustedRuleCount(for: url))
+                                        source: source)
         }
     }
 
-    static func readProfile(_ url: URL) throws -> Data {
+    static func readProfile(_ url: URL, allowRemote: Bool = false) throws -> Data {
+        guard url.isFileURL else { throw UTMFlClashError.localOnly }
         if UTMFlClashSubscription.isManaged(url) {
-            return try UTMFlClashSubscription.read(url).content
+            let document = try UTMFlClashSubscription.read(url)
+            guard allowRemote || document.subscription.address == nil else { throw UTMFlClashError.localOnly }
+            return document.content
         }
         let scoped = url.startAccessingSecurityScopedResource()
         defer {
@@ -144,7 +155,10 @@ final class UTMFlClashNetwork: @unchecked Sendable {
     static func preview(_ url: URL, vmID: UUID? = nil) async throws -> [UTMFlClashGroup] {
         try await background {
             let edits = try vmID.map(UTMFlClashOverrides.read) ?? .init()
-            return try edits.applying(to: readProfile(url)).withUnsafeBytes { bytes in
+            let source = try edits.source(for: url, vmID: vmID)
+            let data = try edits.applying(to: readProfile(url, allowRemote: source.allowRemote))
+            if !source.allowRemote { try checkLocal(data) }
+            return try data.withUnsafeBytes { bytes in
                 try decode(utm_flclash_preview(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count), error: .invalidProfile)
             }
         }
@@ -168,8 +182,15 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
     }
 
-    static func normalizeSubscription(_ data: Data) async throws -> Data {
+    static func checkLocal(_ data: Data) throws {
+        let status = data.withUnsafeBytes { utm_flclash_check_local($0.bindMemory(to: UInt8.self).baseAddress, $0.count) }
+        if status == -4 { throw UTMFlClashError.remoteResources }
+        guard status == 0 else { throw UTMFlClashError.invalidProfile }
+    }
+
+    static func normalizeSubscription(_ data: Data, localOnly: Bool) async throws -> Data {
         try await background {
+            if localOnly { try checkLocal(data) }
             let text: String = try data.withUnsafeBytes { bytes in
                 try decode(utm_flclash_subscription(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count), error: .invalidProfile)
             }
@@ -177,17 +198,18 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
     }
 
-    func reload(_ data: Data, selections: [String: String], privacy: UTMFlClashProtection = .init(), trustedRules: Int = 0) async throws {
+    func reload(_ data: Data, selections: [String: String], privacy: UTMFlClashProtection = .init(), source: UTMFlClashSource = .init()) async throws {
         try await Self.background { [self] in
             let picks = String(decoding: try JSONEncoder().encode(selections), as: UTF8.self)
             let policy = try privacy.encoded()
             let result = data.withUnsafeBytes { bytes in
-                utm_flclash_reload(session, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, picks, policy, trustedRules)
+                utm_flclash_reload(session, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, picks, policy, source)
             }
             switch result {
             case 0: return
             case -1: throw UTMFlClashError.invalidProfile
             case -3: throw UTMFlClashError.staleSelection
+            case -4: throw UTMFlClashError.remoteResources
             default: throw UTMFlClashError.unavailable
             }
         }
@@ -216,7 +238,7 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
     }
 
-    private init(profile: Data, macAddress: String, selections: [String: String], revision: FileRevision?, privacy: UTMFlClashProtection, trustedRules: Int) throws {
+    private init(profile: Data, macAddress: String, selections: [String: String], revision: FileRevision?, privacy: UTMFlClashProtection, source: UTMFlClashSource) throws {
         initialRevision = revision
         let mac = macAddress.split(separator: ":").compactMap { UInt8($0, radix: 16) }
         guard mac.count == 6, VZMACAddress(string: macAddress) != nil else {
@@ -226,9 +248,10 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         var session: OpaquePointer?
         let policy = try privacy.encoded()
         let descriptor = profile.withUnsafeBytes { bytes in
-            utm_flclash_start(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, mac, picks, policy, trustedRules, &session)
+            utm_flclash_start(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, mac, picks, policy, source, &session)
         }
         guard descriptor >= 0, let session = session else {
+            if descriptor == -4 { throw UTMFlClashError.remoteResources }
             if descriptor == -3 { throw UTMFlClashError.staleSelection }
             throw descriptor == -1 ? UTMFlClashError.invalidProfile : UTMFlClashError.unavailable
         }

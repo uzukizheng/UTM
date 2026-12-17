@@ -176,6 +176,7 @@ final class UTMFlClashProfiles: ObservableObject {
     private var monitor: Task<Void, Never>?
     private var retryAfter = Date.distantPast
     private var revision: UTMFlClashNetwork.FileRevision?
+    @Published private(set) var localOnly: Bool
     @Published private(set) var items: [Subscription] = []
     @Published private(set) var working = false
     @Published private(set) var failure: UTMFlClashError?
@@ -184,12 +185,46 @@ final class UTMFlClashProfiles: ObservableObject {
 
     init(vmID: UUID, vm: (any UTMFlClashMachine)? = nil, fetch: ((URL) async throws -> Data)? = nil) {
         self.vmID = vmID
+        self.localOnly = Self.localOnly(for: vmID)
         self.vm = vm
         if let fetch = fetch {
             self.fetch = { url in Subscription.Download(content: try await fetch(url), usage: nil) }
         } else {
             self.fetch = { try await Subscription.download($0) }
         }
+    }
+
+    // Permission belongs to this host and VM. Never import it from a profile,
+    // VM bundle or backup, including backups made before this preference existed.
+    private nonisolated static func permissionKey(_ id: UUID) -> String {
+        "FlClashAllowRemoteSources." + id.uuidString
+    }
+
+    nonisolated static func localOnly(for id: UUID?) -> Bool {
+        guard let id else { return true }
+        return !UserDefaults.standard.bool(forKey: permissionKey(id))
+    }
+
+    func setLocalOnly(_ enabled: Bool) async throws {
+        guard enabled != Self.localOnly(for: vmID) else {
+            localOnly = enabled
+            return
+        }
+        if let vm {
+            guard let url = activeURL else { throw UTMFlClashError.unavailable }
+            let data = try await UTMFlClashNetwork.background {
+                try UTMFlClashNetwork.readProfile(url, allowRemote: !enabled)
+            }
+            // Apply first. A rejected active profile must never leave the UI
+            // claiming protection while a remote worker is still running.
+            try await vm.applyFlClashProfile(url, data: data, localOnly: enabled)
+        }
+        if enabled {
+            UserDefaults.standard.removeObject(forKey: Self.permissionKey(vmID))
+        } else {
+            UserDefaults.standard.set(true, forKey: Self.permissionKey(vmID))
+        }
+        localOnly = enabled
     }
 
     deinit { monitor?.cancel() }
@@ -199,6 +234,7 @@ final class UTMFlClashProfiles: ObservableObject {
     func file(_ item: Subscription) -> URL { Subscription.file(item.id, for: vmID) }
 
     func load() async {
+        localOnly = Self.localOnly(for: vmID)
         let id = vmID
         do {
             let loaded = try await UTMFlClashNetwork.background { try Subscription.list(for: id) }
@@ -225,6 +261,7 @@ final class UTMFlClashProfiles: ObservableObject {
 
     /// Active subscriptions replace the cached profile only after this engine accepts the change.
     func update(_ item: Subscription) async throws {
+        guard !Self.localOnly(for: vmID) else { throw UTMFlClashError.localOnly }
         guard !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let url = item.address, Subscription.validAddress(url) else { throw UTMFlClashError.invalidSubscription }
         let response = try await fetch(url)
@@ -234,6 +271,7 @@ final class UTMFlClashProfiles: ObservableObject {
     }
 
     func updateAll() async throws {
+        guard !Self.localOnly(for: vmID) else { throw UTMFlClashError.localOnly }
         var firstFailure: Error?
         for item in items where item.address != nil {
             try Task.checkCancellation()
@@ -245,7 +283,9 @@ final class UTMFlClashProfiles: ObservableObject {
     func save(_ item: Subscription, data: Data) async throws {
         guard data.count <= 16 * 1024 * 1024 else { throw UTMFlClashError.tooLarge }
         guard !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw UTMFlClashError.invalidProfile }
-        let content = try await UTMFlClashNetwork.normalizeSubscription(data)
+        let restricted = Self.localOnly(for: vmID)
+        guard !restricted || item.address == nil else { throw UTMFlClashError.localOnly }
+        let content = try await UTMFlClashNetwork.normalizeSubscription(data, localOnly: restricted)
         var updated = item
         updated.updated = Date()
         let saved = updated
@@ -254,6 +294,7 @@ final class UTMFlClashProfiles: ObservableObject {
         let temporary = try await UTMFlClashNetwork.background { try saved.stage(content: content, for: id) }
         defer { try? FileManager.default.removeItem(at: temporary) }
         try Task.checkCancellation()
+        guard Self.localOnly(for: vmID) == restricted else { throw UTMFlClashError.busy }
         if let vm = vm, vm.currentFlClashProfile == target {
             try await vm.applyFlClashProfile(target, data: content, staged: temporary, isSubscription: item.address != nil)
             lastApplied = Date()
@@ -278,8 +319,9 @@ final class UTMFlClashProfiles: ObservableObject {
 
     func apply(_ url: URL, reset: Bool = false) async throws {
         guard let vm = vm else { throw UTMFlClashError.unavailable }
+        let allowRemote = !Self.localOnly(for: vmID)
         let (stamp, data) = try await UTMFlClashNetwork.background {
-            (UTMFlClashNetwork.fileRevision(url), try UTMFlClashNetwork.readProfile(url))
+            (UTMFlClashNetwork.fileRevision(url), try UTMFlClashNetwork.readProfile(url, allowRemote: allowRemote))
         }
         try await vm.applyFlClashProfile(url, data: data, reset: reset)
         revision = stamp
@@ -313,7 +355,7 @@ final class UTMFlClashProfiles: ObservableObject {
     func checkForUpdates(now: Date = Date()) async {
         guard !working, let vm = vm, vm.state == .started, let url = vm.currentFlClashProfile else { return }
         if Subscription.isManaged(url) {
-            guard now >= retryAfter, let item = items.first(where: { file($0) == url }), item.isDue(at: now) else { return }
+            guard !Self.localOnly(for: vmID), now >= retryAfter, let item = items.first(where: { file($0) == url }), item.isDue(at: now) else { return }
             if !(await perform({ try await self.update(item) })) {
                 retryAfter = now.addingTimeInterval(300)
             }
@@ -338,7 +380,8 @@ extension UTMFlClashProfiles {
             try Task.checkCancellation()
             if let vm = vm {
                 guard let url = imported.active else { throw UTMFlClashError.missingProfile }
-                let data = try await UTMFlClashNetwork.background { try UTMFlClashNetwork.readProfile(url) }
+                let allowRemote = !Self.localOnly(for: vmID)
+                let data = try await UTMFlClashNetwork.background { try UTMFlClashNetwork.readProfile(url, allowRemote: allowRemote) }
                 try await vm.applyFlClashProfile(url, data: data, staged: imported.staged, overrides: backup.overrides,
                                                   restoredPicks: backup.selections)
             } else {

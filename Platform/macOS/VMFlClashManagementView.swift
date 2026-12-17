@@ -42,6 +42,7 @@ struct VMFlClashProfilesView: View {
     @State private var deleting: UTMFlClashSubscription?
     @State private var importing = false
     @State private var resetting = false
+    @State private var confirmRemote = false
 
     private struct Document: Identifiable {
         let id = UUID()
@@ -56,6 +57,38 @@ struct VMFlClashProfilesView: View {
 
     private var active: URL? { selection?.wrappedValue.flClashProfileURL ?? manager.activeURL }
 
+    private var sourceControl: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("Local profiles only", isOn: Binding(get: { manager.localOnly }, set: { enabled in
+                if enabled {
+                    Task { await manager.perform { try await manager.setLocalOnly(true) } }
+                } else {
+                    confirmRemote = true
+                }
+            })).toggleStyle(.switch)
+            if manager.localOnly {
+                Text("Only local YAML and manual edits are allowed. Subscriptions, cached subscriptions and external lists are blocked.")
+                    .font(.caption).foregroundColor(.secondary)
+                if manager.items.contains(where: { $0.address != nil && manager.file($0) == active }) {
+                    Text("The selected subscription is blocked. Select a local profile before starting this VM.")
+                        .font(.caption).foregroundColor(.orange)
+                }
+            } else {
+                Text("This VM can download subscription rules and nodes. Switch to a local profile before enabling local-only mode.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .alert("Allow remote profiles for this VM?", isPresented: $confirmRemote) {
+            Button("Cancel", role: .cancel) {}
+            Button("Allow Remote Profiles") {
+                Task { await manager.perform { try await manager.setLocalOnly(false) } }
+            }
+        } message: {
+            Text("Remote profiles can change rules, nodes and DNS settings. Changing this setting reconnects a running VM.")
+        }
+    }
+
     private func use(_ url: URL) {
         if let selection = selection {
             selection.wrappedValue.setFlClashProfile(url)
@@ -66,6 +99,8 @@ struct VMFlClashProfilesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            sourceControl
+            Divider()
             if selection == nil, let active = active {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
@@ -116,19 +151,25 @@ struct VMFlClashProfilesView: View {
                 Button { backup = true } label: {
                     Image(systemName: "externaldrive")
                 }.help("Backup and Restore")
-                Button("Update All") {
-                    Task { await manager.perform { try await manager.updateAll() } }
-                }.disabled(!manager.items.contains { $0.address != nil })
-                Button("New YAML…") { document = Document(source: nil) }
-                Button { editing = Editor(item: nil) } label: {
-                    Label("Add Subscription…", systemImage: "plus")
+                if !manager.localOnly {
+                    Button("Update All") {
+                        Task { await manager.perform { try await manager.updateAll() } }
+                    }.disabled(!manager.items.contains { $0.address != nil })
+                    Button { editing = Editor(item: nil) } label: {
+                        Label("Add Subscription…", systemImage: "plus")
+                    }
                 }
+                Button("New YAML…") { document = Document(source: nil) }
             }
             if manager.items.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "arrow.triangle.2.circlepath").font(.title)
-                    Text("No subscriptions or local copies")
-                    Text("Import a Clash YAML or node subscription URL.").foregroundColor(.secondary)
+                    if manager.localOnly {
+                        Text("Create a local YAML profile or choose a file in Network settings.")
+                    } else {
+                        Text("No subscriptions or local copies")
+                        Text("Import a Clash YAML or node subscription URL.").foregroundColor(.secondary)
+                    }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
@@ -148,7 +189,7 @@ struct VMFlClashProfilesView: View {
                     Text("Applied")
                     Text(applied, style: .time)
                 }.font(.caption)
-            } else {
+            } else if !manager.localOnly {
                 Text("Only the active subscription updates automatically while the VM runs.")
                     .font(.caption).foregroundColor(.secondary)
             }
@@ -177,6 +218,7 @@ struct VMFlClashProfilesView: View {
     private func row(_ item: UTMFlClashSubscription) -> some View {
         let url = manager.file(item)
         let chosen = active == url
+        let blocked = manager.localOnly && item.address != nil
         return HStack(spacing: 10) {
             Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
                 .foregroundColor(chosen ? .accentColor : .secondary)
@@ -208,21 +250,27 @@ struct VMFlClashProfilesView: View {
                 }
             }
             Spacer()
-            if !chosen {
-                Button("Use") { use(url) }
-            }
-            if item.address != nil {
-                Button(chosen && selection == nil ? "Update and Apply" : "Update") {
-                    Task { await manager.perform { try await manager.update(item) } }
-                }
+            if blocked {
+                Label("Blocked", systemImage: "lock.fill").foregroundColor(.secondary)
             } else {
-                Button("Edit…") { document = Document(source: url, original: item) }
+                if !chosen {
+                    Button("Use") { use(url) }
+                }
+                if item.address != nil {
+                    Button(chosen && selection == nil ? "Update and Apply" : "Update") {
+                        Task { await manager.perform { try await manager.update(item) } }
+                    }
+                } else {
+                    Button("Edit…") { document = Document(source: url, original: item) }
+                }
             }
             Menu {
-                if item.address != nil {
-                    Button("Edit…") { editing = Editor(item: item) }
+                if !blocked {
+                    if item.address != nil {
+                        Button("Edit…") { editing = Editor(item: item) }
+                    }
+                    Button("Edit Copy…") { document = Document(source: url) }
                 }
-                Button("Edit Copy…") { document = Document(source: url) }
                 Button("Delete", role: .destructive) { deleting = item }.disabled(chosen)
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -453,7 +501,7 @@ private struct VMFlClashYAMLEditor: View {
                 Button("Check") {
                     Task {
                         let data = Data(yaml.utf8)
-                        valid = await manager.perform { _ = try await UTMFlClashNetwork.normalizeSubscription(data) }
+                        valid = await manager.perform { _ = try await UTMFlClashNetwork.normalizeSubscription(data, localOnly: manager.localOnly) }
                         message = manager.error
                     }
                 }
@@ -467,7 +515,10 @@ private struct VMFlClashYAMLEditor: View {
         .task {
             do {
                 if let source = source {
-                    let data = try await UTMFlClashNetwork.background { try UTMFlClashNetwork.readProfile(source) }
+                    let allowRemote = !manager.localOnly
+                    let data = try await UTMFlClashNetwork.background {
+                        try UTMFlClashNetwork.readProfile(source, allowRemote: allowRemote)
+                    }
                     guard let text = String(data: data, encoding: .utf8) else { throw UTMFlClashError.invalidProfile }
                     yaml = text
                     name = original?.name ?? manager.items.first(where: { manager.file($0) == source }).map { $0.name + " (2)" } ?? source.lastPathComponent

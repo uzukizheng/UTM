@@ -397,7 +397,10 @@ mod tests {
     fn domain_dns_uses_first_match_and_only_trusted_direct_rules() {
         let yaml = b"proxies:\n  - {name: Exit, type: socks5, server: 127.0.0.1, port: 1}\nrules:\n  - DOMAIN,deny.corp.test,REJECT\n  - DOMAIN,proxy.corp.test,Exit\n  - DOMAIN-SUFFIX,corp.test,DIRECT\n  - DOMAIN,later.corp.test,Exit\n  - DOMAIN,download.test,DIRECT\n  - MATCH,DIRECT\n  - DOMAIN,never.test,Exit";
         let (_, policy) = crate::protection::Protection {
-            trusted_rules: 3,
+            source: crate::sources::Source {
+                trusted_rules: 3,
+                ..Default::default()
+            },
             ..Default::default()
         }
         .prepare(yaml)

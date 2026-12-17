@@ -1330,3 +1330,104 @@ fn protected_upstreams_remove_unsafe_overrides_and_never_use_unbound_sockets() {
     );
     assert!(protection::Protection::parse(br#"{"dns":false}"#).is_err());
 }
+
+#[test]
+fn local_sources_block_external_providers_and_geodata_before_dialing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/list", listener.local_addr().unwrap());
+    let guest = Guest::new(GROUPS);
+    for config in [
+        "rule-providers:\n  gfw: {type: http, url: URL, behavior: domain}\nrules: ['RULE-SET,gfw,REJECT','MATCH,DIRECT']",
+        "proxy-providers:\n  remote: {type: http, url: URL}\nrules: ['MATCH,REJECT']",
+        "proxy-providers:\n  saved: {type: file, path: ./old.yaml}\nrules: ['MATCH,REJECT']",
+        "rules: ['GEOSITE,gfw,REJECT','MATCH,DIRECT']",
+        "rules: ['GEOIP,CN,DIRECT','MATCH,REJECT']",
+        "rules: ['IP-ASN,1234,DIRECT','MATCH,REJECT']",
+        "rules: ['AND,((NETWORK,TCP),(GEOSITE,gfw)),REJECT','MATCH,DIRECT']",
+        "sub-rules:\n  nested: ['GEOSITE,gfw,REJECT']\nrules: ['MATCH,REJECT']",
+        "rule-providers:\n  filter: {type: inline, behavior: classical, payload: ['GEOSITE,gfw']}\nrules: ['MATCH,REJECT']",
+        "dns:\n  enable: true\n  nameserver-policy: {'geosite:gfw': '1.1.1.1'}\nrules: ['MATCH,REJECT']",
+        "dns:\n  fake-ip-filter: ['geosite:gfw']\nrules: ['MATCH,REJECT']",
+    ] {
+        let yaml = config.replace("URL", &url);
+        assert_eq!(
+            start(yaml.as_bytes().to_vec(), MAC, Default::default()).err(),
+            Some(LOCAL_ONLY),
+            "{config}"
+        );
+        assert_eq!(
+            reload_privacy(&guest, &yaml, Default::default()),
+            i64::from(LOCAL_ONLY),
+            "{config}"
+        );
+        assert_eq!(
+            guest.0.request(nodes::Request::List).unwrap()[0]["current"],
+            "Tokyo"
+        );
+    }
+    assert!(
+        guest
+            .0
+            .request(nodes::Request::Monitor(
+                serde_json::json!({"action":"geo","name":"GEOSITE"})
+            ))
+            .is_none()
+    );
+    assert!(listener.accept().is_err());
+}
+
+#[test]
+fn subscriptions_require_host_permission_even_if_cached_yaml_is_static() {
+    let mut settings = protection::Protection::parse(
+        br#"{"dns":false,"webRTC":false,"proxy":"","allowRemote":true}"#,
+    )
+    .unwrap();
+    settings.source.subscription = true;
+    let guest = Guest::new(GROUPS);
+    assert_eq!(settings.prepare(GROUPS.as_bytes()).unwrap_err(), LOCAL_ONLY);
+    assert_eq!(
+        reload_privacy(&guest, GROUPS, settings.clone()),
+        i64::from(LOCAL_ONLY)
+    );
+    settings.source.allow_remote = true;
+    assert_eq!(reload_privacy(&guest, GROUPS, settings), 0);
+    assert_eq!(reload_privacy(&guest, GROUPS, Default::default()), 0);
+    assert!(
+        guest
+            .0
+            .request(nodes::Request::Monitor(
+                serde_json::json!({"action":"geo","name":"GEOSITE"})
+            ))
+            .is_none()
+    );
+}
+
+#[test]
+fn local_sources_allow_inline_lists_and_lan_without_a_remote_database() {
+    let yaml = r#"
+geo-auto-update: true
+rule-providers:
+  mine:
+    type: inline
+    behavior: domain
+    payload: ['+.corp.test']
+rules:
+  - RULE-SET,mine,DIRECT
+  - GEOIP,LAN,DIRECT,no-resolve
+  - MATCH,REJECT
+"#;
+    let (raw, policy) = protection::Protection::default()
+        .prepare(yaml.as_bytes())
+        .unwrap();
+    assert!(policy.packet.local_only);
+    assert_eq!(raw.general["geo-auto-update"], false);
+    let guest = Guest::new(yaml);
+    let answer = guest
+        .0
+        .request(nodes::Request::Monitor(
+            serde_json::json!({"action":"route","name":"wiki.corp.test","kind":"443"}),
+        ))
+        .unwrap();
+    assert!(answer.as_str().unwrap().contains("DIRECT"));
+}

@@ -3497,3 +3497,13 @@ VMWizardOSMacView */
 "Only DNS uses the Mac’s default network. Connection rules stay unchanged. Choose Done, then Apply to reconnect this VM. Subscription updates never add entries." = "仅 DNS 使用 Mac 默认网络，连接仍按原规则分流。点「完成」再点「应用」会重连此虚拟机。订阅更新不会自动添加条目。";
 "Invalid DNS whitelist" = "DNS 白名单格式错误";
 "Enter domain names without a URL, IP address or port. Prefix an exact hostname with =." = "请填写域名，不要填写网址、IP 或端口。精确匹配的主机名前加等号。";
+"Local profiles only" = "仅限本地配置";
+"Local profiles only. Select a local YAML file or create a profile for this VM. Saved subscriptions are blocked." = "此虚拟机仅允许本地配置。请选择本地 YAML 或新建配置。已保存的订阅已停用。";
+"This VM only accepts local rules and nodes. Remove external providers and GeoSite, GeoIP or ASN database rules." = "此虚拟机仅允许本地规则和节点。请移除外部提供者和依赖 GeoSite、GeoIP 或 ASN 数据库的规则。";
+"Only local YAML and manual edits are allowed. Subscriptions, cached subscriptions and external lists are blocked." = "只使用本地 YAML 和手动覆写。禁止远程订阅、订阅缓存和外部规则列表。";
+"The selected subscription is blocked. Select a local profile before starting this VM." = "当前订阅已停用，启动前请切换到本地配置。";
+"This VM can download subscription rules and nodes. Switch to a local profile before enabling local-only mode." = "允许远程订阅更新节点和规则。运行中请先切换到本地配置，再开启限制。";
+"Allow remote profiles for this VM?" = "允许这台虚拟机使用远程配置？";
+"Allow Remote Profiles" = "允许远程配置";
+"Remote profiles can change rules, nodes and DNS settings. Changing this setting reconnects a running VM." = "远程配置可更改分流规则、节点和 DNS 设置。切换此选项会重连正在运行的虚拟机。";
+"Create a local YAML profile or choose a file in Network settings." = "新建本地 YAML 配置，或在网络设置中选择文件。";

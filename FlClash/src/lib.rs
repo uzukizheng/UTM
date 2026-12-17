@@ -8,6 +8,7 @@ mod monitor;
 mod nodes;
 mod overrides;
 mod protection;
+mod sources;
 
 use concord_common::CoreOptions;
 use concord_config::RawConfig;
@@ -25,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 const INVALID_PROFILE: i32 = -1;
 const START_FAILED: i32 = -2;
 const STALE_SELECTION: i32 = -3;
+const LOCAL_ONLY: i32 = -4;
 
 fn profile(bytes: &[u8]) -> Result<RawConfig, i32> {
     read_profile(bytes).map(|(raw, _)| raw)
@@ -324,7 +326,7 @@ pub unsafe extern "C" fn utm_flclash_start(
     mac: *const u8,
     selected: *const std::ffi::c_char,
     privacy: *const std::ffi::c_char,
-    trusted_rules: usize,
+    source: crate::sources::Source,
     session: *mut *mut Session,
 ) -> i32 {
     if bytes.is_null() || size == 0 || mac.is_null() || session.is_null() {
@@ -346,7 +348,7 @@ pub unsafe extern "C" fn utm_flclash_start(
             serde_json::from_slice(data.to_bytes()).map_err(|_| INVALID_PROFILE)?
         };
         let mut options = unsafe { protection::from_c_string(privacy) }?;
-        options.trusted_rules = trusted_rules;
+        options.source = source;
         start_protected(bytes, mac, picks, options)
     })
     .unwrap_or(Err(START_FAILED))

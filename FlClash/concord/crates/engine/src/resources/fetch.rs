@@ -188,6 +188,12 @@ impl Fetcher for FetchAs<'_> {
         request: FetchRequest,
         sink: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<FetchHead, FetchError> {
+        if !self.fetcher.tunnel.allows_resource_downloads() {
+            return Err(FetchError::new(
+                FetchErrorKind::Other,
+                "remote resources disabled by packet host",
+            ));
+        }
         let deadline = Instant::now() + request.timeout;
         let mut hop = FetchHop::parse(&request.url)?;
         let (mut headers, encoding) = request_headers(&request.headers, &self.identity.user_agent);

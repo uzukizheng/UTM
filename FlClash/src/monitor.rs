@@ -247,6 +247,7 @@ impl Monitor {
             "providers" => Some(Value::Array(engine.providers().list().into_iter().enumerate().map(|(i,p)| {
                 json!({"id":i,"label":p.name,"kind":p.kind,"detail":format!("{} · {} · {}  {}",p.kind,p.vehicle_type,p.count,p.update_at)})
             }).collect())),
+            "update" | "geo" if !engine.packet_tunnel().allows_resource_downloads() => None,
             "update" => {
                 if request["kind"] == "Rule" {
                     engine.providers().update_listed_rule(name).await.ok()?;

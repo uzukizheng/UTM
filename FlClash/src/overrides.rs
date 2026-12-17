@@ -154,12 +154,15 @@ fn apply(text: &str, edits: &Value) -> Option<Value> {
         nodes::preview(yaml.as_bytes())?;
     }
     // Validate the same post-script DNS policy as startup, without executing any probes.
-    let settings = match edits.get("protection") {
+    let mut settings = match edits.get("protection") {
         Some(value) => {
             crate::protection::Protection::parse(&serde_json::to_vec(value).ok()?).ok()?
         }
         None => Default::default(),
     };
+    // This offline transform has no VM identity. The host validates its output
+    // under the VM policy, and the live engine checks again before setup.
+    settings.source.allow_remote = true;
     let (candidate, policy) = settings.prepare(yaml.as_bytes()).ok()?;
     let direct_domains = crate::host_dns::Domains::suggestions(&candidate);
     concord_config::load_raw(candidate, &Default::default()).ok()?;

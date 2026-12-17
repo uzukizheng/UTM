@@ -47,7 +47,7 @@ extension UTMFlClashMachine {
 
     func applyFlClashProfile(_ url: URL, data: Data, reset: Bool = false, staged: URL? = nil,
                              overrides: UTMFlClashOverrides? = nil, restoredPicks: [String: String]? = nil,
-                             isSubscription: Bool? = nil) async throws {
+                             isSubscription: Bool? = nil, localOnly: Bool? = nil) async throws {
         guard !isChangingFlClash else { throw UTMFlClashError.busy }
         isChangingFlClash = true
         defer { isChangingFlClash = false }
@@ -61,22 +61,25 @@ extension UTMFlClashMachine {
         let local = subscriptionID == nil ? try UTMRegistryEntry.File(url: url, isReadOnly: true) : nil
         try Task.checkCancellation()
         let vmID = config.information.uuid
-        let (candidate, policy, trusted) = try await UTMFlClashNetwork.background {
+        let (candidate, policy, origin) = try await UTMFlClashNetwork.background {
             let edits = try overrides ?? UTMFlClashOverrides.read(vmID)
-            return (try edits.applying(to: data), edits.privacy, try edits.trustedRuleCount(for: url, isSubscription: isSubscription))
+            let source = try edits.source(for: url, vmID: vmID, isSubscription: isSubscription, localOnly: localOnly)
+            return (try edits.applying(to: data), edits.privacy, source)
         }
         try Task.checkCancellation()
-        try await network.reload(candidate, selections: picks, privacy: policy, trustedRules: trusted)
+        try await network.reload(candidate, selections: picks, privacy: policy, source: origin)
         if let staged = staged {
             do {
                 try UTMFlClashSubscription.publish(staged, to: overrides == nil ? url : UTMFlClashOverrides.file(vmID))
             } catch {
-                let (previous, oldPolicy, oldTrust) = try await UTMFlClashNetwork.background {
+                let (previous, oldPolicy, oldOrigin) = try await UTMFlClashNetwork.background {
                     guard let previous = old.flClashProfileURL else { throw UTMFlClashError.unavailable }
                     let edits = try UTMFlClashOverrides.read(vmID)
-                    return (try edits.applying(to: UTMFlClashNetwork.readProfile(previous)), edits.privacy, try edits.trustedRuleCount(for: previous))
+                    let source = try edits.source(for: previous, vmID: vmID)
+                    let data = try UTMFlClashNetwork.readProfile(previous, allowRemote: source.allowRemote)
+                    return (try edits.applying(to: data), edits.privacy, source)
                 }
-                try await network.reload(previous, selections: old.flClashSelections, privacy: oldPolicy, trustedRules: oldTrust)
+                try await network.reload(previous, selections: old.flClashSelections, privacy: oldPolicy, source: oldOrigin)
                 throw UTMFlClashError.storage
             }
         }
@@ -186,6 +189,7 @@ extension UTMFlClashMachine {
                 switch action {
                 case .use(let id), .update(let id):
                     guard let item = manager.items.first(where: { $0.id == id }) else { throw UTMFlClashError.missingProfile }
+                    guard !manager.localOnly || item.address == nil else { throw UTMFlClashError.localOnly }
                     if case .use = action {
                         try await manager.apply(manager.file(item))
                     } else {
@@ -198,7 +202,7 @@ extension UTMFlClashMachine {
                 }
             }
             guard success else { throw manager.failure ?? UTMFlClashError.busy }
-            return .init(profiles: manager.items.map {
+            return .init(profiles: manager.items.filter { !manager.localOnly || $0.address == nil }.map {
                 Control.Profile(id: $0.id, name: $0.name, active: manager.activeURL == manager.file($0), canUpdate: $0.address != nil)
             })
         }

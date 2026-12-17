@@ -18,7 +18,7 @@ pub struct Protection {
     pub dns: bool,
     pub webrtc: bool,
     pub proxy: String,
-    pub trusted_rules: usize,
+    pub source: crate::sources::Source,
     pub domains: Domains,
 }
 
@@ -38,7 +38,8 @@ impl Policy {
     }
 
     pub fn requires_restart(&self, previous: &Self) -> bool {
-        self.packet.guard_webrtc != previous.packet.guard_webrtc
+        self.packet.local_only != previous.packet.local_only
+            || self.packet.guard_webrtc != previous.packet.guard_webrtc
             || self.packet.dns_proxy.is_some() != previous.packet.dns_proxy.is_some()
             || self.packet.https_resolvers != previous.packet.https_resolvers
             || !self.domains.same_exceptions(&previous.domains)
@@ -51,7 +52,7 @@ impl Default for Protection {
             dns: true,
             webrtc: true,
             proxy: String::new(),
-            trusted_rules: 0,
+            source: Default::default(),
             domains: Domains::default(),
         }
     }
@@ -68,10 +69,14 @@ pub unsafe fn from_c_string(pointer: *const std::ffi::c_char) -> Result<Protecti
 impl Protection {
     pub fn prepare(&self, bytes: &[u8]) -> Result<(RawConfig, Policy), i32> {
         let (mut raw, has_dns) = crate::read_profile(bytes)?;
+        self.source.validate(&raw)?;
+        if !self.source.allow_remote {
+            raw.general.insert("geo-auto-update".into(), false.into());
+        }
         let mut policy = self.policy(&raw)?;
         let mut domains = self.domains.clone();
         if self.dns {
-            policy.dns_routes = Arc::new(domains.compile(&raw, self.trusted_rules));
+            policy.dns_routes = Arc::new(domains.compile(&raw, self.source.trusted_rules));
             // A proxy that accepts hostnames can resolve its own TCP targets.
             // Preserve an explicit DNS section, including real-IP mode.
             if !has_dns && policy.dns_proxy.as_deref() != Some("REJECT") {
@@ -91,7 +96,7 @@ impl Protection {
         let settings: Value = serde_json::from_slice(bytes).map_err(|_| INVALID_PROFILE)?;
         Ok(Self {
             // Source trust comes only from the host call, never a document.
-            trusted_rules: 0,
+            source: Default::default(),
             domains: match settings.get("hostDomains") {
                 Some(value) => Domains::parse(value.as_str().ok_or(INVALID_PROFILE)?)?,
                 None => Domains::default(),
@@ -154,6 +159,7 @@ impl Protection {
             None
         };
         Ok(PacketPolicy {
+            local_only: !self.source.allow_remote,
             https_resolvers: Arc::new(if self.dns {
                 https_resolvers(raw)
             } else {

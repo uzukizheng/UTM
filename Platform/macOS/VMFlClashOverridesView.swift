@@ -252,9 +252,13 @@ struct VMFlClashOverridesView: View {
 
     private func check() async {
         let draft = edits
+        let id = manager.vmID
         let ok = await manager.perform {
             let result = try await UTMFlClashNetwork.background {
-                try draft.compose(UTMFlClashNetwork.readProfile(source))
+                let origin = try draft.source(for: source, vmID: id)
+                let result = try draft.compose(UTMFlClashNetwork.readProfile(source, allowRemote: origin.allowRemote))
+                if !origin.allowRemote { try UTMFlClashNetwork.checkLocal(Data(result.text.utf8)) }
+                return result
             }
             preview = result
             targets = result.targets

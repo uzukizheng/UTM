@@ -54,6 +54,17 @@
          let (staged, replaces) = match source {
 +            Source::InMemory(raw) => (Ok((*raw, None)), true),
              Source::Working => (working(&home, &path), false),
+--- a/crates/engine/src/resources/fetch.rs
++++ b/crates/engine/src/resources/fetch.rs
+@@ -190,2 +190,8 @@
+     ) -> Result<FetchHead, FetchError> {
++        if !self.fetcher.tunnel.allows_resource_downloads() {
++            return Err(FetchError::new(
++                FetchErrorKind::Other,
++                "remote resources disabled by packet host",
++            ));
++        }
+         let deadline = Instant::now() + request.timeout;
 --- a/crates/common/src/conn.rs
 +++ b/crates/common/src/conn.rs
 @@ -55,2 +55,4 @@
@@ -717,11 +728,12 @@
                          continue;
 --- a/crates/tunnel/src/runtime.rs
 +++ b/crates/tunnel/src/runtime.rs
-@@ -249,2 +249,13 @@
+@@ -249,2 +249,14 @@
 +/// Independent of the profile. A packet host installs it before the first resolver
 +/// is built, so a replacement profile cannot weaken the host's network policy.
 +#[derive(Clone, Debug, Default, PartialEq, Eq)]
 +pub struct PacketPolicy {
++    pub local_only: bool,
 +    pub dns_proxy: Option<Arc<str>>,
 +    pub dns_routes: Arc<std::collections::HashSet<String>>,
 +    pub https_resolvers: Arc<std::collections::HashSet<String>>,
@@ -731,7 +743,7 @@
  pub(crate) struct Inner {
 +    pub next_policy: Mutex<(PacketPolicy, Option<Arc<dyn concord_dns::HostDns>>)>,
      pub table: Arc<ConnTable>,
-@@ -257,2 +268,41 @@
+@@ -257,2 +269,41 @@
      status_changed: Notify,
 +}
 +
@@ -773,7 +785,7 @@
 +    matches!(check.as_mut().poll(&mut Context::from_waker(Waker::noop())),
 +        Poll::Ready(Ok(next)) if next.exit_name() == *exit && next.leaf.info().kind.is_direct() == record.direct)
  }
-@@ -260,2 +310,15 @@
+@@ -260,2 +311,15 @@
  impl Inner {
 +    /// A handshake can straddle a reload. Check after registration so a later
 +    /// install will see the connection even if it races this check.
@@ -789,11 +801,11 @@
 +    }
 +
      /// The options of the config in force, for work that began in no config of its own; a
-@@ -314,2 +377,3 @@
+@@ -314,2 +378,3 @@
              inner: Arc::new(Inner {
 +                next_policy: Mutex::default(),
                  table,
-@@ -329,2 +393,12 @@
+@@ -329,4 +394,21 @@
          &self.inner
 +    }
 +
@@ -806,7 +818,16 @@
 +    ) {
 +        *concord_common::sync::lock(&self.inner.next_policy) = (policy, dns);
      }
-@@ -346,5 +420,19 @@
+
++    /// The packet host installs this before setup, including first-use downloads.
++    pub fn allows_resource_downloads(&self) -> bool {
++        !concord_common::sync::lock(&self.inner.next_policy)
++            .0
++            .local_only
++    }
++
+     pub fn set_interceptor(&self, interceptor: Arc<dyn ConnInterceptor>) {
+@@ -346,5 +428,19 @@
      pub fn install(&self, runtime: Arc<Runtime>) {
 -        self.inner.runtime.store(Some(runtime));
 +        if self.inner.runtime.swap(Some(runtime)).is_some() {

@@ -15,7 +15,10 @@ struct UTMFlClashBackup: Codable, Sendable {
     private static let magic = Data("UTMFC01".utf8)
 
     static func snapshot(vmID: UUID, url: URL?, picks: [String: String]) throws -> Self {
-        var docs = try Profile.list(for: vmID).map { try Profile.read(Profile.file($0.id, for: vmID)) }
+        let restricted = UTMFlClashProfiles.localOnly(for: vmID)
+        var docs = try Profile.list(for: vmID)
+            .filter { !restricted || $0.address == nil }
+            .map { try Profile.read(Profile.file($0.id, for: vmID)) }
         var selected = Profile.identifier(url, for: vmID)
         if let url = url, selected == nil {
             let local = Profile(name: url.lastPathComponent, address: nil, intervalHours: 0, updated: Date())
@@ -75,15 +78,20 @@ struct UTMFlClashBackup: Codable, Sendable {
     /// Validate every document before importing any. Imported profiles get new IDs,
     /// so failed restores can remove their copies without touching existing entries.
     func restore(vmID: UUID) async throws -> (items: [Profile], active: URL?, staged: URL) {
+        let restricted = UTMFlClashProfiles.localOnly(for: vmID)
+        guard !restricted || profiles.allSatisfy({ $0.subscription.address == nil }) else { throw UTMFlClashError.localOnly }
         var docs: [Profile.Document] = []
         var selected: URL?
         for doc in profiles {
             try Task.checkCancellation()
-            let data = try await UTMFlClashNetwork.normalizeSubscription(doc.content)
+            let data = try await UTMFlClashNetwork.normalizeSubscription(doc.content, localOnly: restricted)
             var copy = doc.subscription
             copy.id = UUID()
             if doc.subscription.id == active {
-                _ = try await UTMFlClashNetwork.background { try overrides.compose(data) }
+                try await UTMFlClashNetwork.background {
+                    let result = try overrides.compose(data)
+                    if restricted { try UTMFlClashNetwork.checkLocal(Data(result.text.utf8)) }
+                }
                 selected = Profile.file(copy.id, for: vmID)
             }
             docs.append(.init(subscription: copy, content: data))

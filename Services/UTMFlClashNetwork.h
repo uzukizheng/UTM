@@ -7,12 +7,20 @@
 
 typedef struct UTMFlClashSession UTMFlClashSession;
 
+typedef struct {
+    size_t trustedRules;
+    bool allowRemote;
+    bool subscription;
+} UTMFlClashSource;
+
+int32_t utm_flclash_check_local(const uint8_t *profile, size_t size);
+
 // Privacy settings are host-owned JSON separate from the profile. A null value
 // enables both protections. Only the first trustedRules entries are locally
 // authored and eligible for host DNS. The same contract applies on reload.
 // Returns a connected datagram fd, or a negative error. The caller owns both
 // the fd and the session and must release them separately.
-int32_t utm_flclash_start(const uint8_t *profile, size_t size, const uint8_t *mac, const char *selections, const char *privacy, size_t trustedRules, UTMFlClashSession **session);
+int32_t utm_flclash_start(const uint8_t *profile, size_t size, const uint8_t *mac, const char *selections, const char *privacy, UTMFlClashSource source, UTMFlClashSession **session);
 void utm_flclash_stop(UTMFlClashSession *session);
 bool utm_flclash_valid_host_domains(const char *domains);
 
@@ -23,7 +31,7 @@ void utm_flclash_free(char *result);
 
 // Validate/normalize subscription content without connecting. The caller frees the JSON string.
 char *utm_flclash_subscription(const uint8_t *bytes, size_t size);
-int32_t utm_flclash_reload(const UTMFlClashSession *session, const uint8_t *bytes, size_t size, const char *selections, const char *privacy, size_t trustedRules);
+int32_t utm_flclash_reload(const UTMFlClashSession *session, const uint8_t *bytes, size_t size, const char *selections, const char *privacy, UTMFlClashSource source);
 char *utm_flclash_connections(const UTMFlClashSession *session);
 // Zero closes all guest connections of this session only.
 int64_t utm_flclash_disconnect(const UTMFlClashSession *session, uint64_t sequence);
