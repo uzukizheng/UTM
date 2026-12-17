@@ -2,10 +2,28 @@
 
 import Foundation
 
+struct UTMFlClashProtection: Codable, Equatable, Sendable {
+    var dns = true
+    var webRTC = true
+    var proxy = ""
+
+    func encoded() throws -> String {
+        String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+    }
+}
+
 /// This machine's edits survive profile changes. Never include secrets in the VM bundle or registry.
 struct UTMFlClashOverrides: Codable, Equatable, Sendable {
     enum Mode: String, Codable, Sendable {
         case rule, global, direct
+    }
+
+    // Older overrides and backups have no protection key. A missing value
+    // always uses the protected defaults, including on a newly created VM.
+    private var protection: UTMFlClashProtection?
+    var privacy: UTMFlClashProtection {
+        get { protection ?? .init() }
+        set { protection = newValue == .init() ? nil : newValue }
     }
 
     var mode = Mode.rule
@@ -20,6 +38,7 @@ struct UTMFlClashOverrides: Codable, Equatable, Sendable {
     struct Result: Decodable, Sendable {
         let text: String
         let targets: [String]
+        let dnsTarget: String?
     }
 
     static func file(_ id: UUID) -> URL {
@@ -49,7 +68,9 @@ struct UTMFlClashOverrides: Codable, Equatable, Sendable {
     }
 
     func applying(to data: Data) throws -> Data {
-        if self == Self() { return data }
+        var profileEdits = self
+        profileEdits.protection = nil
+        if profileEdits == Self() { return data }
         return Data(try compose(data).text.utf8)
     }
 

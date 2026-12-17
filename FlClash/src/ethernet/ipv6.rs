@@ -80,7 +80,7 @@ impl Ethernet {
         }
     }
 
-    fn router_advertisement(&self, enabled: bool) {
+    pub(crate) fn router_advertisement(&self, enabled: bool) {
         let mut msg = [0; 80];
         msg[0] = 134;
         msg[4] = 64;

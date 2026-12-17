@@ -3397,15 +3397,15 @@ VMWizardOSMacView */
 "Reset node selections" = "重置节点选择";
 "Check" = "校验";
 "Apply" = "应用";
-"Route all new connections directly?" = "允许所有新连接直连吗？";
-"This adds MATCH,DIRECT for this VM until you change modes. Traffic still goes through FlClash." = "将为此虚拟机应用 MATCH,DIRECT，直到你切换模式。流量依然经过 FlClash。";
+"Use direct routing for this VM?" = "为此虚拟机启用直连模式吗？";
+"This adds MATCH,DIRECT. Enabled leak protections still take precedence." = "将应用 MATCH,DIRECT，已开启的防泄漏保护仍然优先。";
 "First match wins. Custom rules run before profile rules." = "自定义规则优先于原配置，从上到下首次匹配即生效。";
 "Add Rule…" = "添加规则…";
 "Add or replace by name. Use remove: true to delete a source entry." = "按名称添加或替换。添加 remove: true 可以移除同名原始项。";
 "Add Group…" = "添加代理组…";
 "Add Proxy…" = "添加节点…";
 "Only run trusted scripts. The script can read and change the entire profile before your other edits." = "脚本先于其他覆写执行，可读取并修改整个配置。请仅使用可信脚本。";
-"Merged YAML may contain credentials. Host listeners and system TUN stay disabled." = "合并后的 YAML 可能包含凭据。运行时禁用宿主监听和系统 TUN。";
+"Preview before leak protection. YAML may contain credentials. Host listeners and system TUN stay disabled." = "这里展示防泄漏策略生效前的 YAML，可能包含凭据。宿主监听和系统 TUN 保持关闭。";
 "Leave blank to inherit this section." = "留空沿用原配置。";
 "Insert Example" = "插入示例";
 "Edit raw rule" = "编辑原始规则";
@@ -3474,3 +3474,14 @@ VMWizardOSMacView */
 "Update Geodata" = "更新地理数据";
 "Update started. Check Logs for the result." = "更新已开始，可在日志中查看结果。";
 "Proxy" = "代理";
+
+/* Per-VM network privacy */
+"Leak Protection" = "防泄漏";
+"DNS leak protection" = "DNS 防泄漏";
+"Proxy DNS queries and block system DNS and direct fallback. With DNS disabled or unspecified in YAML, use Cloudflare DoH through the proxy." = "DNS 查询必须经过代理，禁用系统 DNS 和直连回退。YAML 未配置或关闭 DNS 时，默认通过代理使用 Cloudflare DoH。";
+"DNS proxy" = "DNS 出口";
+"No proxy found. External DNS queries will be refused." = "未找到代理节点，外部 DNS 查询将被拒绝。";
+"Use an IP address or static hosts mapping for the proxy server. Selecting DIRECT blocks upstream DNS." = "节点服务器请使用 IP 或静态 hosts 映射。若所选组解析为 DIRECT，将拒绝上游 DNS 查询。";
+"WebRTC leak protection" = "WebRTC 防泄漏";
+"Block all direct UDP, including QUIC, and direct TCP on common STUN and TURN ports. Calls may fail if the proxy lacks UDP." = "阻止所有 UDP 直连（包括 QUIC）以及常用 STUN 和 TURN 端口的 TCP 直连。节点不支持 UDP 时，部分通话可能失败。";
+"Applies after rules and scripts. Changing protection or the DNS proxy reconnects this VM. Browser IP candidates and encrypted traffic on arbitrary HTTPS endpoints require browser controls." = "保护优先于规则和脚本。更改开关或 DNS 出口会重连此虚拟机的网络。浏览器上报的本地 IP 和任意 HTTPS 网站内的加密流量仍需在浏览器中控制。";

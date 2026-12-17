@@ -256,6 +256,54 @@ pub(crate) async fn lookup_process(flow: &mut FlowState, runtime: &Runtime) {
         .put(key, flow.process.clone(), Instant::now());
 }
 
+/// Evaluate the resolved outbound, including nested groups, aliases and Smart
+/// retries. Only VM packets and the protected resolver are subject to this veto.
+pub(crate) fn enforce_packet_policy(
+    runtime: &Runtime,
+    flow: &FlowState,
+    decision: &Decision,
+) -> io::Result<()> {
+    let policy = &runtime.upstreams.policy;
+    if !decision.leaf.info().kind.is_direct() {
+        return Ok(());
+    }
+    let protected = match flow.meta.inbound.kind {
+        concord_common::InboundKind::Tun => {
+            let port = flow.meta.dst.port();
+            let resolver = |name: &str| {
+                policy
+                    .https_resolvers
+                    .contains(&name.trim_end_matches('.').to_ascii_lowercase())
+            };
+            let doh = port == 443
+                && policy.dns_proxy.is_some()
+                && (flow.meta.dst.domain().is_some_and(resolver)
+                    || flow.host.as_deref().is_some_and(resolver)
+                    || flow.sniff_host.as_deref().is_some_and(resolver)
+                    || flow
+                        .meta
+                        .dst
+                        .ip()
+                        .or(flow.dst_ip)
+                        .is_some_and(|ip| resolver(&ip.to_string())));
+            (policy.guard_webrtc
+                && (flow.meta.network == Network::Udp
+                    || matches!(port, 3478 | 5349 | 19302..=19309)))
+                || (policy.dns_proxy.is_some() && matches!(port, 53 | 853 | 784 | 8853))
+                || doh
+        }
+        concord_common::InboundKind::Inner => policy
+            .dns_proxy
+            .as_deref()
+            .is_some_and(|name| flow.special_proxy.as_deref() == Some(name)),
+        _ => false,
+    };
+    if protected {
+        return Err(CoreError::Rejected("direct egress blocked by packet policy".into()).into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn route(
     flow: &mut FlowState,
     runtime: &Runtime,
@@ -263,7 +311,12 @@ pub(crate) async fn route(
     touch: Touch,
 ) -> io::Result<Decision> {
     let decided = decide(flow, runtime, live, touch).await;
-    if decided.is_ok() {
+    if let Ok(decision) = &decided {
+        // Port zero is also used by the host's read-only echo route check.
+        // All real dials, including port zero, are checked again by prepare.
+        if touch == Touch::Yes || flow.meta.dst.port() != 0 {
+            enforce_packet_policy(runtime, flow, decision)?;
+        }
         flow.timing.mark(ConnStep::Routed);
     }
     decided
@@ -479,6 +532,13 @@ async fn walk_rules<'a>(
                     }
                     Resolved::PassRule => ("REJECT", look("REJECT")),
                     Resolved::Route { udp: false, .. } if flow.meta.network == Network::Udp => {
+                        if runtime.upstreams.policy.guard_webrtc
+                            && flow.meta.inbound.kind == concord_common::InboundKind::Tun
+                        {
+                            return Err(
+                                CoreError::Rejected("selected route lacks UDP".into()).into()
+                            );
+                        }
                         run.skip();
                         continue;
                     }

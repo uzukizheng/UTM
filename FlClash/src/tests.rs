@@ -19,7 +19,17 @@ impl Drop for Guest {
 
 impl Guest {
     fn new(yaml: &str) -> Self {
-        let (handle, guest) = start(yaml.as_bytes().to_vec(), MAC, Default::default()).unwrap();
+        Self::with_policy(yaml, Default::default())
+    }
+
+    fn with_policy(yaml: &str, protection: protection::Protection) -> Self {
+        let (handle, guest) = start_protected(
+            yaml.as_bytes().to_vec(),
+            MAC,
+            Default::default(),
+            protection,
+        )
+        .unwrap();
         guest.set_read_timeout(Some(WAIT)).unwrap();
         Self(handle, guest)
     }
@@ -199,9 +209,19 @@ fn dns_is_answered_by_each_guests_own_engine() {
 // A synthetic DNS answer lets the guest target a non-loopback IP while the
 // DIRECT route ends at a loopback-only test server, even on a VPN host.
 fn local_guest(rules: &str) -> (Guest, std::net::IpAddr) {
-    let guest = Guest::new(&format!(
-        "hosts:\n  vm.test: 127.0.0.1\ndns:\n  enable: true\n  use-hosts: false\n  enhanced-mode: fake-ip\n  nameserver: [127.0.0.1:1]\n{rules}"
-    ));
+    local_guest_with_policy(rules, Default::default())
+}
+
+fn local_guest_with_policy(
+    rules: &str,
+    protection: protection::Protection,
+) -> (Guest, std::net::IpAddr) {
+    let guest = Guest::with_policy(
+        &format!(
+            "hosts:\n  vm.test: 127.0.0.1\ndns:\n  enable: true\n  use-hosts: false\n  enhanced-mode: fake-ip\n  nameserver: [127.0.0.1:1]\n{rules}"
+        ),
+        protection,
+    );
     guest.udp(
         (ROUTER, 53).into(),
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x02vm\x04test\x00\x00\x01\x00\x01",
@@ -220,8 +240,16 @@ fn udp_explicit_direct_only() {
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
     let dst = receiver.local_addr().unwrap();
-    let (guest, ip) = local_guest(&format!("rules:\n  - DST-PORT,{},DIRECT", dst.port()));
-    let (reject, reject_ip) = local_guest("rules:\n  - DST-PORT,1,DIRECT");
+    // Explicit UDP DIRECT rules remain available only when the user opts out.
+    let unguarded = protection::Protection {
+        webrtc: false,
+        ..Default::default()
+    };
+    let (guest, ip) = local_guest_with_policy(
+        &format!("rules:\n  - DST-PORT,{},DIRECT", dst.port()),
+        unguarded.clone(),
+    );
+    let (reject, reject_ip) = local_guest_with_policy("rules:\n  - DST-PORT,1,DIRECT", unguarded);
     let mut payload = [0; 32];
     guest.udp((ip, dst.port()).into(), b"direct");
     let (n, address) = receiver.recv_from(&mut payload).unwrap();
@@ -548,7 +576,11 @@ fn reload_rejects_broken_or_stale_profiles_without_overwriting_the_previous_rout
     ] {
         let result = guest
             .0
-            .request(Reload(invalid.as_bytes().to_vec(), selected.clone()))
+            .request(Reload(
+                invalid.as_bytes().to_vec(),
+                selected.clone(),
+                Default::default(),
+            ))
             .unwrap();
         assert!(result.as_i64().unwrap() < 0);
         assert_eq!(guest.0.request(List).unwrap()[0]["current"], "Jakarta");
@@ -557,7 +589,11 @@ fn reload_rejects_broken_or_stale_profiles_without_overwriting_the_previous_rout
     assert_eq!(
         guest
             .0
-            .request(Reload(valid.as_bytes().to_vec(), selected))
+            .request(Reload(
+                valid.as_bytes().to_vec(),
+                selected,
+                Default::default()
+            ))
             .unwrap(),
         0
     );
@@ -599,7 +635,11 @@ fn reload_routes_new_tcp_flows_without_replacing_the_nic_and_disconnect_is_vm_lo
     assert_eq!(
         first
             .0
-            .request(Reload(updated.into_bytes(), nodes::Picks::new()))
+            .request(Reload(
+                updated.into_bytes(),
+                nodes::Picks::new(),
+                Default::default()
+            ))
             .unwrap(),
         0
     );
@@ -706,6 +746,7 @@ fn ipv6_advertises_only_on_opt_in_and_uses_the_same_dns_tunnel() {
         assert_eq!(
             guest.0.request(nodes::Request::Reload(
                 yaml.into_bytes(),
+                Default::default(),
                 Default::default()
             )),
             Some(0.into())
@@ -812,4 +853,279 @@ fn ipv6_tcp_and_udp_reach_the_configured_proxy_and_obey_reject() {
         .unwrap();
     assert!(relay.recv_from(&mut buf).is_err());
     assert!(listener.accept().is_err());
+}
+
+const PRIVACY_QUERY: &[u8] =
+    b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x02vm\x04test\x00\x00\x01\x00\x01";
+const STUN_REQUEST: &[u8] =
+    b"\x00\x01\x00\x00\x21\x12\xa4\x42\x01\x02\x03\x04\x05\x06\x07\x08\x09\x10\x11\x12";
+
+fn reload_privacy(guest: &Guest, yaml: &str, settings: protection::Protection) -> i64 {
+    guest
+        .0
+        .request(nodes::Request::Reload(
+            yaml.as_bytes().to_vec(),
+            Default::default(),
+            settings,
+        ))
+        .unwrap()
+        .as_i64()
+        .unwrap()
+}
+
+#[test]
+fn webrtc_blocks_udp_only_for_the_guarded_vm_and_revokes_live_direct_sessions() {
+    let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+    target
+        .set_read_timeout(Some(Duration::from_millis(350)))
+        .unwrap();
+    let port = target.local_addr().unwrap().port();
+    let profile = "hosts:\n  vm.test: 127.0.0.1\ndns:\n  enable: true\n  use-hosts: false\n  enhanced-mode: fake-ip\nrules:\n  - MATCH,DIRECT";
+    let allowed = protection::Protection {
+        webrtc: false,
+        ..Default::default()
+    };
+    let guests = [
+        Guest::new(profile),
+        Guest::with_policy(profile, allowed.clone()),
+    ];
+    let send = |guest: &Guest| {
+        guest.udp((ROUTER, 53).into(), PRIVACY_QUERY);
+        let packet = guest.receive();
+        let dns = parse_udp(&parse_ip(&packet[14..]).unwrap()).unwrap();
+        let ip: [u8; 4] = dns.payload[dns.payload.len() - 4..].try_into().unwrap();
+        assert_eq!(ip[..2], [198, 18]);
+        guest.udp((ip, port).into(), STUN_REQUEST);
+    };
+    let mut payload = [0; 128];
+    send(&guests[0]);
+    assert!(target.recv_from(&mut payload).is_err());
+    send(&guests[1]);
+    let (n, _) = target.recv_from(&mut payload).unwrap();
+    assert_eq!(&payload[..n], STUN_REQUEST);
+    assert_eq!(reload_privacy(&guests[1], profile, Default::default()), 0);
+    send(&guests[1]);
+    assert!(target.recv_from(&mut payload).is_err());
+    assert_eq!(reload_privacy(&guests[0], profile, allowed.clone()), 0);
+    send(&guests[0]);
+    assert!(target.recv_from(&mut payload).is_ok());
+    assert!(reload_privacy(&guests[1], "rules: [", allowed) < 0);
+    send(&guests[1]);
+    assert!(target.recv_from(&mut payload).is_err());
+}
+
+#[test]
+fn web_rtc_rejects_direct_group_and_unsupported_udp_before_direct_fallback() {
+    let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+    target
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let port = target.local_addr().unwrap().port();
+    for route in ["Region", "NoUDP"] {
+        let (guest, ip) = local_guest(&format!(
+            "proxies:\n  - {{name: NoUDP, type: http, server: 127.0.0.1, port: 1}}\nproxy-groups:\n  - {{name: Region, type: select, proxies: [DIRECT, NoUDP]}}\nrules:\n  - NETWORK,UDP,{route}\n  - MATCH,DIRECT"
+        ));
+        guest.udp((ip, port).into(), STUN_REQUEST);
+        assert!(target.recv_from(&mut [0; 128]).is_err(), "{route}");
+    }
+}
+
+#[test]
+fn tcp_direct_rules_respect_both_switches_independently() {
+    use serde_json::json;
+    let route = |guest: &Guest, port: u16| {
+        guest.0.request(nodes::Request::Monitor(
+            json!({"action":"route","kind":port.to_string(),"name":"192.0.2.10"}),
+        ))
+    };
+    for dns in [true, false] {
+        for webrtc in [true, false] {
+            let guest = Guest::with_policy(
+                "rules:\n  - MATCH,DIRECT",
+                protection::Protection {
+                    dns,
+                    webrtc,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                route(&guest, 80)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains("DIRECT")
+            );
+            for port in [3478, 5349, 19302] {
+                assert_eq!(route(&guest, port).is_none(), webrtc);
+            }
+            assert_eq!(route(&guest, 853).is_none(), dns);
+        }
+    }
+}
+
+#[test]
+fn guarded_dns_uses_socks_even_when_policy_and_rules_request_direct() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let canary = TcpListener::bind("127.0.0.1:0").unwrap();
+    canary.set_nonblocking(true).unwrap();
+    let port = canary.local_addr().unwrap().port();
+    let yaml = format!(
+        "proxies:\n  - {{name: A, type: socks5, server: 127.0.0.1, port: {}}}\nproxy-groups:\n  - {{name: PROXY, type: select, proxies: [A, DIRECT]}}\ndns:\n  enable: true\n  append-system: true\n  nameserver: [system]\n  nameserver-policy:\n    vm.test: 'tcp://127.0.0.1:{port}#DIRECT'\n  fallback: ['tcp://127.0.0.1:{port}']\nrules:\n  - MATCH,DIRECT",
+        proxy.local_addr().unwrap().port()
+    );
+    let guest = Guest::new(&yaml);
+    guest.udp(([203, 0, 113, 53], 53).into(), PRIVACY_QUERY);
+    let mut peer = accept(&proxy);
+    let mut hello = [0; 3];
+    peer.read_exact(&mut hello).unwrap();
+    peer.write_all(&[5, 0]).unwrap();
+    let mut connect = [0; 10];
+    peer.read_exact(&mut connect).unwrap();
+    assert_eq!(connect[..8], [5, 1, 0, 1, 127, 0, 0, 1]);
+    assert_eq!(connect[8..], port.to_be_bytes());
+    peer.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    let mut length = [0; 2];
+    peer.read_exact(&mut length).unwrap();
+    let mut answer = vec![0; u16::from_be_bytes(length) as usize];
+    peer.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer[12..21], &PRIVACY_QUERY[12..21]);
+    answer[2] = 0x81;
+    answer[3] = 0x80;
+    answer[7] = 1;
+    answer[10] = 0;
+    answer[11] = 0;
+    answer.truncate(PRIVACY_QUERY.len());
+    answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, 20]);
+    peer.write_all(&(answer.len() as u16).to_be_bytes())
+        .unwrap();
+    peer.write_all(&answer).unwrap();
+    let result = guest.receive();
+    let dns = parse_udp(&parse_ip(&result[14..]).unwrap()).unwrap();
+    assert!(dns.payload.ends_with(&[192, 0, 2, 20]));
+    assert!(canary.accept().is_err());
+    guest
+        .0
+        .request(nodes::Request::Select(
+            "PROXY".into(),
+            "DIRECT".into(),
+            false,
+        ))
+        .unwrap();
+    guest.udp((ROUTER, 53).into(), PRIVACY_QUERY);
+    let result = guest.receive();
+    let dns = parse_udp(&parse_ip(&result[14..]).unwrap()).unwrap();
+    assert_ne!(dns.payload[3] & 15, 0);
+    assert!(canary.accept().is_err());
+    assert!(
+        reload_privacy(
+            &guest,
+            &yaml,
+            protection::Protection {
+                proxy: "Missing".into(),
+                ..Default::default()
+            }
+        ) < 0
+    );
+    assert_eq!(
+        reload_privacy(
+            &guest,
+            &yaml,
+            protection::Protection {
+                dns: false,
+                ..Default::default()
+            }
+        ),
+        0
+    );
+    guest.udp((ROUTER, 53).into(), PRIVACY_QUERY);
+    let _direct = accept(&canary);
+}
+
+#[test]
+fn guarded_dns_rejects_known_doh_endpoints_but_preserves_other_https_routes() {
+    use serde_json::json;
+    let yaml = "dns:\n  enable: true\n  nameserver: [https://private.test/dns-query]\nrules:\n  - MATCH,DIRECT";
+    let route = |guest: &Guest, host: &str| {
+        guest.0.request(nodes::Request::Monitor(
+            json!({"action":"route","kind":"443","name":host}),
+        ))
+    };
+    let guest = Guest::new(yaml);
+    let unrestricted = Guest::with_policy(
+        yaml,
+        protection::Protection {
+            dns: false,
+            ..Default::default()
+        },
+    );
+    for host in [
+        "1.1.1.1",
+        "8.8.8.8",
+        "2606:4700:4700::1111",
+        "Dns.Google.",
+        "private.test",
+    ] {
+        assert!(route(&guest, host).is_none(), "{host}");
+        assert!(route(&unrestricted, host).is_some(), "{host}");
+    }
+    assert!(route(&guest, "www.example.org").is_some());
+}
+
+#[test]
+fn a_disabled_yaml_resolver_cannot_switch_the_protected_guest_to_system_dns() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let profile = format!(
+        "proxies:\n  - {{name: First, type: socks5, server: 127.0.0.1, port: 1}}\n  - {{name: Chosen, type: socks5, server: 127.0.0.1, port: {}}}\ndns:\n  enable: false\n  nameserver: [system]\n  default-nameserver: [8.8.8.8]\n  direct-nameserver: [system]\n  proxy-server-nameserver: [system]\nrules:\n  - MATCH,DIRECT",
+        listener.local_addr().unwrap().port()
+    );
+    let guest = Guest::with_policy(
+        &profile,
+        protection::Protection {
+            proxy: "Chosen".into(),
+            ..Default::default()
+        },
+    );
+    guest.udp(([8, 8, 8, 8], 53).into(), PRIVACY_QUERY);
+    let mut peer = accept(&listener);
+    let mut hello = [0; 3];
+    peer.read_exact(&mut hello).unwrap();
+    peer.write_all(&[5, 0]).unwrap();
+    let mut connect = [0; 10];
+    peer.read_exact(&mut connect).unwrap();
+    assert_eq!(connect, [5, 1, 0, 1, 1, 1, 1, 1, 1, 187]);
+    peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+}
+
+#[test]
+fn protected_upstreams_remove_unsafe_overrides_and_never_use_unbound_sockets() {
+    let input=b"proxies:\n  - {name: First, type: socks5, server: 127.0.0.1, port: 1}\ndns:\n  enable: true\n  nameserver: [1.1.1.1, 'system://', 'https://example.invalid/dns-query#DIRECT&ecs=1.2.3.4/24', 'dhcp://en0']\n  nameserver-policy: {test.com: '8.8.8.8#en0'}\n  fallback: [8.8.4.4]\n  append-system: true\n  direct-nameserver: [8.8.8.8]\n  proxy-server-nameserver: [system]\n  proxy-server-nameserver-policy: {test.com: system}\n  respect-rules: true\nrules:\n  - MATCH,DIRECT";
+    let (raw, policy) = protection::Protection::default().prepare(input).unwrap();
+    assert_eq!(policy.dns_proxy.as_deref(), Some("First"));
+    let dns = concord_config::load_raw(raw, &Default::default())
+        .unwrap()
+        .dns;
+    assert!(dns.enable && !dns.use_system_hosts);
+    assert!(
+        dns.fallback.is_empty()
+            && dns.direct_nameserver.is_empty()
+            && dns.proxy_server_nameserver_policy.is_empty()
+    );
+    for server in dns
+        .nameserver
+        .iter()
+        .chain(&dns.default_nameserver)
+        .chain(&dns.proxy_server_nameserver)
+        .chain(&dns.nameserver_policy[0].servers)
+    {
+        if matches!(server.scheme, concord_config::dns::UpstreamScheme::Rcode(_)) {
+            continue;
+        }
+        assert_eq!(server.proxy.as_deref(), Some("RULES"));
+        assert!(server.params.is_empty());
+    }
+    assert_eq!(
+        unsafe { protection::from_c_string(std::ptr::null()) }.unwrap(),
+        Default::default()
+    );
+    assert!(protection::Protection::parse(br#"{"dns":false}"#).is_err());
 }

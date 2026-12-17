@@ -7,9 +7,11 @@
 
 typedef struct UTMFlClashSession UTMFlClashSession;
 
+// Privacy settings are host-owned JSON separate from the profile. A null value
+// enables both protections. The same contract applies on reload.
 // Returns a connected datagram fd, or a negative error. The caller owns both
 // the fd and the session and must release them separately.
-int32_t utm_flclash_start(const uint8_t *profile, size_t size, const uint8_t *mac, const char *selections, UTMFlClashSession **session);
+int32_t utm_flclash_start(const uint8_t *profile, size_t size, const uint8_t *mac, const char *selections, const char *privacy, UTMFlClashSession **session);
 void utm_flclash_stop(UTMFlClashSession *session);
 
 // A null result indicates failure. The caller releases each JSON result with utm_flclash_free.
@@ -19,7 +21,7 @@ void utm_flclash_free(char *result);
 
 // Validate/normalize subscription content without connecting. The caller frees the JSON string.
 char *utm_flclash_subscription(const uint8_t *bytes, size_t size);
-int32_t utm_flclash_reload(const UTMFlClashSession *session, const uint8_t *bytes, size_t size, const char *selections);
+int32_t utm_flclash_reload(const UTMFlClashSession *session, const uint8_t *bytes, size_t size, const char *selections, const char *privacy);
 char *utm_flclash_connections(const UTMFlClashSession *session);
 // Zero closes all guest connections of this session only.
 int64_t utm_flclash_disconnect(const UTMFlClashSession *session, uint64_t sequence);

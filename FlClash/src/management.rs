@@ -111,13 +111,14 @@ pub unsafe extern "C" fn utm_flclash_subscription(bytes: *const u8, size: usize)
 }
 
 /// # Safety
-/// Swift retains the session, profile buffer and NUL-terminated JSON picks until return.
+/// Swift retains the session, profile buffer and NUL-terminated JSON picks and privacy settings until return.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn utm_flclash_reload(
     session: *const Session,
     bytes: *const u8,
     size: usize,
     selected: *const c_char,
+    privacy: *const c_char,
 ) -> i32 {
     if session.is_null() || bytes.is_null() || size == 0 || selected.is_null() {
         return INVALID_PROFILE;
@@ -134,8 +135,11 @@ pub unsafe extern "C" fn utm_flclash_reload(
         let Ok(picks) = serde_json::from_slice(json.to_bytes()) else {
             return INVALID_PROFILE;
         };
+        let Ok(protection) = (unsafe { crate::protection::from_c_string(privacy) }) else {
+            return INVALID_PROFILE;
+        };
         session
-            .request(Request::Reload(data.to_vec(), picks))
+            .request(Request::Reload(data.to_vec(), picks, protection))
             .and_then(|v| v.as_i64())
             .map_or(START_FAILED, |n| n as i32)
     }))

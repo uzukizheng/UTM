@@ -153,7 +153,16 @@ fn apply(text: &str, edits: &Value) -> Option<Value> {
         yaml::write_map(&mut yaml, &root);
         nodes::preview(yaml.as_bytes())?;
     }
-    Some(json!({"text":yaml,"targets":targets}))
+    // Validate the same post-script DNS policy as startup, without executing any probes.
+    let settings = match edits.get("protection") {
+        Some(value) => {
+            crate::protection::Protection::parse(&serde_json::to_vec(value).ok()?).ok()?
+        }
+        None => Default::default(),
+    };
+    let (candidate, policy) = settings.prepare(yaml.as_bytes()).ok()?;
+    concord_config::load_raw(candidate, &Default::default()).ok()?;
+    Some(json!({"text":yaml,"targets":targets,"dnsTarget":policy.dns_proxy.as_deref()}))
 }
 
 /// # Safety

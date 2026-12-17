@@ -112,6 +112,13 @@ mod tests {
                         sink: Arc::new(concord_common::NullSink),
                         android: false,
                     });
+                    engine
+                        .packet_tunnel()
+                        .set_packet_policy(concord_tunnel::PacketPolicy {
+                            guard_webrtc: true,
+                            ..Default::default()
+                        })
+                        .unwrap();
                     let home = tempfile::tempdir().unwrap();
                     engine
                         .init_async(home.path().to_str().unwrap(), 0)

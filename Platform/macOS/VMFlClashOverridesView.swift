@@ -20,7 +20,7 @@ struct VMFlClashOverridesView: View {
     @State private var showBuilder = false
     @State private var targets: [String] = []
 
-    private enum Section { case rules, nodes, groups, dns, options, script, preview }
+    private enum Section { case rules, nodes, groups, privacy, dns, options, script, preview }
     private struct RuleEdit: Identifiable {
         let id = UUID()
         let index: Int?
@@ -53,6 +53,7 @@ struct VMFlClashOverridesView: View {
                 Text("Rules").tag(Section.rules)
                 Text("Proxies").tag(Section.nodes)
                 Text("Groups").tag(Section.groups)
+                Text("Leak Protection").tag(Section.privacy)
                 Text("DNS").tag(Section.dns)
                 Text("Advanced").tag(Section.options)
                 Text("Script").tag(Section.script)
@@ -61,7 +62,7 @@ struct VMFlClashOverridesView: View {
             editor.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             if let message = message {
                 Text(verbatim: message).foregroundColor(.red).font(.caption).fixedSize(horizontal: false, vertical: true)
-            } else if edits.mode != .rule {
+            } else if edits.mode != .rule && tab != .privacy {
                 Text("Only the selected mode applies. Return to Rule to use your custom rules.").foregroundColor(.orange).font(.caption)
             }
             Divider()
@@ -81,10 +82,10 @@ struct VMFlClashOverridesView: View {
         .padding(18).frame(width: 712, height: 492)
         .disabled(manager.working)
         .interactiveDismissDisabled()
-        .alert("Route all new connections directly?", isPresented: $confirm) {
+        .alert("Use direct routing for this VM?", isPresented: $confirm) {
             Button("Cancel", role: .cancel) {}
             Button("Direct", role: .destructive) { save() }
-        } message: { Text("This adds MATCH,DIRECT for this VM until you change modes. Traffic still goes through FlClash.") }
+        } message: { Text("This adds MATCH,DIRECT. Enabled leak protections still take precedence.") }
         .sheet(item: $ruleEditor) { rule in
             VMFlClashRuleEditor(original: rule.index.map { edits.rules[$0] }, targets: targets) { text in
                 if let index = rule.index { edits.rules[index] = text } else { edits.rules.append(text) }
@@ -153,6 +154,8 @@ struct VMFlClashOverridesView: View {
                 }
                 code(tab == .groups ? $edits.groups : $edits.nodes)
             }
+        case .privacy:
+            privacyPane
         case .dns:
             snippet($edits.dns, sample: "dns:\n  enable: true\n  nameserver:\n    - 1.1.1.1\n  nameserver-policy:\n    example.org: 9.9.9.9\n")
         case .options:
@@ -165,9 +168,52 @@ struct VMFlClashOverridesView: View {
             }
         case .preview:
             VStack(alignment: .leading) {
-                Text("Merged YAML may contain credentials. Host listeners and system TUN stay disabled.").foregroundColor(.orange)
+                Text("Preview before leak protection. YAML may contain credentials. Host listeners and system TUN stay disabled.").foregroundColor(.orange)
                 code(.constant(preview?.text ?? ""))
             }
+        }
+    }
+
+    private var privacyPane: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("DNS leak protection", isOn: $edits.privacy.dns)
+                    .toggleStyle(.switch).font(.headline)
+                Text("Proxy DNS queries and block system DNS and direct fallback. With DNS disabled or unspecified in YAML, use Cloudflare DoH through the proxy.")
+                    .font(.caption).foregroundColor(.secondary)
+                if edits.privacy.dns {
+                    HStack {
+                        Picker("DNS proxy", selection: $edits.privacy.proxy) {
+                            Text("Automatic").tag("")
+                            if !edits.privacy.proxy.isEmpty && !targets.contains(edits.privacy.proxy) {
+                                Text(verbatim: edits.privacy.proxy).tag(edits.privacy.proxy)
+                            }
+                            ForEach(targets, id: \.self) { Text(verbatim: $0).tag($0) }
+                        }.frame(maxWidth: 340)
+                        if let target = preview?.dnsTarget, edits.privacy.proxy.isEmpty {
+                            Text(verbatim: "→ " + target).lineLimit(1)
+                        }
+                    }
+                    if preview?.dnsTarget == "REJECT" {
+                        Text("No proxy found. External DNS queries will be refused.").foregroundColor(.orange)
+                    } else {
+                        Text("Use an IP address or static hosts mapping for the proxy server. Selecting DIRECT blocks upstream DNS.")
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Divider()
+                Toggle("WebRTC leak protection", isOn: $edits.privacy.webRTC)
+                    .toggleStyle(.switch).font(.headline)
+                Text("Block all direct UDP, including QUIC, and direct TCP on common STUN and TURN ports. Calls may fail if the proxy lacks UDP.")
+                    .foregroundColor(.secondary)
+                Divider()
+                Text("Applies after rules and scripts. Changing protection or the DNS proxy reconnects this VM. Browser IP candidates and encrypted traffic on arbitrary HTTPS endpoints require browser controls.")
+                    .foregroundColor(.secondary)
+            }
+            .font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
         }
     }
 

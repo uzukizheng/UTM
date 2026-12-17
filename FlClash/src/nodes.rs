@@ -15,7 +15,7 @@ pub type Picks = BTreeMap<String, String>;
 pub enum Request {
     List,
     Monitor(Value),
-    Reload(Vec<u8>, Picks),
+    Reload(Vec<u8>, Picks, crate::protection::Protection),
     Connections,
     Disconnect(u64),
     Select(String, String, bool),
@@ -96,20 +96,28 @@ pub fn snapshot(engine: &Engine) -> Value {
     Value::Array(groups)
 }
 
-pub async fn control(
+pub(super) async fn control(
     engine: &std::sync::Arc<Engine>,
-    mut receiver: channel::UnboundedReceiver<Message>,
-    monitor: &std::sync::Arc<crate::monitor::Monitor>,
+    receiver: &mut channel::UnboundedReceiver<Message>,
+    link: &crate::Link,
     ipv6: &tokio::sync::watch::Sender<bool>,
-) {
+    policy: &concord_tunnel::PacketPolicy,
+) -> Option<(crate::Worker, mpsc::SyncSender<Option<Value>>)> {
+    let monitor = &link.monitor;
     while let Some((request, reply)) = receiver.recv().await {
         let answer = match request {
             Request::List => Some(snapshot(engine)),
             Request::Connections => Some(crate::management::connections(engine)),
             Request::Disconnect(seq) => Some(crate::management::disconnect(engine, seq).into()),
-            Request::Reload(bytes, picks) => {
-                let result = match profile(&bytes) {
-                    Ok(raw) => {
+            Request::Reload(bytes, picks, protection) => {
+                let result = match protection.prepare(&bytes) {
+                    Ok((raw, next)) if &next != policy => {
+                        match link.prepare(raw, picks, next).await {
+                            Ok(worker) => return Some((worker, reply)),
+                            Err(code) => Err(code),
+                        }
+                    }
+                    Ok((raw, _)) => {
                         let enabled = raw.general["ipv6"] == true;
                         let level = crate::monitor::Monitor::profile_level(&raw);
                         let result = crate::install(engine, raw, picks).await;
@@ -174,6 +182,7 @@ pub async fn control(
         };
         let _ = reply.send(answer);
     }
+    None
 }
 
 async fn measure(engine: &Engine, group: &str, node: &str) -> Option<i32> {

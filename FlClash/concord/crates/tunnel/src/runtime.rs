@@ -246,7 +246,17 @@ pub enum TunnelStatus {
 /// `ArcSwap` holds thin pointers only.
 pub(crate) struct InterceptorSlot(pub Arc<dyn ConnInterceptor>);
 
+/// Independent of the profile. A packet host installs it before the first resolver
+/// is built, so a replacement profile cannot weaken the host's network policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PacketPolicy {
+    pub dns_proxy: Option<Arc<str>>,
+    pub https_resolvers: Arc<std::collections::HashSet<String>>,
+    pub guard_webrtc: bool,
+}
+
 pub(crate) struct Inner {
+    pub packet_policy: std::sync::OnceLock<PacketPolicy>,
     pub table: Arc<ConnTable>,
     pub loopback: Arc<LoopbackGuard>,
     pub nat: UdpNat,
@@ -312,6 +322,7 @@ impl Tunnel {
     pub fn new(table: Arc<ConnTable>, loopback: Arc<LoopbackGuard>, tasks: Tasks) -> Self {
         Tunnel {
             inner: Arc::new(Inner {
+                packet_policy: std::sync::OnceLock::new(),
                 table,
                 loopback,
                 nat: UdpNat::default(),
@@ -327,6 +338,10 @@ impl Tunnel {
     #[cfg(test)]
     pub(crate) fn inner(&self) -> &Arc<Inner> {
         &self.inner
+    }
+
+    pub fn set_packet_policy(&self, policy: PacketPolicy) -> Result<(), PacketPolicy> {
+        self.inner.packet_policy.set(policy)
     }
 
     pub fn set_interceptor(&self, interceptor: Arc<dyn ConnInterceptor>) {

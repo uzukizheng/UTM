@@ -54,3 +54,145 @@
          let (staged, replaces) = match source {
 +            Source::InMemory(raw) => (Ok((*raw, None)), true),
              Source::Working => (working(&home, &path), false),
+--- a/crates/tunnel/src/dns_upstream.rs
++++ b/crates/tunnel/src/dns_upstream.rs
+@@ -36,2 +36,3 @@
+ pub struct DnsUpstreams {
++    pub(crate) policy: crate::PacketPolicy,
+     seat: Arc<Seat>,
+@@ -48,2 +49,3 @@
+         DnsUpstreams {
++            policy: inner.packet_policy.get().cloned().unwrap_or_default(),
+             general: Arc::new(DnsUpstream {
+@@ -135,3 +137,9 @@
+             target,
+-            proxy: (via != RESPECT_RULES).then_some(via),
++            proxy: held
++                .runtime
++                .upstreams
++                .policy
++                .dns_proxy
++                .as_deref()
++                .or_else(|| (via != RESPECT_RULES).then_some(via)),
+             mesh_use: self.mesh_use,
+@@ -160,3 +168,7 @@
+         let ruled;
+-        let target = if via == RESPECT_RULES {
++        let pinned = self
++            .held
++            .as_ref()
++            .is_some_and(|h| h.runtime.upstreams.policy.dns_proxy.is_some());
++        let target = if via == RESPECT_RULES && !pinned {
+             ruled = lookup.lookup(target).await?;
+--- a/crates/tunnel/src/lib.rs
++++ b/crates/tunnel/src/lib.rs
+@@ -21,3 +21,4 @@
+ pub use runtime::{
+-    DEFAULT_UDP_TIMEOUT, ExplainFlow, LiveOptions, RouteExplanation, Runtime, Tunnel, TunnelStatus,
++    DEFAULT_UDP_TIMEOUT, ExplainFlow, LiveOptions, PacketPolicy, RouteExplanation, Runtime, Tunnel,
++    TunnelStatus,
+ };
+--- a/crates/tunnel/src/route.rs
++++ b/crates/tunnel/src/route.rs
+@@ -256,2 +256,50 @@
+         .put(key, flow.process.clone(), Instant::now());
++}
++
++/// Evaluate the resolved outbound, including nested groups, aliases and Smart
++/// retries. Only VM packets and the protected resolver are subject to this veto.
++pub(crate) fn enforce_packet_policy(
++    runtime: &Runtime,
++    flow: &FlowState,
++    decision: &Decision,
++) -> io::Result<()> {
++    let policy = &runtime.upstreams.policy;
++    if !decision.leaf.info().kind.is_direct() {
++        return Ok(());
++    }
++    let protected = match flow.meta.inbound.kind {
++        concord_common::InboundKind::Tun => {
++            let port = flow.meta.dst.port();
++            let resolver = |name: &str| {
++                policy
++                    .https_resolvers
++                    .contains(&name.trim_end_matches('.').to_ascii_lowercase())
++            };
++            let doh = port == 443
++                && policy.dns_proxy.is_some()
++                && (flow.meta.dst.domain().is_some_and(resolver)
++                    || flow.host.as_deref().is_some_and(resolver)
++                    || flow.sniff_host.as_deref().is_some_and(resolver)
++                    || flow
++                        .meta
++                        .dst
++                        .ip()
++                        .or(flow.dst_ip)
++                        .is_some_and(|ip| resolver(&ip.to_string())));
++            (policy.guard_webrtc
++                && (flow.meta.network == Network::Udp
++                    || matches!(port, 3478 | 5349 | 19302..=19309)))
++                || (policy.dns_proxy.is_some() && matches!(port, 53 | 853 | 784 | 8853))
++                || doh
++        }
++        concord_common::InboundKind::Inner => policy
++            .dns_proxy
++            .as_deref()
++            .is_some_and(|name| flow.special_proxy.as_deref() == Some(name)),
++        _ => false,
++    };
++    if protected {
++        return Err(CoreError::Rejected("direct egress blocked by packet policy".into()).into());
++    }
++    Ok(())
+ }
+@@ -265,3 +313,8 @@
+     let decided = decide(flow, runtime, live, touch).await;
+-    if decided.is_ok() {
++    if let Ok(decision) = &decided {
++        // Port zero is also used by the host's read-only echo route check.
++        // All real dials, including port zero, are checked again by prepare.
++        if touch == Touch::Yes || flow.meta.dst.port() != 0 {
++            enforce_packet_policy(runtime, flow, decision)?;
++        }
+         flow.timing.mark(ConnStep::Routed);
+@@ -481,2 +534,9 @@
+                     Resolved::Route { udp: false, .. } if flow.meta.network == Network::Udp => {
++                        if runtime.upstreams.policy.guard_webrtc
++                            && flow.meta.inbound.kind == concord_common::InboundKind::Tun
++                        {
++                            return Err(
++                                CoreError::Rejected("selected route lacks UDP".into()).into()
++                            );
++                        }
+                         run.skip();
+--- a/crates/tunnel/src/runtime.rs
++++ b/crates/tunnel/src/runtime.rs
+@@ -249,2 +249,12 @@
++/// Independent of the profile. A packet host installs it before the first resolver
++/// is built, so a replacement profile cannot weaken the host's network policy.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct PacketPolicy {
++    pub dns_proxy: Option<Arc<str>>,
++    pub https_resolvers: Arc<std::collections::HashSet<String>>,
++    pub guard_webrtc: bool,
++}
++
+ pub(crate) struct Inner {
++    pub packet_policy: std::sync::OnceLock<PacketPolicy>,
+     pub table: Arc<ConnTable>,
+@@ -314,2 +324,3 @@
+             inner: Arc::new(Inner {
++                packet_policy: std::sync::OnceLock::new(),
+                 table,
+@@ -332,1 +343,5 @@
++    pub fn set_packet_policy(&self, policy: PacketPolicy) -> Result<(), PacketPolicy> {
++        self.inner.packet_policy.set(policy)
++    }
++
+     pub fn set_interceptor(&self, interceptor: Arc<dyn ConnInterceptor>) {
+--- a/crates/tunnel/src/target.rs
++++ b/crates/tunnel/src/target.rs
+@@ -167,2 +167,3 @@
+ ) -> io::Result<Prepared> {
++    crate::route::enforce_packet_policy(runtime, flow, decision)?;
+     let env = runtime.env_for(flow);

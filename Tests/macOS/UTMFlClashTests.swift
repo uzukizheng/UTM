@@ -514,3 +514,96 @@ extension UTMFlClashTests {
         XCTAssertEqual(result.content, Data("rules:\n  - MATCH,REJECT".utf8))
     }
 }
+
+@MainActor
+extension UTMFlClashTests {
+    func testPrivacyDefaultsAndOldOverrides() throws {
+        let legacy: [String: Any] = ["mode": "rule", "target": "", "rules": [String](),
+                                     "nodes": "", "groups": "", "settings": "", "script": "", "dns": ""]
+        let bytes = try PropertyListSerialization.data(fromPropertyList: legacy, format: .binary, options: 0)
+        let old = try PropertyListDecoder().decode(UTMFlClashOverrides.self, from: bytes)
+        XCTAssertTrue(old.privacy.dns)
+        XCTAssertTrue(old.privacy.webRTC)
+        XCTAssertTrue(try UTMFlClashOverrides.read(UUID()).privacy.dns)
+        XCTAssertTrue(try UTMFlClashOverrides.read(UUID()).privacy.webRTC)
+        var edited = old
+        edited.privacy.webRTC = false
+        XCTAssertTrue(edited.privacy.dns)
+        let saved = try PropertyListEncoder().encode(edited)
+        XCTAssertEqual(try PropertyListDecoder().decode(UTMFlClashOverrides.self, from: saved), edited)
+        edited.privacy.webRTC = true
+        XCTAssertEqual(edited, old)
+    }
+
+    func testPrivacyIsPerVMAndCannotBeDisabledByScriptOrProfile() async throws {
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".yaml")
+        let config = Data("dns:\n  enable: false\nrules:\n  - MATCH,DIRECT".utf8)
+        try config.write(to: source)
+        let a = UUID(), b = UUID()
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            for id in [a, b] { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
+        }
+        let manager = UTMFlClashProfiles(vmID: a)
+        var custom = UTMFlClashOverrides()
+        custom.privacy.webRTC = false
+        custom.script = "function main(c) { c.protection = {dns:false, webRTC:false}; c.dns = {enable:false}; return c; }"
+        try await manager.saveOverrides(custom, source: source, reset: false)
+        XCTAssertEqual(try UTMFlClashOverrides.read(a).privacy, custom.privacy)
+        XCTAssertEqual(try UTMFlClashOverrides.read(b).privacy, .init())
+        let first = try await UTMFlClashNetwork.start(for: [adapter(source)], vmID: a)
+        let second = try await UTMFlClashNetwork.start(for: [adapter(source)], vmID: b)
+        let firstVM = try XCTUnwrap(first)
+        let secondVM = try XCTUnwrap(second)
+        func check(_ instance: UTMFlClashNetwork, port: Int, blocked: Bool) async {
+            do {
+                let result: String = try await instance.inspect("route", name: "192.0.2.45", kind: String(port))
+                XCTAssertFalse(blocked, result)
+                XCTAssertTrue(result.contains("DIRECT"))
+            } catch let error as UTMFlClashError {
+                XCTAssertTrue(blocked)
+                XCTAssertEqual(error, .diagnostics)
+            } catch { XCTFail("Unexpected error \(error)") }
+        }
+        await check(firstVM, port: 3478, blocked: false)
+        await check(firstVM, port: 853, blocked: true)
+        await check(secondVM, port: 3478, blocked: true)
+        await check(secondVM, port: 853, blocked: true)
+        await check(secondVM, port: 80, blocked: false)
+        custom.privacy.webRTC = true
+        custom.privacy.dns = false
+        try await firstVM.reload(custom.applying(to: config), selections: [:], privacy: custom.privacy)
+        await check(firstVM, port: 3478, blocked: true)
+        await check(firstVM, port: 853, blocked: false)
+        await check(secondVM, port: 853, blocked: true)
+        try await firstVM.reload(custom.applying(to: config), selections: [:])
+        await check(firstVM, port: 853, blocked: true)
+        XCTAssertEqual(try Data(contentsOf: source), config)
+    }
+
+    func testProtectedDNSSelectionIsValidatedAndBackedUp() async throws {
+        let id = UUID()
+        let manager = UTMFlClashProfiles(vmID: id)
+        defer { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
+        let item = UTMFlClashSubscription(name: "Local", address: nil, intervalHours: 0, updated: Date())
+        let data = Data(subscriptionProfile.utf8)
+        try await manager.save(item, data: data)
+        let url = manager.file(item)
+        var edits = UTMFlClashOverrides()
+        XCTAssertEqual(try edits.compose(data).dnsTarget, "Region")
+        edits.privacy.proxy = "Tokyo"
+        edits.privacy.webRTC = false
+        try await manager.saveOverrides(edits, source: url, reset: false)
+        XCTAssertEqual(try edits.compose(data).dnsTarget, "Tokyo")
+        let snapshot = try UTMFlClashBackup.snapshot(vmID: id, url: url, picks: [:])
+        let decoded = try UTMFlClashBackup.open(snapshot.seal(password: "fixture"), password: "fixture")
+        XCTAssertEqual(decoded.overrides.privacy, edits.privacy)
+        edits.privacy.proxy = "Missing"
+        XCTAssertThrowsError(try edits.compose(data))
+        let success = await manager.perform { try await manager.saveOverrides(edits, source: url, reset: false) }
+        XCTAssertFalse(success)
+        XCTAssertEqual(try UTMFlClashOverrides.read(id).privacy.proxy, "Tokyo")
+        edits.privacy.dns = false
+        XCTAssertNil(try edits.compose(data).dnsTarget)
+    }
+}

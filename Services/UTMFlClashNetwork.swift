@@ -93,7 +93,7 @@ final class UTMFlClashNetwork: @unchecked Sendable {
             let revision = fileRevision(url)
             let edits = try vmID.map(UTMFlClashOverrides.read) ?? .init()
             return try UTMFlClashNetwork(profile: edits.applying(to: readProfile(url)), macAddress: macAddress,
-                                        selections: settings.flClashSelections, revision: revision)
+                                        selections: settings.flClashSelections, revision: revision, privacy: edits.privacy)
         }
     }
 
@@ -176,11 +176,12 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
     }
 
-    func reload(_ data: Data, selections: [String: String]) async throws {
+    func reload(_ data: Data, selections: [String: String], privacy: UTMFlClashProtection = .init()) async throws {
         try await Self.background { [self] in
             let picks = String(decoding: try JSONEncoder().encode(selections), as: UTF8.self)
+            let policy = try privacy.encoded()
             let result = data.withUnsafeBytes { bytes in
-                utm_flclash_reload(session, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, picks)
+                utm_flclash_reload(session, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, picks, policy)
             }
             switch result {
             case 0: return
@@ -214,7 +215,7 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
     }
 
-    private init(profile: Data, macAddress: String, selections: [String: String], revision: FileRevision?) throws {
+    private init(profile: Data, macAddress: String, selections: [String: String], revision: FileRevision?, privacy: UTMFlClashProtection) throws {
         initialRevision = revision
         let mac = macAddress.split(separator: ":").compactMap { UInt8($0, radix: 16) }
         guard mac.count == 6, VZMACAddress(string: macAddress) != nil else {
@@ -222,8 +223,9 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
         let picks = String(decoding: try JSONEncoder().encode(selections), as: UTF8.self)
         var session: OpaquePointer?
+        let policy = try privacy.encoded()
         let descriptor = profile.withUnsafeBytes { bytes in
-            utm_flclash_start(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, mac, picks, &session)
+            utm_flclash_start(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, mac, picks, policy, &session)
         }
         guard descriptor >= 0, let session = session else {
             if descriptor == -3 { throw UTMFlClashError.staleSelection }

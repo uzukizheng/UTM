@@ -60,20 +60,22 @@ extension UTMFlClashMachine {
         let local = subscriptionID == nil ? try UTMRegistryEntry.File(url: url, isReadOnly: true) : nil
         try Task.checkCancellation()
         let vmID = config.information.uuid
-        let candidate = try await UTMFlClashNetwork.background {
-            try (overrides ?? UTMFlClashOverrides.read(vmID)).applying(to: data)
+        let (candidate, policy) = try await UTMFlClashNetwork.background {
+            let edits = try overrides ?? UTMFlClashOverrides.read(vmID)
+            return (try edits.applying(to: data), edits.privacy)
         }
         try Task.checkCancellation()
-        try await network.reload(candidate, selections: picks)
+        try await network.reload(candidate, selections: picks, privacy: policy)
         if let staged = staged {
             do {
                 try UTMFlClashSubscription.publish(staged, to: overrides == nil ? url : UTMFlClashOverrides.file(vmID))
             } catch {
-                let previous = try await UTMFlClashNetwork.background {
+                let (previous, oldPolicy) = try await UTMFlClashNetwork.background {
                     guard let previous = old.flClashProfileURL else { throw UTMFlClashError.unavailable }
-                    return try UTMFlClashOverrides.read(vmID).applying(to: UTMFlClashNetwork.readProfile(previous))
+                    let edits = try UTMFlClashOverrides.read(vmID)
+                    return (try edits.applying(to: UTMFlClashNetwork.readProfile(previous)), edits.privacy)
                 }
-                try await network.reload(previous, selections: old.flClashSelections)
+                try await network.reload(previous, selections: old.flClashSelections, privacy: oldPolicy)
                 throw UTMFlClashError.storage
             }
         }

@@ -165,6 +165,7 @@ pub(crate) async fn prepare(
     decision: &mut Decision,
     dst: Address,
 ) -> io::Result<Prepared> {
+    crate::route::enforce_packet_policy(runtime, flow, decision)?;
     let env = runtime.env_for(flow);
     let (aim, via) = match judge(runtime, flow, &env, decision.leaf.as_ref(), dst).await? {
         Target::Send(aim, via) => (aim, via),

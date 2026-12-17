@@ -6,6 +6,7 @@ mod management;
 mod monitor;
 mod nodes;
 mod overrides;
+mod protection;
 
 use concord_common::CoreOptions;
 use concord_config::RawConfig;
@@ -101,50 +102,107 @@ async fn install(engine: &Arc<Engine>, raw: RawConfig, selected: nodes::Picks) -
         })
 }
 
+/// The VM end of the socket never moves. A stricter policy must also retire
+/// cached UDP associations and queries already using the old resolver.
+struct Worker {
+    engine: Arc<Engine>,
+    _home: tempfile::TempDir,
+    policy: concord_tunnel::PacketPolicy,
+    ipv6: tokio::sync::watch::Sender<bool>,
+    device: Ethernet,
+    stop: CancellationToken,
+    level: concord_common::LogLevel,
+    run: std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>,
+}
+
+struct Link {
+    mac: [u8; 6],
+    socket: UnixDatagram,
+    monitor: Arc<monitor::Monitor>,
+}
+
+impl Link {
+    async fn prepare(
+        &self,
+        raw: RawConfig,
+        selected: nodes::Picks,
+        policy: concord_tunnel::PacketPolicy,
+    ) -> Result<Worker, i32> {
+        let home = tempfile::Builder::new()
+            .prefix("utm-concord-")
+            .tempdir()
+            .map_err(|_| START_FAILED)?;
+        let path = home.path().to_str().ok_or(START_FAILED)?;
+        let engine = Engine::new(EngineConfig {
+            platform: Arc::new(NativePlatform::new()),
+            android: false,
+            sink: self.monitor.clone(),
+        });
+        let tunnel = engine.packet_tunnel();
+        tunnel
+            .set_packet_policy(policy.clone())
+            .map_err(|_| START_FAILED)?;
+        let level = monitor::Monitor::profile_level(&raw);
+        let (ipv6, enabled) = tokio::sync::watch::channel(raw.general["ipv6"] == true);
+        let stop = CancellationToken::new();
+        let configure = async {
+            engine.init_async(path, 0).await.map_err(|_| START_FAILED)?;
+            install(&engine, raw, selected).await?;
+            engine.set_rule_stats_enabled(true);
+            // No system TUN or host listeners.
+            let mut options = StackOptions::new(engine.tasks());
+            options.disable_icmp_forwarding = true;
+            options.dns = Some(Arc::new(DnsConfig {
+                matcher: DnsMatcher::parse(["any:53"]).map_err(|_| START_FAILED)?,
+                handler: Arc::new(monitor::GuestDns {
+                    inner: tunnel.live_dns(),
+                    monitor: self.monitor.clone(),
+                }),
+            }));
+            let sink = HandlerSink::new(Arc::new(tunnel.clone()), "UTM", options.tasks.clone());
+            let socket = self.socket.try_clone().map_err(|_| START_FAILED)?;
+            let device =
+                Ethernet::new(socket, self.mac, tunnel, enabled).map_err(|_| START_FAILED)?;
+            let run =
+                Box::pin(NetStack::new(options).run(device.clone(), Arc::new(sink), stop.clone()));
+            Ok((device, run))
+        };
+        match tokio::time::timeout(Duration::from_secs(45), configure)
+            .await
+            .unwrap_or(Err(START_FAILED))
+        {
+            Ok((device, run)) => Ok(Worker {
+                engine,
+                _home: home,
+                policy,
+                ipv6,
+                device,
+                stop,
+                level,
+                run,
+            }),
+            Err(code) => {
+                engine.shutdown().await;
+                Err(code)
+            }
+        }
+    }
+}
+
 async fn serve(
     bytes: Vec<u8>,
     mac: [u8; 6],
     stop: CancellationToken,
     ready: mpsc::SyncSender<Result<UnixDatagram, i32>>,
     selected: nodes::Picks,
-    commands: tokio::sync::mpsc::UnboundedReceiver<nodes::Message>,
+    protection: protection::Protection,
+    mut commands: tokio::sync::mpsc::UnboundedReceiver<nodes::Message>,
 ) {
-    let Ok(raw) = profile(&bytes) else {
-        let _ = ready.send(Err(INVALID_PROFILE));
-        return;
-    };
-    let Ok(home) = tempfile::Builder::new().prefix("utm-concord-").tempdir() else {
-        return;
-    };
-    let Some(path) = home.path().to_str() else {
-        return;
-    };
     let monitor = Arc::new(monitor::Monitor::default());
-    monitor.set_level(&raw);
     let _subscriber = tracing::subscriber::set_default(logs::GuestLog(monitor.clone()));
-    let engine = Engine::new(EngineConfig {
-        platform: Arc::new(NativePlatform::new()),
-        android: false,
-        sink: monitor.clone(),
-    });
-    let (ipv6, enabled) = tokio::sync::watch::channel(raw.general["ipv6"] == true);
-    let configure = async {
-        engine.init_async(path, 0).await.map_err(|_| START_FAILED)?;
-        install(&engine, raw, selected).await?;
-        engine.set_rule_stats_enabled(true);
-        // Setup installs the tunnel. Do not call start_listeners, which would also
-        // enable the host's network services and OS TUN.
-        let tunnel = engine.packet_tunnel();
-        let mut options = StackOptions::new(engine.tasks());
-        options.disable_icmp_forwarding = true;
-        options.dns = Some(Arc::new(DnsConfig {
-            matcher: DnsMatcher::parse(["any:53"]).map_err(|_| START_FAILED)?,
-            handler: Arc::new(monitor::GuestDns {
-                inner: tunnel.live_dns(),
-                monitor: monitor.clone(),
-            }),
-        }));
-        let sink = HandlerSink::new(Arc::new(tunnel.clone()), "UTM", options.tasks.clone());
+    let initial = async {
+        let (raw, policy) = protection.prepare(&bytes)?;
+        monitor.set_level(&raw);
         let (guest, host) = UnixDatagram::pair().map_err(|_| START_FAILED)?;
         for socket in [&guest, &host] {
             let socket = SockRef::from(socket);
@@ -155,32 +213,51 @@ async fn serve(
                 .set_recv_buffer_size(256 * 1024)
                 .map_err(|_| START_FAILED)?;
         }
-        let device = Ethernet::new(host, mac, tunnel, enabled).map_err(|_| START_FAILED)?;
-        Ok((
-            guest,
-            device.clone(),
-            NetStack::new(options).run(device, Arc::new(sink), stop.clone()),
-        ))
+        let link = Link {
+            mac,
+            socket: host,
+            monitor: monitor.clone(),
+        };
+        let worker = link.prepare(raw, selected, policy).await?;
+        Ok((guest, link, worker))
     };
-    match tokio::time::timeout(Duration::from_secs(45), configure).await {
-        Ok(Ok((guest, device, run))) => {
-            if ready.send(Ok(guest)).is_ok() {
-                tokio::select! {
-                    _ = run => {}
-                    _ = nodes::control(&engine, commands, &monitor, &ipv6) => {}
-                    _ = device.advertise() => {}
-                    _ = monitor.sample(&engine) => {}
-                }
-            }
-        }
-        Ok(Err(code)) => {
+    let (guest, link, mut worker) = match initial.await {
+        Ok(result) => result,
+        Err(code) => {
             let _ = ready.send(Err(code));
+            return;
         }
-        Err(_) => {
-            let _ = ready.send(Err(START_FAILED));
-        }
+    };
+    if ready.send(Ok(guest)).is_err() {
+        worker.engine.shutdown().await;
+        return;
     }
-    engine.shutdown().await;
+    loop {
+        let replacement = tokio::select! {
+            _ = stop.cancelled() => None,
+            _ = &mut worker.run => {
+                worker.engine.shutdown().await;
+                break;
+            }
+            swap = nodes::control(&worker.engine, &mut commands, &link, &worker.ipv6, &worker.policy) => swap,
+            _ = worker.device.clone().advertise() => None,
+            _ = monitor.sample(&worker.engine) => None,
+        };
+        worker.stop.cancel();
+        worker.engine.close_all_connections();
+        let _ = worker.run.await;
+        worker.engine.shutdown().await;
+        let Some((next, ack)) = replacement else {
+            break;
+        };
+        let changed = *worker.ipv6.borrow() != *next.ipv6.borrow();
+        worker = next;
+        monitor.update_level(worker.level);
+        if changed {
+            worker.device.router_advertisement(*worker.ipv6.borrow());
+        }
+        let _ = ack.send(Some(0.into()));
+    }
 }
 
 pub struct Session {
@@ -189,10 +266,20 @@ pub struct Session {
     thread: std::thread::JoinHandle<()>,
 }
 
+#[cfg(test)]
 fn start(
     bytes: Vec<u8>,
     mac: [u8; 6],
     selected: nodes::Picks,
+) -> Result<(Session, UnixDatagram), i32> {
+    start_protected(bytes, mac, selected, protection::Protection::default())
+}
+
+fn start_protected(
+    bytes: Vec<u8>,
+    mac: [u8; 6],
+    selected: nodes::Picks,
+    protection: protection::Protection,
 ) -> Result<(Session, UnixDatagram), i32> {
     let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
     let stop = CancellationToken::new();
@@ -206,7 +293,9 @@ fn start(
                 .enable_all()
                 .build()
             {
-                runtime.block_on(serve(bytes, mac, token, send, selected, receiver));
+                runtime.block_on(serve(
+                    bytes, mac, token, send, selected, protection, receiver,
+                ));
                 runtime.shutdown_timeout(Duration::from_secs(2));
             }
         })
@@ -223,13 +312,14 @@ fn start(
 }
 
 /// # Safety
-/// Supply a readable profile, six MAC bytes, optional NUL-terminated JSON picks and a writable session slot.
+/// Supply a readable profile, six MAC bytes, optional NUL-terminated JSON picks and privacy settings, and a writable session slot.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn utm_flclash_start(
     bytes: *const u8,
     size: usize,
     mac: *const u8,
     selected: *const std::ffi::c_char,
+    privacy: *const std::ffi::c_char,
     session: *mut *mut Session,
 ) -> i32 {
     if bytes.is_null() || size == 0 || mac.is_null() || session.is_null() {
@@ -250,7 +340,8 @@ pub unsafe extern "C" fn utm_flclash_start(
             let data = unsafe { std::ffi::CStr::from_ptr(selected) };
             serde_json::from_slice(data.to_bytes()).map_err(|_| INVALID_PROFILE)?
         };
-        start(bytes, mac, picks)
+        let options = unsafe { protection::from_c_string(privacy) }?;
+        start_protected(bytes, mac, picks, options)
     })
     .unwrap_or(Err(START_FAILED))
     .map_or_else(

@@ -34,6 +34,7 @@ struct DnsUpstream {
 /// The dialers of one config's resolver. They go into the runtime built of that config,
 /// which is the one they dial in from then on.
 pub struct DnsUpstreams {
+    pub(crate) policy: crate::PacketPolicy,
     seat: Arc<Seat>,
     general: Arc<DnsUpstream>,
     own: OnceLock<Arc<DnsUpstream>>,
@@ -46,6 +47,7 @@ impl DnsUpstreams {
             runtime: Mutex::new(None),
         });
         DnsUpstreams {
+            policy: inner.packet_policy.get().cloned().unwrap_or_default(),
             general: Arc::new(DnsUpstream {
                 seat: seat.clone(),
                 mesh_use: MeshUse::Allowed,
@@ -133,7 +135,13 @@ impl Dialing {
             .ok_or_else(|| io_error("the core is not running"))?;
         let own = tcp::Own {
             target,
-            proxy: (via != RESPECT_RULES).then_some(via),
+            proxy: held
+                .runtime
+                .upstreams
+                .policy
+                .dns_proxy
+                .as_deref()
+                .or_else(|| (via != RESPECT_RULES).then_some(via)),
             mesh_use: self.mesh_use,
             live: held.live,
             lookup,
@@ -158,7 +166,11 @@ impl UpstreamDialer for Dialing {
     ) -> io::Result<BoxStream> {
         // The rules would look a name up with this resolver, so they are given its address.
         let ruled;
-        let target = if via == RESPECT_RULES {
+        let pinned = self
+            .held
+            .as_ref()
+            .is_some_and(|h| h.runtime.upstreams.policy.dns_proxy.is_some());
+        let target = if via == RESPECT_RULES && !pinned {
             ruled = lookup.lookup(target).await?;
             &ruled
         } else {
