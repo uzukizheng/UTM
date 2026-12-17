@@ -21,7 +21,6 @@ struct VMFlClashNodesView: View {
     @State private var draft: [String: String] = [:]
     @State private var selectedGroup: String?
     @State private var query = ""
-    @State private var reconnect = false
     @State private var busy = false
     @State private var error: String?
     private enum Sort { case original, name, delay }
@@ -103,9 +102,9 @@ struct VMFlClashNodesView: View {
             Divider()
             HStack(spacing: 12) {
                 if running && tab == .nodes {
-                    Toggle("Disconnect this group’s old connections when switching", isOn: $reconnect)
-                        .toggleStyle(.checkbox)
-                        .help("By default, only new connections use the new node.")
+                    Text("Switching exit nodes closes all existing connections for this VM.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 } else if !running {
                     Button("Reset Selections") { draft.removeAll() }.disabled(draft.isEmpty || busy)
                     Spacer()
@@ -364,7 +363,7 @@ struct VMFlClashNodesView: View {
             Task {
                 defer { busy = false }
                 do {
-                    groups = try await vm.selectFlClashNode(group: group.name, node: node, reconnect: reconnect)
+                    groups = try await vm.selectFlClashNode(group: group.name, node: node)
                     error = nil
                 } catch {
                     self.error = error.localizedDescription

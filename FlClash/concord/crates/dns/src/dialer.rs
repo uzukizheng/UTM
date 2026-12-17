@@ -31,6 +31,12 @@ pub const RESPECT_RULES: &str = "RULES";
 #[async_trait]
 pub trait HostDns: Send + Sync {
     fn matches(&self, domain: &str) -> bool;
+    fn proxy_for(&self, _domain: &str) -> Option<&str> {
+        None
+    }
+    fn rejected(&self, _domain: &str) -> bool {
+        false
+    }
     async fn query(&self, request: &Message) -> io::Result<Message>;
 }
 
@@ -104,6 +110,8 @@ pub(crate) async fn passing<T>(
 pub(crate) enum Via {
     Direct,
     Named(String),
+    // A policy route is never a local interface, even if a node disappeared.
+    Required(String),
     Rules,
 }
 
@@ -280,7 +288,7 @@ impl Connector {
                 None => return Ok(None),
             },
             Via::Rules => RESPECT_RULES.to_string(),
-            Via::Named(name) => name.clone(),
+            Via::Named(name) | Via::Required(name) => name.clone(),
         };
         let dialer = dialer.clone();
         if let (Via::Named(_), Some(dialer)) = (&self.via, &dialer)

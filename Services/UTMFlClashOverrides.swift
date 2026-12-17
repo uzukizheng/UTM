@@ -92,6 +92,15 @@ struct UTMFlClashOverrides: Codable, Equatable, Sendable {
         }
     }
 
+    /// Local files and private copies are user-controlled. A refreshed
+    /// subscription can only inherit the VM's own prepended rules.
+    func trustedRuleCount(for url: URL, isSubscription: Bool? = nil) throws -> Int {
+        guard UTMFlClashSubscription.isManaged(url) else { return .max }
+        let remote = try isSubscription ?? (UTMFlClashSubscription.read(url).subscription.address != nil)
+        guard remote else { return .max }
+        return mode == .rule ? rules.count : 0
+    }
+
     func applying(to data: Data) throws -> Data {
         var profileEdits = self
         profileEdits.protection = nil

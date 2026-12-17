@@ -364,6 +364,13 @@ impl Group {
             if req.queries.len() != 1 {
                 return Err(io::Error::other("split DNS requires exactly one question"));
             }
+            if host.rejected(&domain) {
+                return Ok(Batch {
+                    msg: msg::error_reply(req, ResponseCode::Refused),
+                    upstream: "REJECT".into(),
+                    cache: false,
+                });
+            }
             if host.matches(&domain) {
                 let answer = crate::client::by_deadline(cx, host.query(req)).await?;
                 return Ok(Batch {

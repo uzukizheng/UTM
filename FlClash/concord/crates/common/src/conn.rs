@@ -53,6 +53,8 @@ pub struct ConnRecord {
     pub rule_index: Option<u32>,
     /// Decided by the exit's kind, not its name.
     pub direct: bool,
+    /// The packet host compares this original exit against the next routing program.
+    pub packet_exit: Option<String>,
     pub timing: ConnTiming,
     /// The DNS records that gave out the destination's address; none for a fake-ip address,
     /// which no record answers.
@@ -198,6 +200,7 @@ impl ConnRecord {
             rule_payload,
             rule_index: None,
             direct,
+            packet_exit: None,
             timing: ConnTiming::default(),
             dns_queries: Box::new([]),
             upload: AtomicU64::new(upload),

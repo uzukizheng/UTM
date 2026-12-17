@@ -400,7 +400,7 @@ fn picks_are_local_to_each_session_and_restore_before_the_first_packet() {
     let a = Guest::new(GROUPS);
     let b = Guest::new(GROUPS);
     let select = |node: &str| {
-        a.0.request(nodes::Request::Select("PROXY".into(), node.into(), true))
+        a.0.request(nodes::Request::Select("PROXY".into(), node.into()))
     };
     assert_eq!(select("Jakarta").unwrap()[0]["current"], "Jakarta");
     assert_eq!(
@@ -448,15 +448,13 @@ fn live_switch_moves_new_flows_between_two_local_socks_servers() {
         assert_eq!(buf, [5, 1, 0]);
         stream
     };
-    let _first = send(8001, &a);
+    let mut first = send(8001, &a);
     guest
         .0
-        .request(nodes::Request::Select(
-            "PROXY".into(),
-            "Jakarta".into(),
-            false,
-        ))
+        .request(nodes::Request::Select("PROXY".into(), "Jakarta".into()))
         .unwrap();
+    // A SOCKS handshake that has not finished is not listed as a live flow.
+    assert_eq!(first.read(&mut [0]).unwrap(), 0);
     let _second = send(8002, &b);
 }
 
@@ -475,7 +473,7 @@ fn automatic_groups_can_be_pinned_and_released_but_balancers_cannot() {
     let select = |group: &str, node: &str| {
         guest
             .0
-            .request(nodes::Request::Select(group.into(), node.into(), false))
+            .request(nodes::Request::Select(group.into(), node.into()))
     };
     assert_eq!(select("PROXY", "Jakarta").unwrap()[0]["fixed"], "Jakarta");
     assert!(select("PROXY", "").unwrap()[0]["fixed"].is_null());
@@ -483,7 +481,7 @@ fn automatic_groups_can_be_pinned_and_released_but_balancers_cannot() {
 }
 
 #[test]
-fn reconnect_only_closes_existing_connections_of_the_switched_group() {
+fn switching_an_exit_closes_every_group_but_only_on_a_real_change() {
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = proxy.local_addr().unwrap().port();
     let yaml = GROUPS
@@ -507,23 +505,152 @@ fn reconnect_only_closes_existing_connections_of_the_switched_group() {
     };
     let mut affected = open(8001);
     let mut unrelated = open(8002);
+    let select = |node: &str| {
+        guest
+            .0
+            .request(nodes::Request::Select("PROXY".into(), node.into()))
+    };
+    assert!(select("Missing").is_none());
+    assert!(select("Tokyo").is_some());
+    assert_eq!(
+        guest.0.request(nodes::Request::Connections).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(select("Jakarta").is_some());
+    assert_eq!(affected.read(&mut [0]).unwrap(), 0);
+    assert_eq!(unrelated.read(&mut [0]).unwrap(), 0);
+}
+
+fn routed_profile(rules: &str) -> String {
+    format!(
+        "hosts:\n  vm.test: 127.0.0.1\ndns:\n  enable: true\n  use-hosts: false\n  enhanced-mode: fake-ip\n{}",
+        GROUPS.replace("  - MATCH,PROXY", rules)
+    )
+}
+
+fn guest_ip(guest: &Guest) -> std::net::IpAddr {
+    guest.udp((ROUTER, 53).into(), PRIVACY_QUERY);
+    let packet = guest.receive();
+    let dns = parse_udp(&parse_ip(&packet[14..]).unwrap()).unwrap();
+    let ip: [u8; 4] = dns.payload[dns.payload.len() - 4..].try_into().unwrap();
+    assert_eq!(ip[..2], [198, 18]);
+    ip.into()
+}
+
+fn live_ids(guest: &Guest) -> Vec<u64> {
+    guest.0.request(nodes::Request::Connections).unwrap()["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_u64().unwrap())
+        .collect()
+}
+
+fn direct_stream(guest: &Guest, ip: std::net::IpAddr, listener: &TcpListener) -> TcpStream {
+    guest.connect((ip, listener.local_addr().unwrap().port()).into());
+    let mut stream = accept(listener);
+    let mut buf = [0; 5];
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello");
+    stream
+}
+
+#[test]
+fn a_domain_route_change_only_retires_affected_tcp_flows() {
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let initial = format!(
+        "  - DST-PORT,{},DIRECT\n  - DOMAIN,vm.test,DIRECT\n  - MATCH,REJECT",
+        b.local_addr().unwrap().port()
+    );
+    let guest = Guest::new(&routed_profile(&initial));
+    let ip = guest_ip(&guest);
+    let mut affected = direct_stream(&guest, ip, &a);
+    let mut retained = direct_stream(&guest, ip, &b);
+    let ids = live_ids(&guest);
+    assert_eq!(ids.len(), 2);
+    assert!(reload_privacy(&guest, "rules: [", Default::default()) < 0);
+    let reordered = format!("  - DOMAIN,unused.test,REJECT\n{initial}");
+    assert_eq!(
+        reload_privacy(&guest, &routed_profile(&reordered), Default::default()),
+        0
+    );
+    assert_eq!(live_ids(&guest), ids);
+    let updated = reordered.replace("vm.test,DIRECT", "vm.test,PROXY");
+    assert_eq!(
+        reload_privacy(&guest, &routed_profile(&updated), Default::default()),
+        0
+    );
+    assert_eq!(live_ids(&guest), [ids[0]]);
+    assert_eq!(affected.read(&mut [0]).unwrap(), 0);
+    retained.write_all(b"still open").unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(Instant::now() < deadline);
+        let frame = guest.receive();
+        if parse_tcp(parse_ip(&frame[14..]).unwrap().l4)
+            .unwrap()
+            .payload
+            == b"still open"
+        {
+            break;
+        }
+    }
+    // Replacing a selector's actual pick on reload also changes the VM exit.
+    let changed =
+        routed_profile(&updated).replace("Tokyo, Jakarta, DIRECT", "Jakarta, Tokyo, DIRECT");
+    assert_eq!(reload_privacy(&guest, &changed, Default::default()), 0);
+    assert!(live_ids(&guest).is_empty());
+    assert_eq!(retained.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn udp_targets_are_independent_until_a_node_switch_closes_all_vm_flows() {
+    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    for socket in [&one, &two] {
+        socket
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+    }
+    let config = routed_profile("  - MATCH,DIRECT");
+    let privacy = protection::Protection {
+        webrtc: false,
+        ..Default::default()
+    };
+    let guest = Guest::with_policy(&config, privacy.clone());
+    let other = Guest::with_policy(&config, privacy.clone());
+    let ip = guest_ip(&guest);
+    let mut peer = direct_stream(&guest, ip, &tcp);
+    let _other = direct_stream(&other, guest_ip(&other), &tcp);
+    let addr = |sock: &UdpSocket| SocketAddr::new(ip, sock.local_addr().unwrap().port());
+    guest.udp(addr(&one), b"a");
+    one.recv_from(&mut [0; 5]).unwrap();
+    guest.udp(addr(&two), b"b");
+    let (_, original) = two.recv_from(&mut [0; 5]).unwrap();
+    let ids = live_ids(&guest);
+    assert_eq!(ids.len(), 3);
+    let changed = config.replace(
+        "MATCH,DIRECT",
+        &format!("DST-PORT,{},REJECT\n  - MATCH,DIRECT", addr(&one).port()),
+    );
+    assert_eq!(reload_privacy(&guest, &changed, privacy), 0);
+    assert_eq!(live_ids(&guest), [ids[0], ids[2]]);
+    guest.udp(addr(&one), b"a");
+    guest.udp(addr(&two), b"b");
+    assert_eq!(two.recv_from(&mut [0; 5]).unwrap().1, original);
+    assert!(one.recv_from(&mut [0; 5]).is_err());
     guest
         .0
-        .request(nodes::Request::Select(
-            "PROXY".into(),
-            "Jakarta".into(),
-            true,
-        ))
+        .request(nodes::Request::Select("PROXY".into(), "Jakarta".into()))
         .unwrap();
-    let mut byte = [0];
-    assert_eq!(affected.read(&mut byte).unwrap(), 0);
-    unrelated
-        .set_read_timeout(Some(Duration::from_millis(250)))
-        .unwrap();
-    assert!(matches!(
-        unrelated.read(&mut byte).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    ));
+    assert!(live_ids(&guest).is_empty());
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    assert_eq!(live_ids(&other).len(), 1);
 }
 
 #[test]
@@ -566,7 +693,7 @@ fn reload_rejects_broken_or_stale_profiles_without_overwriting_the_previous_rout
     let selected = nodes::Picks::from([("PROXY".into(), "Jakarta".into())]);
     guest
         .0
-        .request(Select("PROXY".into(), "Jakarta".into(), false))
+        .request(Select("PROXY".into(), "Jakarta".into()))
         .unwrap();
     for invalid in [
         "rules: [",
@@ -631,7 +758,7 @@ fn reload_routes_new_tcp_flows_without_replacing_the_nic_and_disconnect_is_vm_lo
     };
     let mut existing = open(&first, 8001, &a);
     let mut unrelated = open(&other, 8001, &a);
-    let updated = yaml.replace("MATCH,PROXY", "MATCH,Jakarta");
+    let updated = yaml.replace("MATCH,PROXY", "DST-PORT,8002,Jakarta\n  - MATCH,PROXY");
     assert_eq!(
         first
             .0
@@ -963,6 +1090,84 @@ fn tcp_direct_rules_respect_both_switches_independently() {
     }
 }
 
+fn socks_request(listener: &TcpListener) -> TcpStream {
+    let mut peer = accept(listener);
+    let mut hello = [0; 3];
+    peer.read_exact(&mut hello).unwrap();
+    assert_eq!(hello, [5, 1, 0]);
+    peer.write_all(&[5, 0]).unwrap();
+    peer
+}
+
+#[test]
+fn a_handshake_started_under_an_old_rule_cannot_relay_after_rejection() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let yaml = GROUPS.replace(
+        "port: 1, password: TOP_SECRET",
+        &format!("port: {}", proxy.local_addr().unwrap().port()),
+    );
+    let guest = Guest::new(&yaml);
+    guest.connect(([192, 0, 2, 44], 443).into());
+    let mut peer = socks_request(&proxy);
+    peer.read_exact(&mut [0; 10]).unwrap();
+    let changed = yaml.replace("MATCH,PROXY", "DST-PORT,443,REJECT\n  - MATCH,PROXY");
+    assert_eq!(reload_privacy(&guest, &changed, Default::default()), 0);
+    peer.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    assert!(live_ids(&guest).is_empty());
+}
+
+#[test]
+fn a_rule_only_profile_sends_the_name_to_the_exit_for_tcp() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let profile = GROUPS.replace(
+        "port: 1, password: TOP_SECRET",
+        &format!("port: {}", proxy.local_addr().unwrap().port()),
+    );
+    let guest = Guest::new(&profile);
+    let ip = guest_ip(&guest);
+    guest.connect((ip, 443).into());
+    let mut peer = socks_request(&proxy);
+    let mut request = [0; 14];
+    peer.read_exact(&mut request).unwrap();
+    assert_eq!(&request, b"\x05\x01\x00\x03\x07vm.test\x01\xbb");
+}
+
+#[test]
+fn domain_rules_choose_the_dns_proxy_and_yaml_chooses_the_resolver() {
+    let default = TcpListener::bind("127.0.0.1:0").unwrap();
+    default.set_nonblocking(true).unwrap();
+    let domain = TcpListener::bind("127.0.0.1:0").unwrap();
+    let yaml = GROUPS
+        .replace(
+            "port: 1, password: TOP_SECRET",
+            &format!("port: {}", default.local_addr().unwrap().port()),
+        )
+        .replace(
+            "port: 2}",
+            &format!("port: {}}}", domain.local_addr().unwrap().port()),
+        )
+        .replace("proxies: [PROXY, REJECT]", "proxies: [Jakarta, DIRECT]")
+        .replace("MATCH,PROXY", "DOMAIN,vm.test,Video\n  - MATCH,PROXY");
+    for (dns, addr) in [
+        ("enable: false", [1, 1, 1, 1]),
+        (
+            "enable: true\n  nameserver-policy:\n    vm.test: 'https://9.9.9.9/dns-query#DIRECT'",
+            [9, 9, 9, 9],
+        ),
+    ] {
+        let guest = Guest::new(&format!("{yaml}\ndns:\n  {dns}"));
+        guest.udp((ROUTER, 53).into(), PRIVACY_QUERY);
+        let mut peer = socks_request(&domain);
+        let mut request = [0; 10];
+        peer.read_exact(&mut request).unwrap();
+        assert_eq!(request[4..8], addr);
+        assert_eq!(request[8..], 443u16.to_be_bytes());
+        peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert!(default.accept().is_err());
+    }
+}
+
 #[test]
 fn guarded_dns_uses_socks_even_when_policy_and_rules_request_direct() {
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1005,11 +1210,7 @@ fn guarded_dns_uses_socks_even_when_policy_and_rules_request_direct() {
     assert!(canary.accept().is_err());
     guest
         .0
-        .request(nodes::Request::Select(
-            "PROXY".into(),
-            "DIRECT".into(),
-            false,
-        ))
+        .request(nodes::Request::Select("PROXY".into(), "DIRECT".into()))
         .unwrap();
     guest.udp((ROUTER, 53).into(), PRIVACY_QUERY);
     let result = guest.receive();

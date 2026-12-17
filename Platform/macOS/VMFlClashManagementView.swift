@@ -104,7 +104,7 @@ struct VMFlClashProfilesView: View {
                     Text("Reload uses the cached profile. Update and Apply downloads a fresh copy.")
                         .font(.caption).foregroundColor(.secondary)
                 } else if !UTMFlClashSubscription.isManaged(active) {
-                    Text("Local YAML changes are applied automatically. Reloading affects new connections.")
+                    Text("Local YAML changes apply automatically. Rule changes disconnect only connections whose route changes.")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 Divider()

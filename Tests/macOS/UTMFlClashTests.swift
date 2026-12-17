@@ -126,12 +126,12 @@ final class UTMFlClashTests: XCTestCase {
         let second = try await UTMFlClashNetwork.start(for: [adapter(url)])
         let before = try await first?.groups()
         XCTAssertEqual(before?.first?.current, "雅加达")
-        let updated = try await first?.select(group: "Region", node: "DIRECT", reconnect: false)
+        let updated = try await first?.select(group: "Region", node: "DIRECT")
         XCTAssertEqual(updated?.first?.current, "DIRECT")
         let other = try await second?.groups()
         XCTAssertEqual(other?.first?.current, "Tokyo")
         do {
-            _ = try await first?.select(group: "Region", node: "invalid", reconnect: true)
+            _ = try await first?.select(group: "Region", node: "invalid")
             XCTFail("Invalid selection should fail")
         } catch let error as UTMFlClashError {
             XCTAssertEqual(error, .rejectedSelection)
@@ -664,6 +664,47 @@ extension UTMFlClashTests {
 
 @MainActor
 extension UTMFlClashTests {
+    func testLocalDirectUsesMacDNSWhileASubscriptionRequiresAnExplicitOverride() async throws {
+        let id = UUID()
+        let manager = UTMFlClashProfiles(vmID: id)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".yaml")
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id))
+        }
+        let yaml = Data("""
+        hosts:
+          localhost: 192.0.2.40
+        rules:
+          - DOMAIN,localhost,DIRECT
+          - MATCH,REJECT
+        """.utf8)
+        try yaml.write(to: url)
+        let source = UTMFlClashSubscription(name: "Test", address: URL(string: "https://example.invalid/test"),
+                                             intervalHours: 0, updated: Date())
+        try await manager.save(source, data: yaml)
+        let subscription = manager.file(source)
+        let local = try await UTMFlClashNetwork.start(for: [adapter(url)], vmID: UUID())
+        let remote = try await UTMFlClashNetwork.start(for: [adapter(subscription)], vmID: id)
+        let localNetwork = try XCTUnwrap(local)
+        let network = try XCTUnwrap(remote)
+        let direct: String = try await localNetwork.inspect("lookup", name: "localhost", kind: "A")
+        XCTAssertTrue(direct.contains("127.0.0.1"), direct)
+        let protected: String = try await network.inspect("lookup", name: "localhost", kind: "A")
+        XCTAssertTrue(protected.contains("192.0.2.40"), protected)
+        var edits = UTMFlClashOverrides()
+        edits.rules = ["DOMAIN,localhost,DIRECT"]
+        let count = try edits.trustedRuleCount(for: subscription)
+        XCTAssertEqual(count, 1)
+        try await network.reload(edits.applying(to: yaml), selections: [:], trustedRules: count)
+        let approved: String = try await network.inspect("lookup", name: "localhost", kind: "A")
+        XCTAssertTrue(approved.contains("127.0.0.1"), approved)
+        try await network.reload(yaml, selections: [:], trustedRules: 0)
+        let removed: String = try await network.inspect("lookup", name: "localhost", kind: "A")
+        XCTAssertTrue(removed.contains("192.0.2.40"), removed)
+        XCTAssertEqual(try Data(contentsOf: url), yaml)
+    }
+
     func testWhitelistPrecedesYAMLHostsAndCanBeRemovedLive() async throws {
         let a = UUID(), b = UUID()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".yaml")

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::DnsMode;
@@ -95,65 +95,28 @@ impl<'a> Builder<'a> {
         if let Some(client) = self.raw.get(&key) {
             return Ok(Arc::clone(client));
         }
-        let connector = Arc::new(Connector::new(
-            Arc::clone(&self.shared),
-            via,
-            self.bootstrap.clone(),
-        ));
-        let params = Params(up);
-        let client: ClientRef = match &up.scheme {
-            UpstreamScheme::Udp => Arc::new(PlainClient::new(
-                Transport::Udp,
-                up.host.clone(),
-                up.port,
-                connector,
-            )),
-            UpstreamScheme::Tcp => Arc::new(PlainClient::new(
-                Transport::Tcp,
-                up.host.clone(),
-                up.port,
-                connector,
-            )),
-            UpstreamScheme::Tls => Arc::new(
-                DotClient::new(up.host.clone(), up.port, connector, &params)
-                    .map_err(|err| unbuilt("tls", up, err))?,
-            ),
-            UpstreamScheme::Https | UpstreamScheme::Http => {
-                let secure = up.scheme == UpstreamScheme::Https;
-                let target = DohTarget {
-                    secure,
-                    host: up.host.clone(),
-                    port: up.port,
-                    path: up.path.clone(),
-                };
-                let scheme = target.scheme();
-                let failed = |err| unbuilt(scheme, up, err);
-                let h3_only = secure && params.is_true("h3");
-                let h3_target = || DohTarget {
-                    secure,
-                    host: target.host.clone(),
-                    port: target.port,
-                    path: target.path.clone(),
-                };
-                if h3_only {
-                    Arc::new(Doh3Client::new(target, connector, &params).map_err(failed)?)
-                } else if secure && self.prefer_h3 {
-                    let h3 = Arc::new(
-                        Doh3Client::new(h3_target(), Arc::clone(&connector), &params)
-                            .map_err(failed)?,
-                    );
-                    let h2 = Arc::new(DohClient::new(target, connector, &params).map_err(failed)?);
-                    Arc::new(PreferH3Client::new(h3, h2))
-                } else {
-                    Arc::new(DohClient::new(target, connector, &params).map_err(failed)?)
-                }
-            }
-            UpstreamScheme::System | UpstreamScheme::Dhcp(_) => Arc::clone(&self.system_client),
-            UpstreamScheme::Rcode(code) => Arc::new(RcodeClient::new(rcode_of(*code), &up.host)),
-            UpstreamScheme::Quic => Arc::new(
-                DoqClient::new(up.host.clone(), up.port, connector, &params)
-                    .map_err(|err| unbuilt("quic", up, err))?,
-            ),
+        let routes = if via == Via::Rules && self.bootstrap.is_some() {
+            self.shared.dialer.upgrade().and_then(|t| t.host_dns())
+        } else {
+            None
+        };
+        let factory = TransportFactory {
+            shared: self.shared.clone(),
+            bootstrap: self.bootstrap.clone(),
+            system_client: self.system_client.clone(),
+            prefer_h3: self.prefer_h3,
+            upstream: up.clone(),
+        };
+        let default = factory.create(via)?;
+        let client = if let Some(routes) = routes {
+            Arc::new(RoutedClient {
+                default,
+                routes,
+                factory,
+                pools: Mutex::new(HashMap::new()),
+            }) as ClientRef
+        } else {
+            default
         };
         self.raw.insert(key, Arc::clone(&client));
         self.all.push(Arc::clone(&client));
@@ -203,6 +166,132 @@ impl<'a> Builder<'a> {
         }
         items.extend(trie.take().map(PolicyItem::Trie));
         Ok(items)
+    }
+}
+
+struct TransportFactory {
+    shared: Arc<Shared>,
+    bootstrap: Option<Arc<Group>>,
+    system_client: ClientRef,
+    prefer_h3: bool,
+    upstream: Upstream,
+}
+
+impl TransportFactory {
+    fn create(&self, via: Via) -> Result<ClientRef, DnsError> {
+        let up = &self.upstream;
+        let connector = Arc::new(Connector::new(
+            self.shared.clone(),
+            via,
+            self.bootstrap.clone(),
+        ));
+        let prefer_h3 = self.prefer_h3;
+        let system_client = &self.system_client;
+        let params = Params(up);
+        let client: ClientRef = match &up.scheme {
+            UpstreamScheme::Udp => Arc::new(PlainClient::new(
+                Transport::Udp,
+                up.host.clone(),
+                up.port,
+                connector,
+            )),
+            UpstreamScheme::Tcp => Arc::new(PlainClient::new(
+                Transport::Tcp,
+                up.host.clone(),
+                up.port,
+                connector,
+            )),
+            UpstreamScheme::Tls => Arc::new(
+                DotClient::new(up.host.clone(), up.port, connector, &params)
+                    .map_err(|err| unbuilt("tls", up, err))?,
+            ),
+            UpstreamScheme::Https | UpstreamScheme::Http => {
+                let secure = up.scheme == UpstreamScheme::Https;
+                let target = DohTarget {
+                    secure,
+                    host: up.host.clone(),
+                    port: up.port,
+                    path: up.path.clone(),
+                };
+                let scheme = target.scheme();
+                let failed = |err| unbuilt(scheme, up, err);
+                let h3_only = secure && params.is_true("h3");
+                let h3_target = || DohTarget {
+                    secure,
+                    host: target.host.clone(),
+                    port: target.port,
+                    path: target.path.clone(),
+                };
+                if h3_only {
+                    Arc::new(Doh3Client::new(target, connector, &params).map_err(failed)?)
+                } else if secure && prefer_h3 {
+                    let h3 = Arc::new(
+                        Doh3Client::new(h3_target(), Arc::clone(&connector), &params)
+                            .map_err(failed)?,
+                    );
+                    let h2 = Arc::new(DohClient::new(target, connector, &params).map_err(failed)?);
+                    Arc::new(PreferH3Client::new(h3, h2))
+                } else {
+                    Arc::new(DohClient::new(target, connector, &params).map_err(failed)?)
+                }
+            }
+            UpstreamScheme::System | UpstreamScheme::Dhcp(_) => Arc::clone(system_client),
+            UpstreamScheme::Rcode(code) => Arc::new(RcodeClient::new(rcode_of(*code), &up.host)),
+            UpstreamScheme::Quic => Arc::new(
+                DoqClient::new(up.host.clone(), up.port, connector, &params)
+                    .map_err(|err| unbuilt("quic", up, err))?,
+            ),
+        };
+        Ok(client)
+    }
+}
+
+// DoH/DoT can reuse live connections. Key those pools by the domain rule's
+// outbound as well as the server, without opening unused proxy paths.
+struct RoutedClient {
+    default: ClientRef,
+    routes: Arc<dyn crate::HostDns>,
+    factory: TransportFactory,
+    pools: Mutex<HashMap<String, ClientRef>>,
+}
+
+#[async_trait::async_trait]
+impl crate::client::Client for RoutedClient {
+    async fn exchange(
+        &self,
+        req: &hickory_proto::op::Message,
+        cx: crate::dialer::Cx,
+    ) -> std::io::Result<hickory_proto::op::Message> {
+        let domain = crate::msg::msg_domain(req);
+        let Some(target) = self.routes.proxy_for(&domain) else {
+            return self.default.exchange(req, cx).await;
+        };
+        let client = {
+            let mut pools = concord_common::sync::lock(&self.pools);
+            if let Some(client) = pools.get(target) {
+                client.clone()
+            } else {
+                let client = self
+                    .factory
+                    .create(Via::Required(target.to_owned()))
+                    .map_err(std::io::Error::other)?;
+                pools.insert(target.to_owned(), client.clone());
+                client
+            }
+        };
+        client.exchange(req, cx).await
+    }
+
+    fn address(&self) -> String {
+        self.default.address()
+    }
+
+    fn reset(&self) {
+        self.default.reset();
+        let old = std::mem::take(&mut *concord_common::sync::lock(&self.pools));
+        for (_, client) in old {
+            client.reset();
+        }
     }
 }
 

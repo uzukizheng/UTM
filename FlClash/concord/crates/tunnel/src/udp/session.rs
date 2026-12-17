@@ -29,7 +29,10 @@ pub(super) fn aborted() -> io::Error {
 
 fn session_key(spec: &SessionSpec<'_>) -> SessionKey {
     let (state, conn, decision) = (spec.state, spec.conn, spec.decision);
-    let multi = decision.leaf.multi_destination_udp();
+    // One guest's UDP source port can serve destinations with different rules.
+    // Keep their cancellation and original routing metadata independent.
+    let multi =
+        !crate::runtime::guest_packet(&state.meta.inbound) && decision.leaf.multi_destination_udp();
     let exit = match spec.via {
         Via::Device => Exit::Device {
             v6: spec.target.addr.is_ipv6(),
@@ -101,6 +104,9 @@ pub(super) async fn session_for(
     };
     let wire = PendingWire::new(associated);
     let session = create(inner, keyed, wire).ok_or_else(aborted)?;
+    if !inner.admit_packet(runtime, &session.registration.tracked().record) {
+        return Err(aborted());
+    }
     start_receiving(inner, &session);
     #[cfg(test)]
     if let Some(hook) = lock(&inner.nat.before_plain_publish).take() {

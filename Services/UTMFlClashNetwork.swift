@@ -93,7 +93,8 @@ final class UTMFlClashNetwork: @unchecked Sendable {
             let revision = fileRevision(url)
             let edits = try vmID.map(UTMFlClashOverrides.read) ?? .init()
             return try UTMFlClashNetwork(profile: edits.applying(to: readProfile(url)), macAddress: macAddress,
-                                        selections: settings.flClashSelections, revision: revision, privacy: edits.privacy)
+                                        selections: settings.flClashSelections, revision: revision, privacy: edits.privacy,
+                                        trustedRules: edits.trustedRuleCount(for: url))
         }
     }
 
@@ -151,19 +152,19 @@ final class UTMFlClashNetwork: @unchecked Sendable {
 
     func groups() async throws -> [UTMFlClashGroup] {
         try await Self.background { [self] in
-            try Self.decode(utm_flclash_nodes(session, nil, nil, false, false), error: .unavailable)
+            try Self.decode(utm_flclash_nodes(session, nil, nil, false), error: .unavailable)
         }
     }
 
-    func select(group: String, node: String, reconnect: Bool) async throws -> [UTMFlClashGroup] {
+    func select(group: String, node: String) async throws -> [UTMFlClashGroup] {
         try await Self.background { [self] in
-            try Self.decode(utm_flclash_nodes(session, group, node, reconnect, false), error: .rejectedSelection)
+            try Self.decode(utm_flclash_nodes(session, group, node, false), error: .rejectedSelection)
         }
     }
 
     func delay(group: String, node: String) async throws -> Int {
         try await Self.background { [self] in
-            try Self.decode(utm_flclash_nodes(session, group, node, false, true), error: .rejectedSelection)
+            try Self.decode(utm_flclash_nodes(session, group, node, true), error: .rejectedSelection)
         }
     }
 
@@ -176,12 +177,12 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
     }
 
-    func reload(_ data: Data, selections: [String: String], privacy: UTMFlClashProtection = .init()) async throws {
+    func reload(_ data: Data, selections: [String: String], privacy: UTMFlClashProtection = .init(), trustedRules: Int = 0) async throws {
         try await Self.background { [self] in
             let picks = String(decoding: try JSONEncoder().encode(selections), as: UTF8.self)
             let policy = try privacy.encoded()
             let result = data.withUnsafeBytes { bytes in
-                utm_flclash_reload(session, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, picks, policy)
+                utm_flclash_reload(session, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, picks, policy, trustedRules)
             }
             switch result {
             case 0: return
@@ -215,7 +216,7 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         }
     }
 
-    private init(profile: Data, macAddress: String, selections: [String: String], revision: FileRevision?, privacy: UTMFlClashProtection) throws {
+    private init(profile: Data, macAddress: String, selections: [String: String], revision: FileRevision?, privacy: UTMFlClashProtection, trustedRules: Int) throws {
         initialRevision = revision
         let mac = macAddress.split(separator: ":").compactMap { UInt8($0, radix: 16) }
         guard mac.count == 6, VZMACAddress(string: macAddress) != nil else {
@@ -225,7 +226,7 @@ final class UTMFlClashNetwork: @unchecked Sendable {
         var session: OpaquePointer?
         let policy = try privacy.encoded()
         let descriptor = profile.withUnsafeBytes { bytes in
-            utm_flclash_start(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, mac, picks, policy, &session)
+            utm_flclash_start(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, mac, picks, policy, trustedRules, &session)
         }
         guard descriptor >= 0, let session = session else {
             if descriptor == -3 { throw UTMFlClashError.staleSelection }

@@ -27,10 +27,15 @@ const START_FAILED: i32 = -2;
 const STALE_SELECTION: i32 = -3;
 
 fn profile(bytes: &[u8]) -> Result<RawConfig, i32> {
+    read_profile(bytes).map(|(raw, _)| raw)
+}
+
+fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
     let plain = concord_config::crypt::decrypt_config(bytes, &[]).map_err(|_| INVALID_PROFILE)?;
     let text = std::str::from_utf8(&plain).map_err(|_| INVALID_PROFILE)?;
     let doc = concord_config::yaml::parse_document(text.trim_start_matches('\u{feff}'))
         .map_err(|_| INVALID_PROFILE)?;
+    let has_dns = doc.root.contains_key("dns");
     let ipv6 = doc
         .root
         .get("ipv6")
@@ -83,7 +88,7 @@ fn profile(bytes: &[u8]) -> Result<RawConfig, i32> {
         raw.extra.remove(key);
         raw.general.remove(key);
     }
-    Ok(raw)
+    Ok((raw, has_dns))
 }
 
 async fn install(engine: &Arc<Engine>, raw: RawConfig, selected: nodes::Picks) -> Result<(), i32> {
@@ -140,14 +145,7 @@ impl Link {
             sink: self.monitor.clone(),
         });
         let tunnel = engine.packet_tunnel();
-        if !policy.domains.is_empty() {
-            tunnel
-                .set_host_dns(Arc::new(host_dns::Resolver::new(policy.domains.clone())))
-                .map_err(|_| START_FAILED)?;
-        }
-        tunnel
-            .set_packet_policy(policy.packet.clone())
-            .map_err(|_| START_FAILED)?;
+        policy.stage(&tunnel);
         let level = monitor::Monitor::profile_level(&raw);
         let (ipv6, enabled) = tokio::sync::watch::channel(raw.general["ipv6"] == true);
         let stop = CancellationToken::new();
@@ -245,7 +243,7 @@ async fn serve(
                 worker.engine.shutdown().await;
                 break;
             }
-            swap = nodes::control(&worker.engine, &mut commands, &link, &worker.ipv6, &worker.policy) => swap,
+            swap = nodes::control(&worker.engine, &mut commands, &link, &worker.ipv6, &mut worker.policy) => swap,
             _ = worker.device.clone().advertise() => None,
             _ = monitor.sample(&worker.engine) => None,
         };
@@ -326,6 +324,7 @@ pub unsafe extern "C" fn utm_flclash_start(
     mac: *const u8,
     selected: *const std::ffi::c_char,
     privacy: *const std::ffi::c_char,
+    trusted_rules: usize,
     session: *mut *mut Session,
 ) -> i32 {
     if bytes.is_null() || size == 0 || mac.is_null() || session.is_null() {
@@ -346,7 +345,8 @@ pub unsafe extern "C" fn utm_flclash_start(
             let data = unsafe { std::ffi::CStr::from_ptr(selected) };
             serde_json::from_slice(data.to_bytes()).map_err(|_| INVALID_PROFILE)?
         };
-        let options = unsafe { protection::from_c_string(privacy) }?;
+        let mut options = unsafe { protection::from_c_string(privacy) }?;
+        options.trusted_rules = trusted_rules;
         start_protected(bytes, mac, picks, options)
     })
     .unwrap_or(Err(START_FAILED))

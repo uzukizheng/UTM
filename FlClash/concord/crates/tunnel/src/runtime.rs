@@ -251,13 +251,13 @@ pub(crate) struct InterceptorSlot(pub Arc<dyn ConnInterceptor>);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PacketPolicy {
     pub dns_proxy: Option<Arc<str>>,
+    pub dns_routes: Arc<std::collections::HashSet<String>>,
     pub https_resolvers: Arc<std::collections::HashSet<String>>,
     pub guard_webrtc: bool,
 }
 
 pub(crate) struct Inner {
-    pub packet_policy: std::sync::OnceLock<PacketPolicy>,
-    pub host_dns: std::sync::OnceLock<Arc<dyn concord_dns::HostDns>>,
+    pub next_policy: Mutex<(PacketPolicy, Option<Arc<dyn concord_dns::HostDns>>)>,
     pub table: Arc<ConnTable>,
     pub loopback: Arc<LoopbackGuard>,
     pub nat: UdpNat,
@@ -268,7 +268,59 @@ pub(crate) struct Inner {
     status_changed: Notify,
 }
 
+pub(crate) fn guest_packet(inbound: &concord_common::InboundInfo) -> bool {
+    inbound.kind == InboundKind::Tun && inbound.name.as_ref() == "UTM"
+}
+
+/// Reuse the normal uncounted route decision. Never dial, look up a process or
+/// send a new DNS request on behalf of an already established connection.
+fn same_packet_exit(runtime: &Runtime, record: &concord_common::ConnRecord) -> bool {
+    use std::task::{Context, Poll, Waker};
+    let Some(exit) = &record.packet_exit else {
+        return true;
+    };
+    let meta = &record.meta;
+    let dst = if !meta.host.is_empty() {
+        Address::Domain(meta.host.clone(), meta.dst_port)
+    } else if let Some(ip) = meta.dst_ip {
+        Address::Socket((ip, meta.dst_port).into())
+    } else {
+        return false;
+    };
+    let mut flow = FlowState::new(FlowMeta {
+        network: meta.network,
+        inbound: meta.inbound.clone(),
+        src: meta.src,
+        dst,
+        dscp: 0,
+    });
+    flow.sniff_host = (!meta.sniff_host.is_empty()).then(|| meta.sniff_host.clone());
+    flow.dns_mode = meta.dns_mode;
+    flow.dst_ip = meta.dst_ip;
+    flow.ip_resolved = true;
+    flow.process_looked_up = true;
+    let live = runtime.live();
+    // VM policy is committed synchronously. An asynchronous script or an
+    // indeterminate decision cannot authorize keeping the previous socket.
+    let mut check = pin!(route(&mut flow, runtime, &live, Touch::No));
+    matches!(check.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(next)) if next.exit_name() == *exit && next.leaf.info().kind.is_direct() == record.direct)
+}
+
 impl Inner {
+    /// A handshake can straddle a reload. Check after registration so a later
+    /// install will see the connection even if it races this check.
+    pub(crate) fn admit_packet(
+        &self,
+        started: &Arc<Runtime>,
+        record: &concord_common::ConnRecord,
+    ) -> bool {
+        record.packet_exit.is_none()
+            || self.runtime.load().as_ref().is_some_and(|current| {
+                Arc::ptr_eq(started, current) || same_packet_exit(current, record)
+            })
+    }
+
     /// The options of the config in force, for work that began in no config of its own; a
     /// flow reads its runtime's.
     pub fn live(&self) -> LiveOptions {
@@ -323,8 +375,7 @@ impl Tunnel {
     pub fn new(table: Arc<ConnTable>, loopback: Arc<LoopbackGuard>, tasks: Tasks) -> Self {
         Tunnel {
             inner: Arc::new(Inner {
-                packet_policy: std::sync::OnceLock::new(),
-                host_dns: std::sync::OnceLock::new(),
+                next_policy: Mutex::default(),
                 table,
                 loopback,
                 nat: UdpNat::default(),
@@ -342,15 +393,14 @@ impl Tunnel {
         &self.inner
     }
 
-    pub fn set_host_dns(
+    /// Snapshot this pair when building the next resolver. In-flight requests
+    /// keep their original runtime and a failed setup never changes live routes.
+    pub fn stage_packet_policy(
         &self,
-        host: Arc<dyn concord_dns::HostDns>,
-    ) -> Result<(), Arc<dyn concord_dns::HostDns>> {
-        self.inner.host_dns.set(host)
-    }
-
-    pub fn set_packet_policy(&self, policy: PacketPolicy) -> Result<(), PacketPolicy> {
-        self.inner.packet_policy.set(policy)
+        policy: PacketPolicy,
+        dns: Option<Arc<dyn concord_dns::HostDns>>,
+    ) {
+        *concord_common::sync::lock(&self.inner.next_policy) = (policy, dns);
     }
 
     pub fn set_interceptor(&self, interceptor: Arc<dyn ConnInterceptor>) {
@@ -368,7 +418,21 @@ impl Tunnel {
 
     /// Puts a config in force, and its options with it.
     pub fn install(&self, runtime: Arc<Runtime>) {
-        self.inner.runtime.store(Some(runtime));
+        if self.inner.runtime.swap(Some(runtime)).is_some() {
+            self.revalidate_packets();
+        }
+    }
+
+    /// Also called when rule providers update the current program in place.
+    pub fn revalidate_packets(&self) {
+        let Some(current) = self.runtime() else {
+            return;
+        };
+        for record in self.inner.table.snapshot() {
+            if !record.is_closed() && !same_packet_exit(&current, &record) {
+                record.close();
+            }
+        }
     }
 
     pub fn clear(&self) {

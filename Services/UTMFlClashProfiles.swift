@@ -255,7 +255,7 @@ final class UTMFlClashProfiles: ObservableObject {
         defer { try? FileManager.default.removeItem(at: temporary) }
         try Task.checkCancellation()
         if let vm = vm, vm.currentFlClashProfile == target {
-            try await vm.applyFlClashProfile(target, data: content, staged: temporary)
+            try await vm.applyFlClashProfile(target, data: content, staged: temporary, isSubscription: item.address != nil)
             lastApplied = Date()
         } else {
             try Subscription.publish(temporary, to: target)

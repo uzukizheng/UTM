@@ -78,6 +78,9 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
         return;
     };
     let tracked = registration.tracked();
+    if !inner.admit_packet(&runtime, &tracked.record) {
+        return;
+    }
     let tap = smart::tap(&runtime, &flow, &decision, &head);
     drop(runtime);
     let local: BoxStream = if head.is_empty() {
@@ -442,6 +445,9 @@ pub(crate) fn new_record(
         decision.leaf.info().kind.is_direct(),
         0,
     );
+    if crate::runtime::guest_packet(&flow.meta.inbound) {
+        record.packet_exit = Some(decision.exit_name());
+    }
     record.rule_index = decision.rule.as_ref().and_then(|rule| rule.index);
     record.timing = flow.timing.clone();
     record.dns_queries = flow.dns_queries.clone().into();

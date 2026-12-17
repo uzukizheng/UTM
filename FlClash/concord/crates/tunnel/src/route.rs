@@ -292,10 +292,9 @@ pub(crate) fn enforce_packet_policy(
                 || (policy.dns_proxy.is_some() && matches!(port, 53 | 853 | 784 | 8853))
                 || doh
         }
-        concord_common::InboundKind::Inner => policy
-            .dns_proxy
-            .as_deref()
-            .is_some_and(|name| flow.special_proxy.as_deref() == Some(name)),
+        concord_common::InboundKind::Inner => flow.special_proxy.as_deref().is_some_and(|name| {
+            policy.dns_proxy.as_deref() == Some(name) || policy.dns_routes.contains(name)
+        }),
         _ => false,
     };
     if protected {

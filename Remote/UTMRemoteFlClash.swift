@@ -62,7 +62,6 @@ struct UTMRemoteFlClash: View {
     @State private var search = ""
     @State private var pending = false
     @State private var failed = false
-    @State private var reconnect = false
     @State private var delays: [String: [String: Int]] = [:]
 
     var body: some View {
@@ -84,7 +83,7 @@ struct UTMRemoteFlClash: View {
                 Text("Check that this VM is running in FlClash mode and refresh.").font(.caption).foregroundColor(.orange)
             }
             if page == .nodes {
-                Toggle("Disconnect this group’s old connections when switching", isOn: $reconnect).font(.caption)
+                Text("Switching exit nodes closes all existing connections for this VM.").font(.caption)
             }
             TextField("Filter", text: $search).textFieldStyle(.roundedBorder)
             List {
@@ -110,13 +109,13 @@ struct UTMRemoteFlClash: View {
         ForEach(groups) { group in
             Section(header: Text(verbatim: group.name + " · " + group.kind)) {
                 if group.isAutomatic {
-                    Button("Automatic") { send(.select(group: group.name, node: "", reconnect: reconnect)) }
+                    Button("Automatic") { send(.select(group: group.name, node: "", reconnect: true)) }
                         .disabled(group.fixed == nil)
                 }
                 ForEach(group.nodes.filter { matches($0.name + " " + $0.kind) }) { node in
                     HStack {
                         Button {
-                            send(.select(group: group.name, node: node.name, reconnect: reconnect))
+                            send(.select(group: group.name, node: node.name, reconnect: true))
                         } label: {
                             HStack {
                                 Image(systemName: group.current == node.name ? "checkmark.circle.fill" : "circle")

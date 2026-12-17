@@ -22,6 +22,7 @@ use crate::tcp;
 /// The runtime a config's dialers dial in. While the config is being built it has none,
 /// and they dial in the one in force.
 struct Seat {
+    host_dns: Option<Arc<dyn concord_dns::HostDns>>,
     inner: Weak<Inner>,
     runtime: Mutex<Option<Weak<Runtime>>>,
 }
@@ -42,12 +43,14 @@ pub struct DnsUpstreams {
 
 impl DnsUpstreams {
     pub(crate) fn new(inner: &Arc<Inner>) -> DnsUpstreams {
+        let (policy, host_dns) = lock(&inner.next_policy).clone();
         let seat = Arc::new(Seat {
+            host_dns,
             inner: Arc::downgrade(inner),
             runtime: Mutex::new(None),
         });
         DnsUpstreams {
-            policy: inner.packet_policy.get().cloned().unwrap_or_default(),
+            policy,
             general: Arc::new(DnsUpstream {
                 seat: seat.clone(),
                 mesh_use: MeshUse::Allowed,
@@ -110,7 +113,7 @@ impl Seat {
 
 impl UpstreamTunnel for DnsUpstream {
     fn host_dns(&self) -> Option<Arc<dyn concord_dns::HostDns>> {
-        self.seat.inner.upgrade()?.host_dns.get().cloned()
+        self.seat.host_dns.clone()
     }
 
     fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
@@ -137,15 +140,18 @@ impl Dialing {
             .held
             .as_ref()
             .ok_or_else(|| io_error("the core is not running"))?;
-        let own = tcp::Own {
-            target,
-            proxy: held
-                .runtime
-                .upstreams
-                .policy
+        let policy = &held.runtime.upstreams.policy;
+        let proxy = if policy.dns_routes.contains(via) {
+            Some(via)
+        } else {
+            policy
                 .dns_proxy
                 .as_deref()
-                .or_else(|| (via != RESPECT_RULES).then_some(via)),
+                .or_else(|| (via != RESPECT_RULES).then_some(via))
+        };
+        let own = tcp::Own {
+            target,
+            proxy,
             mesh_use: self.mesh_use,
             live: held.live,
             lookup,

@@ -162,7 +162,7 @@ struct VMFlClashOverridesView: View {
         case .privacy:
             privacyPane
         case .dns:
-            snippet($edits.dns, sample: "dns:\n  enable: true\n  nameserver:\n    - 1.1.1.1\n  nameserver-policy:\n    example.org: 9.9.9.9\n")
+            snippet($edits.dns, sample: "dns:\n  enable: true\n  nameserver:\n    - https://1.1.1.1/dns-query\n  nameserver-policy:\n    example.org: https://9.9.9.9/dns-query\n")
         case .options:
             snippet($edits.settings, sample: "sniffer:\n  enable: true\nunified-delay: true\ntcp-concurrent: true\nlog-level: info\n")
         case .script:
@@ -191,16 +191,16 @@ struct VMFlClashOverridesView: View {
                     }
                     Text("\(edits.privacy.hostDomainEntries.count) entries").foregroundColor(.secondary)
                 }
-                Text("Whitelisted names use the Mac’s default DNS first. Failures never fall back to proxy or YAML resolvers.")
+                Text("Optional exceptions use Mac DNS even for subscriptions. If Mac DNS fails, the query fails.")
                     .foregroundColor(.secondary)
                 Divider()
                 Toggle("DNS leak protection", isOn: $edits.privacy.dns)
                     .toggleStyle(.switch).font(.headline)
-                Text("Other DNS queries require a proxy. With DNS disabled or unspecified in YAML, use Cloudflare DoH through the proxy.")
+                Text("Local DOMAIN and DOMAIN-SUFFIX rules with DIRECT use Mac DNS. Proxy rules send DNS through their group. Subscription rules cannot enable Mac DNS.")
                     .font(.caption).foregroundColor(.secondary)
                 if edits.privacy.dns {
                     HStack {
-                        Picker("DNS proxy", selection: $edits.privacy.proxy) {
+                        Picker("Default DNS proxy", selection: $edits.privacy.proxy) {
                             Text("Automatic").tag("")
                             if !edits.privacy.proxy.isEmpty && !targets.contains(edits.privacy.proxy) {
                                 Text(verbatim: edits.privacy.proxy).tag(edits.privacy.proxy)
@@ -214,7 +214,7 @@ struct VMFlClashOverridesView: View {
                     if preview?.dnsTarget == "REJECT" {
                         Text("No proxy found. Other upstream queries will be refused.").foregroundColor(.orange)
                     } else {
-                        Text("Use an IP address or static hosts mapping for the proxy server. Selecting DIRECT blocks upstream DNS.")
+                        Text("Use a proxy IP or static hosts entry. Without an upstream, queries use Cloudflare DoH via proxy. No direct fallback.")
                             .foregroundColor(.secondary)
                     }
                 }
@@ -224,7 +224,7 @@ struct VMFlClashOverridesView: View {
                 Text("Block all direct UDP, including QUIC, and direct TCP on common STUN and TURN ports. Calls may fail if the proxy lacks UDP.")
                     .foregroundColor(.secondary)
                 Divider()
-                Text("Applies after rules and scripts. Changing protection or the DNS proxy reconnects this VM. Browser IP candidates and encrypted traffic on arbitrary HTTPS endpoints require browser controls.")
+                Text("Changing protection switches reconnects this VM. Manage browser IP candidates and custom HTTPS resolvers in the browser.")
                     .foregroundColor(.secondary)
             }
             .font(.caption)

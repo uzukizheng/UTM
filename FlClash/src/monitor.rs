@@ -18,11 +18,15 @@ struct History {
     samples: VecDeque<Value>,
 }
 
-pub struct Monitor(Mutex<History>, AtomicU8);
+pub struct Monitor(Mutex<History>, AtomicU8, tokio::sync::Notify);
 
 impl Default for Monitor {
     fn default() -> Self {
-        Self(Mutex::default(), AtomicU8::new(LogLevel::Info as u8))
+        Self(
+            Mutex::default(),
+            AtomicU8::new(LogLevel::Info as u8),
+            Default::default(),
+        )
     }
 }
 
@@ -64,6 +68,12 @@ impl EventSink for Monitor {
 
     fn publish(&self, event: CoreEvent) {
         let (kind, label, detail, time) = match event {
+            CoreEvent::RouteChanged(_) => {
+                // Concord publishes under its route lock. Read the new state in
+                // the VM control loop only after this callback has returned.
+                self.2.notify_one();
+                return;
+            }
             CoreEvent::Request(r) if r.meta.inbound.kind == InboundKind::Tun => {
                 let meta = &r.meta;
                 let host = if !meta.host.is_empty() {
@@ -155,6 +165,10 @@ impl EventSink for Monitor {
 }
 
 impl Monitor {
+    pub async fn route_changed(&self) {
+        self.2.notified().await
+    }
+
     pub fn profile_level(raw: &concord_config::RawConfig) -> LogLevel {
         raw.general
             .get("log-level")

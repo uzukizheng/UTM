@@ -119,6 +119,7 @@ pub unsafe extern "C" fn utm_flclash_reload(
     size: usize,
     selected: *const c_char,
     privacy: *const c_char,
+    trusted_rules: usize,
 ) -> i32 {
     if session.is_null() || bytes.is_null() || size == 0 || selected.is_null() {
         return INVALID_PROFILE;
@@ -135,9 +136,10 @@ pub unsafe extern "C" fn utm_flclash_reload(
         let Ok(picks) = serde_json::from_slice(json.to_bytes()) else {
             return INVALID_PROFILE;
         };
-        let Ok(protection) = (unsafe { crate::protection::from_c_string(privacy) }) else {
+        let Ok(mut protection) = (unsafe { crate::protection::from_c_string(privacy) }) else {
             return INVALID_PROFILE;
         };
+        protection.trusted_rules = trusted_rules;
         session
             .request(Request::Reload(data.to_vec(), picks, protection))
             .and_then(|v| v.as_i64())

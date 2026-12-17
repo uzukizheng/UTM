@@ -46,7 +46,8 @@ extension UTMFlClashMachine {
     }
 
     func applyFlClashProfile(_ url: URL, data: Data, reset: Bool = false, staged: URL? = nil,
-                             overrides: UTMFlClashOverrides? = nil, restoredPicks: [String: String]? = nil) async throws {
+                             overrides: UTMFlClashOverrides? = nil, restoredPicks: [String: String]? = nil,
+                             isSubscription: Bool? = nil) async throws {
         guard !isChangingFlClash else { throw UTMFlClashError.busy }
         isChangingFlClash = true
         defer { isChangingFlClash = false }
@@ -60,22 +61,22 @@ extension UTMFlClashMachine {
         let local = subscriptionID == nil ? try UTMRegistryEntry.File(url: url, isReadOnly: true) : nil
         try Task.checkCancellation()
         let vmID = config.information.uuid
-        let (candidate, policy) = try await UTMFlClashNetwork.background {
+        let (candidate, policy, trusted) = try await UTMFlClashNetwork.background {
             let edits = try overrides ?? UTMFlClashOverrides.read(vmID)
-            return (try edits.applying(to: data), edits.privacy)
+            return (try edits.applying(to: data), edits.privacy, try edits.trustedRuleCount(for: url, isSubscription: isSubscription))
         }
         try Task.checkCancellation()
-        try await network.reload(candidate, selections: picks, privacy: policy)
+        try await network.reload(candidate, selections: picks, privacy: policy, trustedRules: trusted)
         if let staged = staged {
             do {
                 try UTMFlClashSubscription.publish(staged, to: overrides == nil ? url : UTMFlClashOverrides.file(vmID))
             } catch {
-                let (previous, oldPolicy) = try await UTMFlClashNetwork.background {
+                let (previous, oldPolicy, oldTrust) = try await UTMFlClashNetwork.background {
                     guard let previous = old.flClashProfileURL else { throw UTMFlClashError.unavailable }
                     let edits = try UTMFlClashOverrides.read(vmID)
-                    return (try edits.applying(to: UTMFlClashNetwork.readProfile(previous)), edits.privacy)
+                    return (try edits.applying(to: UTMFlClashNetwork.readProfile(previous)), edits.privacy, try edits.trustedRuleCount(for: previous))
                 }
-                try await network.reload(previous, selections: old.flClashSelections, privacy: oldPolicy)
+                try await network.reload(previous, selections: old.flClashSelections, privacy: oldPolicy, trustedRules: oldTrust)
                 throw UTMFlClashError.storage
             }
         }
@@ -96,12 +97,12 @@ extension UTMFlClashMachine {
         try await activeFlClashNetwork().delay(group: group, node: node)
     }
 
-    func selectFlClashNode(group: String, node: String, reconnect: Bool) async throws -> [UTMFlClashGroup] {
+    func selectFlClashNode(group: String, node: String) async throws -> [UTMFlClashGroup] {
         guard !isChangingFlClash else { throw UTMFlClashError.busy }
         isChangingFlClash = true
         defer { isChangingFlClash = false }
         let network = try await activeFlClashNetwork()
-        let groups = try await network.select(group: group, node: node, reconnect: reconnect)
+        let groups = try await network.select(group: group, node: node)
         // A stopped session must never overwrite a new VM session's selection.
         guard try await activeFlClashNetwork() === network,
               flClashSettings != nil,
@@ -163,13 +164,13 @@ extension UTMFlClashMachine {
         switch action {
         case .groups:
             return .init(groups: try await flClashGroups())
-        case let .select(group, node, reconnect):
+        case let .select(group, node, _):
             guard !group.contains("\0"), !node.contains("\0"),
                   let visible = try await flClashGroups().first(where: { $0.name == group }),
                   visible.canSelect, (node.isEmpty && visible.isAutomatic) || visible.nodes.contains(where: { $0.name == node }) else {
                 throw UTMFlClashError.rejectedSelection
             }
-            return .init(groups: try await selectFlClashNode(group: group, node: node, reconnect: reconnect))
+            return .init(groups: try await selectFlClashNode(group: group, node: node))
         case let .delay(group, node):
             guard !group.contains("\0"), !node.contains("\0") else { throw UTMFlClashError.rejectedSelection }
             return .init(delay: try await flClashDelay(group: group, node: node))

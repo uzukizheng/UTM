@@ -18,6 +18,7 @@ pub struct Protection {
     pub dns: bool,
     pub webrtc: bool,
     pub proxy: String,
+    pub trusted_rules: usize,
     pub domains: Domains,
 }
 
@@ -27,12 +28,30 @@ pub struct Policy {
     pub domains: Domains,
 }
 
+impl Policy {
+    pub fn stage(&self, tunnel: &concord_tunnel::Tunnel) {
+        let resolver = (!self.domains.is_empty()).then(|| {
+            Arc::new(crate::host_dns::Resolver::new(self.domains.clone()))
+                as Arc<dyn concord_tunnel::HostDns>
+        });
+        tunnel.stage_packet_policy(self.packet.clone(), resolver);
+    }
+
+    pub fn requires_restart(&self, previous: &Self) -> bool {
+        self.packet.guard_webrtc != previous.packet.guard_webrtc
+            || self.packet.dns_proxy.is_some() != previous.packet.dns_proxy.is_some()
+            || self.packet.https_resolvers != previous.packet.https_resolvers
+            || !self.domains.same_exceptions(&previous.domains)
+    }
+}
+
 impl Default for Protection {
     fn default() -> Self {
         Self {
             dns: true,
             webrtc: true,
             proxy: String::new(),
+            trusted_rules: 0,
             domains: Domains::default(),
         }
     }
@@ -48,20 +67,31 @@ pub unsafe fn from_c_string(pointer: *const std::ffi::c_char) -> Result<Protecti
 
 impl Protection {
     pub fn prepare(&self, bytes: &[u8]) -> Result<(RawConfig, Policy), i32> {
-        let mut raw = crate::profile(bytes)?;
-        let policy = self.policy(&raw)?;
+        let (mut raw, has_dns) = crate::read_profile(bytes)?;
+        let mut policy = self.policy(&raw)?;
+        let mut domains = self.domains.clone();
+        if self.dns {
+            policy.dns_routes = Arc::new(domains.compile(&raw, self.trusted_rules));
+            // A proxy that accepts hostnames can resolve its own TCP targets.
+            // Preserve an explicit DNS section, including real-IP mode.
+            if !has_dns && policy.dns_proxy.as_deref() != Some("REJECT") {
+                raw.dns.insert("enhanced-mode".into(), "fake-ip".into());
+            }
+        }
         enforce(&mut raw, &policy)?;
         Ok((
             raw,
             Policy {
                 packet: policy,
-                domains: self.domains.clone(),
+                domains,
             },
         ))
     }
     pub fn parse(bytes: &[u8]) -> Result<Self, i32> {
         let settings: Value = serde_json::from_slice(bytes).map_err(|_| INVALID_PROFILE)?;
         Ok(Self {
+            // Source trust comes only from the host call, never a document.
+            trusted_rules: 0,
             domains: match settings.get("hostDomains") {
                 Some(value) => Domains::parse(value.as_str().ok_or(INVALID_PROFILE)?)?,
                 None => Domains::default(),
@@ -98,8 +128,6 @@ impl Protection {
                     return Err(INVALID_PROFILE);
                 }
                 self.proxy.as_str()
-            } else if declared("PROXY") {
-                "PROXY"
             } else {
                 raw.rules
                     .iter()
@@ -111,6 +139,7 @@ impl Protection {
                         fields.next().filter(|name| declared(name))
                     })
                     .next()
+                    .or_else(|| declared("PROXY").then_some("PROXY"))
                     .or_else(|| {
                         raw.proxy_groups
                             .iter()
@@ -131,6 +160,7 @@ impl Protection {
                 HashSet::new()
             }),
             dns_proxy: proxy,
+            dns_routes: Default::default(),
             guard_webrtc: self.webrtc,
         })
     }

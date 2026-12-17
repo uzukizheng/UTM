@@ -3314,8 +3314,7 @@ VMWizardOSMacView */
 "No matching nodes" = "没有匹配的节点";
 "Reset Selections" = "恢复默认选择";
 "Test latency through this node" = "测试此节点的延迟";
-"Disconnect this group’s old connections when switching" = "切换时断开该组的旧连接";
-"By default, only new connections use the new node." = "默认仅新连接使用新节点。";
+"Switching exit nodes closes all existing connections for this VM." = "切换出口节点会立即断开此虚拟机的所有现有连接。";
 "No visible proxy groups in this profile." = "配置中没有可见的代理组。";
 "Add a select group to the YAML and reference it in your rules." = "请在 YAML 中添加 select 代理组，并在分流规则中引用它。";
 "A saved node is missing. Choose a replacement or reset your selections." = "已保存的节点已失效，请重新选择或恢复默认选择。";
@@ -3344,7 +3343,7 @@ VMWizardOSMacView */
 "Reset selections and reload…" = "清除节点选择并重新加载…";
 "Reset selections and reload?" = "清除节点选择并重新加载？";
 "This VM will use the default nodes in the active profile." = "此虚拟机将使用当前配置中的默认节点。";
-"Local YAML changes are applied automatically. Reloading affects new connections." = "本地 YAML 修改后自动生效，新连接使用更新后的配置。";
+"Local YAML changes apply automatically. Rule changes disconnect only connections whose route changes." = "本地 YAML 修改后自动生效。规则更新只断开实际出口发生变化的连接。";
 "Add Subscription…" = "添加订阅…";
 "No subscriptions for this VM" = "这台虚拟机还没有订阅";
 "Import a Clash YAML or node subscription URL." = "可以导入 Clash YAML 或节点订阅链接。";
@@ -3478,19 +3477,19 @@ VMWizardOSMacView */
 /* Per-VM network privacy */
 "Leak Protection" = "防泄漏";
 "DNS leak protection" = "DNS 防泄漏";
-"Other DNS queries require a proxy. With DNS disabled or unspecified in YAML, use Cloudflare DoH through the proxy." = "其余 DNS 上游查询必须经过代理，禁止直连回退。YAML 未配置或关闭 DNS 时，默认通过代理使用 Cloudflare DoH。";
-"DNS proxy" = "DNS 出口";
+"Local DOMAIN and DOMAIN-SUFFIX rules with DIRECT use Mac DNS. Proxy rules send DNS through their group. Subscription rules cannot enable Mac DNS." = "本地 DOMAIN 和 DOMAIN-SUFFIX 直连规则自动使用 Mac 默认 DNS。代理域名的 DNS 跟随对应出口。订阅规则不能自行启用 Mac DNS。";
+"Default DNS proxy" = "默认 DNS 出口";
 "No proxy found. Other upstream queries will be refused." = "未找到代理节点，白名单外的上游查询将被拒绝。";
-"Use an IP address or static hosts mapping for the proxy server. Selecting DIRECT blocks upstream DNS." = "节点服务器请使用 IP 或静态 hosts 映射。若所选组解析为 DIRECT，将拒绝上游 DNS 查询。";
+"Use a proxy IP or static hosts entry. Without an upstream, queries use Cloudflare DoH via proxy. No direct fallback." = "节点请使用 IP 或静态 hosts 映射。未指定上游时，通过代理使用 Cloudflare DoH。代理不可用时不回退直连。";
 "WebRTC leak protection" = "WebRTC 防泄漏";
 "Block all direct UDP, including QUIC, and direct TCP on common STUN and TURN ports. Calls may fail if the proxy lacks UDP." = "阻止所有 UDP 直连（包括 QUIC）以及常用 STUN 和 TURN 端口的 TCP 直连。节点不支持 UDP 时，部分通话可能失败。";
-"Applies after rules and scripts. Changing protection or the DNS proxy reconnects this VM. Browser IP candidates and encrypted traffic on arbitrary HTTPS endpoints require browser controls." = "保护优先于规则和脚本。更改开关或 DNS 出口会重连此虚拟机的网络。浏览器上报的本地 IP 和任意 HTTPS 网站内的加密流量仍需在浏览器中控制。";
+"Changing protection switches reconnects this VM. Manage browser IP candidates and custom HTTPS resolvers in the browser." = "更改保护开关会重连此虚拟机。请在浏览器中管理本地 IP 候选地址和自定义 HTTPS 解析器。";
 
 /* Per-VM intranet DNS */
 "Intranet DNS Whitelist…" = "内网 DNS 白名单…";
 "Intranet DNS Whitelist" = "内网 DNS 白名单";
 "%lld entries" = "%lld 项";
-"Whitelisted names use the Mac’s default DNS first. Failures never fall back to proxy or YAML resolvers." = "白名单优先使用 Mac 默认网络解析。失败直接返回错误，不再尝试代理或 YAML 里的 DNS。";
+"Optional exceptions use Mac DNS even for subscriptions. If Mac DNS fails, the query fails." = "白名单域名使用 Mac 默认 DNS，也适用于订阅。解析失败时不回退。";
 "One domain per line. example.com includes subdomains. Use =app.example.com for one exact name." = "每行一个域名。example.com 包含域名本身和所有子域名。仅匹配一个主机名时写 =app.example.com。";
 "From DIRECT rules" = "从 DIRECT 域名规则添加";
 "Add All" = "全部添加";

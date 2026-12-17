@@ -18,7 +18,7 @@ pub enum Request {
     Reload(Vec<u8>, Picks, crate::protection::Protection),
     Connections,
     Disconnect(u64),
-    Select(String, String, bool),
+    Select(String, String),
     Delay(String, String),
 }
 
@@ -96,33 +96,114 @@ pub fn snapshot(engine: &Engine) -> Value {
     Value::Array(groups)
 }
 
+// Selectors can also move during a subscription refresh or a health check.
+// Compare the actual picks, excluding per-flow load balancers and the built-in
+// GLOBAL group (the VM always runs in rule mode).
+fn exits(engine: &Engine) -> Picks {
+    use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network};
+    let Some(runtime) = engine.packet_tunnel().runtime() else {
+        return Picks::new();
+    };
+    let flow = FlowMeta {
+        network: Network::Tcp,
+        inbound: InboundInfo::new(InboundKind::Tun),
+        src: (crate::ethernet::CLIENT, 0).into(),
+        dst: Address::new("", 0),
+        dscp: 0,
+    };
+    let out = &runtime.outbounds;
+    out.groups()
+        .iter()
+        .filter(|g| g.is_selectable() && g.name().as_ref() != "GLOBAL")
+        .map(|g| {
+            let pick = g.now(&flow);
+            let exit = out
+                .exit_identity(&out.preview(&pick, &flow, None))
+                .unwrap_or(pick);
+            (g.name().to_string(), exit)
+        })
+        .collect()
+}
+
+fn switched(engine: &Engine) {
+    // This engine belongs to just one VM. Include DIRECT, other groups,
+    // pooled transports and pending handshakes in the same cutover.
+    engine.close_all_connections();
+    engine.reset_resolver_connections();
+    engine.clear_dns_cache();
+    if let Some(runtime) = engine.packet_tunnel().runtime() {
+        runtime.outbounds.reset_sessions();
+    }
+}
+
+enum RouteUpdate {
+    Installed,
+    Selected,
+    ProviderOrHealth,
+}
+
+fn refresh_routes(engine: &Engine, last: &mut Picks, update: RouteUpdate) {
+    let current = exits(engine);
+    if matches!(update, RouteUpdate::Selected)
+        || current
+            .iter()
+            .any(|(name, exit)| last.get(name).is_some_and(|old| old != exit))
+    {
+        switched(engine);
+    } else if matches!(update, RouteUpdate::ProviderOrHealth) {
+        // A provider can update the rules in place without installing a runtime.
+        engine.packet_tunnel().revalidate_packets();
+    }
+    *last = current;
+}
+
 pub(super) async fn control(
     engine: &std::sync::Arc<Engine>,
     receiver: &mut channel::UnboundedReceiver<Message>,
     link: &crate::Link,
     ipv6: &tokio::sync::watch::Sender<bool>,
-    policy: &crate::protection::Policy,
+    policy: &mut crate::protection::Policy,
 ) -> Option<(crate::Worker, mpsc::SyncSender<Option<Value>>)> {
     let monitor = &link.monitor;
-    while let Some((request, reply)) = receiver.recv().await {
+    let mut stamp = engine.watch_route(true).stamp;
+    let mut last = exits(engine);
+    loop {
+        let (request, reply) = tokio::select! {
+            biased;
+            _ = monitor.route_changed() => {
+                let current = engine.route_view().stamp;
+                if current != stamp {
+                    stamp = current;
+                    refresh_routes(engine, &mut last, RouteUpdate::ProviderOrHealth);
+                }
+                continue;
+            }
+            message = receiver.recv() => message?,
+        };
         let answer = match request {
             Request::List => Some(snapshot(engine)),
             Request::Connections => Some(crate::management::connections(engine)),
             Request::Disconnect(seq) => Some(crate::management::disconnect(engine, seq).into()),
             Request::Reload(bytes, picks, protection) => {
                 let result = match protection.prepare(&bytes) {
-                    Ok((raw, next)) if &next != policy => {
+                    Ok((raw, next)) if next.requires_restart(policy) => {
                         match link.prepare(raw, picks, next).await {
                             Ok(worker) => return Some((worker, reply)),
                             Err(code) => Err(code),
                         }
                     }
-                    Ok((raw, _)) => {
+                    Ok((raw, next)) => {
+                        next.stage(&engine.packet_tunnel());
                         let enabled = raw.general["ipv6"] == true;
                         let level = crate::monitor::Monitor::profile_level(&raw);
                         let result = crate::install(engine, raw, picks).await;
                         if result.is_ok() {
+                            stamp = engine.route_view().stamp;
+                            refresh_routes(engine, &mut last, RouteUpdate::Installed);
+                            *policy = next;
                             monitor.update_level(level);
+                        } else {
+                            policy.stage(&engine.packet_tunnel());
                         }
                         if result.is_ok() && *ipv6.borrow() != enabled {
                             ipv6.send_replace(enabled);
@@ -133,30 +214,13 @@ pub(super) async fn control(
                 };
                 Some(result.err().unwrap_or(0).into())
             }
-            Request::Select(group, node, reconnect) => {
-                // Capture only pre-switch flows using this group. A connection established
-                // while a fallback probe runs may already be on the new node.
-                let old = if reconnect {
-                    engine
-                        .connections()
-                        .iter()
-                        .filter(|c| c.chains.iter().any(|n| n.as_ref() == group))
-                        .map(|c| c.seq)
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                engine.select(&group, &node).await.ok().map(|result| {
-                    if result.changed {
-                        if !old.is_empty() {
-                            engine.close_connections_by_seq(&old);
-                        }
-                        engine.reset_resolver_connections();
-                        engine.clear_dns_cache();
-                    }
-                    snapshot(engine)
-                })
-            }
+            Request::Select(group, node) => engine.select(&group, &node).await.ok().map(|result| {
+                if result.changed {
+                    stamp = engine.route_view().stamp;
+                    refresh_routes(engine, &mut last, RouteUpdate::Selected);
+                }
+                snapshot(engine)
+            }),
             Request::Delay(group, node) => {
                 let engine = engine.clone();
                 tokio::spawn(async move {
@@ -182,7 +246,6 @@ pub(super) async fn control(
         };
         let _ = reply.send(answer);
     }
-    None
 }
 
 async fn measure(engine: &Engine, group: &str, node: &str) -> Option<i32> {
@@ -252,7 +315,6 @@ pub unsafe extern "C" fn utm_flclash_nodes(
     session: *const Session,
     group: *const c_char,
     node: *const c_char,
-    reconnect: bool,
     delay: bool,
 ) -> *mut c_char {
     if session.is_null() {
@@ -271,7 +333,7 @@ pub unsafe extern "C" fn utm_flclash_nodes(
             if delay {
                 Request::Delay(group, node)
             } else {
-                Request::Select(group, node, reconnect)
+                Request::Select(group, node)
             }
         } else {
             return None;

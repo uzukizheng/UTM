@@ -54,9 +54,234 @@
          let (staged, replaces) = match source {
 +            Source::InMemory(raw) => (Ok((*raw, None)), true),
              Source::Working => (working(&home, &path), false),
+--- a/crates/common/src/conn.rs
++++ b/crates/common/src/conn.rs
+@@ -55,2 +55,4 @@
+     pub direct: bool,
++    /// The packet host compares this original exit against the next routing program.
++    pub packet_exit: Option<String>,
+     pub timing: ConnTiming,
+@@ -200,2 +202,3 @@
+             direct,
++            packet_exit: None,
+             timing: ConnTiming::default(),
 --- a/crates/dns/src/build.rs
 +++ b/crates/dns/src/build.rs
-@@ -377,13 +377,21 @@
+@@ -1,5 +1,5 @@
+ use std::collections::HashMap;
+ use std::net::SocketAddr;
+-use std::sync::Arc;
+ use std::sync::atomic::AtomicBool;
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+@@ -96,9 +96,96 @@
+             return Ok(Arc::clone(client));
+         }
++        let routes = if via == Via::Rules && self.bootstrap.is_some() {
++            self.shared.dialer.upgrade().and_then(|t| t.host_dns())
++        } else {
++            None
++        };
++        let factory = TransportFactory {
++            shared: self.shared.clone(),
++            bootstrap: self.bootstrap.clone(),
++            system_client: self.system_client.clone(),
++            prefer_h3: self.prefer_h3,
++            upstream: up.clone(),
++        };
++        let default = factory.create(via)?;
++        let client = if let Some(routes) = routes {
++            Arc::new(RoutedClient {
++                default,
++                routes,
++                factory,
++                pools: Mutex::new(HashMap::new()),
++            }) as ClientRef
++        } else {
++            default
++        };
++        self.raw.insert(key, Arc::clone(&client));
++        self.all.push(Arc::clone(&client));
++        Ok(client)
++    }
++
++    fn client(&mut self, up: &Upstream, respect_rules: bool) -> Result<ClientRef, DnsError> {
++        let via = Via::from_fragment(up.proxy.as_deref(), respect_rules);
++        let raw = self.raw_client(up, via)?;
++        let params = Params(up);
++        Ok(EcsClient::wrap(DisableTypes::wrap(raw, &params), &params))
++    }
++
++    fn clients(
++        &mut self,
++        list: &[Upstream],
++        respect_rules: bool,
++    ) -> Result<Vec<ClientRef>, DnsError> {
++        list.iter()
++            .map(|up| self.client(up, respect_rules))
++            .collect()
++    }
++
++    fn policy(
++        &mut self,
++        entries: &[PolicyEntry],
++        respect_rules: bool,
++        what: &str,
++    ) -> Result<Vec<PolicyItem>, DnsError> {
++        let mut items = Vec::new();
++        let mut trie: Option<DomainTrie<Vec<ClientRef>>> = None;
++        for (index, entry) in entries.iter().enumerate() {
++            let clients = self.clients(&entry.servers, respect_rules)?;
++            let matcher = match &entry.key {
++                PolicyKey::Domain(pattern) => {
++                    trie.get_or_insert_with(DomainTrie::new)
++                        .insert(pattern, clients)
++                        .map_err(|err| DnsError::config(format!("{what}[{index}]: {err}")))?;
++                    continue;
++                }
++                PolicyKey::GeoSite(name) => self.rules.geosite(name),
++                PolicyKey::RuleSet(name) => self.rules.domain_rule_set(name),
++            }
++            .map_err(|err| DnsError::rule(format!("{what}[{index}]: {err}"), err))?;
++            items.extend(trie.take().map(PolicyItem::Trie));
++            items.push(PolicyItem::Matcher(matcher, clients));
++        }
++        items.extend(trie.take().map(PolicyItem::Trie));
++        Ok(items)
++    }
++}
++
++struct TransportFactory {
++    shared: Arc<Shared>,
++    bootstrap: Option<Arc<Group>>,
++    system_client: ClientRef,
++    prefer_h3: bool,
++    upstream: Upstream,
++}
++
++impl TransportFactory {
++    fn create(&self, via: Via) -> Result<ClientRef, DnsError> {
++        let up = &self.upstream;
+         let connector = Arc::new(Connector::new(
+-            Arc::clone(&self.shared),
++            self.shared.clone(),
+             via,
+             self.bootstrap.clone(),
+         ));
++        let prefer_h3 = self.prefer_h3;
++        let system_client = &self.system_client;
+         let params = Params(up);
+         let client: ClientRef = match &up.scheme {
+@@ -138,5 +225,5 @@
+                 if h3_only {
+                     Arc::new(Doh3Client::new(target, connector, &params).map_err(failed)?)
+-                } else if secure && self.prefer_h3 {
++                } else if secure && prefer_h3 {
+                     let h3 = Arc::new(
+                         Doh3Client::new(h3_target(), Arc::clone(&connector), &params)
+@@ -149,5 +236,5 @@
+                 }
+             }
+-            UpstreamScheme::System | UpstreamScheme::Dhcp(_) => Arc::clone(&self.system_client),
++            UpstreamScheme::System | UpstreamScheme::Dhcp(_) => Arc::clone(system_client),
+             UpstreamScheme::Rcode(code) => Arc::new(RcodeClient::new(rcode_of(*code), &up.host)),
+             UpstreamScheme::Quic => Arc::new(
+@@ -156,52 +243,54 @@
+             ),
+         };
+-        self.raw.insert(key, Arc::clone(&client));
+-        self.all.push(Arc::clone(&client));
+         Ok(client)
+     }
++}
+
+-    fn client(&mut self, up: &Upstream, respect_rules: bool) -> Result<ClientRef, DnsError> {
+-        let via = Via::from_fragment(up.proxy.as_deref(), respect_rules);
+-        let raw = self.raw_client(up, via)?;
+-        let params = Params(up);
+-        Ok(EcsClient::wrap(DisableTypes::wrap(raw, &params), &params))
++// DoH/DoT can reuse live connections. Key those pools by the domain rule's
++// outbound as well as the server, without opening unused proxy paths.
++struct RoutedClient {
++    default: ClientRef,
++    routes: Arc<dyn crate::HostDns>,
++    factory: TransportFactory,
++    pools: Mutex<HashMap<String, ClientRef>>,
++}
++
++#[async_trait::async_trait]
++impl crate::client::Client for RoutedClient {
++    async fn exchange(
++        &self,
++        req: &hickory_proto::op::Message,
++        cx: crate::dialer::Cx,
++    ) -> std::io::Result<hickory_proto::op::Message> {
++        let domain = crate::msg::msg_domain(req);
++        let Some(target) = self.routes.proxy_for(&domain) else {
++            return self.default.exchange(req, cx).await;
++        };
++        let client = {
++            let mut pools = concord_common::sync::lock(&self.pools);
++            if let Some(client) = pools.get(target) {
++                client.clone()
++            } else {
++                let client = self
++                    .factory
++                    .create(Via::Required(target.to_owned()))
++                    .map_err(std::io::Error::other)?;
++                pools.insert(target.to_owned(), client.clone());
++                client
++            }
++        };
++        client.exchange(req, cx).await
+     }
+
+-    fn clients(
+-        &mut self,
+-        list: &[Upstream],
+-        respect_rules: bool,
+-    ) -> Result<Vec<ClientRef>, DnsError> {
+-        list.iter()
+-            .map(|up| self.client(up, respect_rules))
+-            .collect()
++    fn address(&self) -> String {
++        self.default.address()
+     }
+
+-    fn policy(
+-        &mut self,
+-        entries: &[PolicyEntry],
+-        respect_rules: bool,
+-        what: &str,
+-    ) -> Result<Vec<PolicyItem>, DnsError> {
+-        let mut items = Vec::new();
+-        let mut trie: Option<DomainTrie<Vec<ClientRef>>> = None;
+-        for (index, entry) in entries.iter().enumerate() {
+-            let clients = self.clients(&entry.servers, respect_rules)?;
+-            let matcher = match &entry.key {
+-                PolicyKey::Domain(pattern) => {
+-                    trie.get_or_insert_with(DomainTrie::new)
+-                        .insert(pattern, clients)
+-                        .map_err(|err| DnsError::config(format!("{what}[{index}]: {err}")))?;
+-                    continue;
+-                }
+-                PolicyKey::GeoSite(name) => self.rules.geosite(name),
+-                PolicyKey::RuleSet(name) => self.rules.domain_rule_set(name),
+-            }
+-            .map_err(|err| DnsError::rule(format!("{what}[{index}]: {err}"), err))?;
+-            items.extend(trie.take().map(PolicyItem::Trie));
+-            items.push(PolicyItem::Matcher(matcher, clients));
++    fn reset(&self) {
++        self.default.reset();
++        let old = std::mem::take(&mut *concord_common::sync::lock(&self.pools));
++        for (_, client) in old {
++            client.reset();
+         }
+-        items.extend(trie.take().map(PolicyItem::Trie));
+-        Ok(items)
+     }
+ }
+@@ -377,13 +466,21 @@
          };
          let events = &deps.events;
 +        let host_dns = deps.dialer.upgrade().and_then(|dialer| dialer.host_dns());
@@ -81,7 +306,7 @@
 +        hosts.host_dns = host_dns.clone();
 
          if !config.enable {
-@@ -416,15 +424,12 @@
+@@ -416,15 +513,12 @@
          let fallback = builder.clients(&config.fallback, respect)?;
          let filters = fallback_filters(config, deps.rules.as_ref())?;
 -        let main = Group::new(
@@ -105,7 +330,7 @@
 +        ));
 
          let proxy = if config.proxy_server_nameserver.is_empty() {
-@@ -437,7 +442,11 @@
+@@ -437,7 +531,11 @@
                  "dns.proxy-server-nameserver-policy",
              )?;
 -            Some(Group::new(
@@ -121,7 +346,7 @@
 +                config,
 +            )))
          };
-@@ -452,4 +461,4 @@
+@@ -452,4 +550,4 @@
                  direct_parts.policy = main.policy();
              }
 -            Some(Group::new(direct_parts, Arc::clone(&deps.events)))
@@ -129,7 +354,7 @@
          };
 --- a/crates/dns/src/dialer.rs
 +++ b/crates/dns/src/dialer.rs
-@@ -26,8 +26,20 @@
+@@ -26,8 +26,26 @@
  /// for the upstream's own address.
  pub const RESPECT_RULES: &str = "RULES";
 +
@@ -138,6 +363,12 @@
 +#[async_trait]
 +pub trait HostDns: Send + Sync {
 +    fn matches(&self, domain: &str) -> bool;
++    fn proxy_for(&self, _domain: &str) -> Option<&str> {
++        None
++    }
++    fn rejected(&self, _domain: &str) -> bool {
++        false
++    }
 +    async fn query(&self, request: &Message) -> io::Result<Message>;
 +}
 
@@ -150,6 +381,20 @@
 +
      /// The dialer of one query, which takes it before anything it waits for. The dialer keeps
      /// what the query is routed with, so a config that takes over while the query waits
+@@ -93,4 +111,6 @@
+     Direct,
+     Named(String),
++    // A policy route is never a local interface, even if a node disappeared.
++    Required(String),
+     Rules,
+ }
+@@ -269,5 +289,5 @@
+             },
+             Via::Rules => RESPECT_RULES.to_string(),
+-            Via::Named(name) => name.clone(),
++            Via::Named(name) | Via::Required(name) => name.clone(),
+         };
+         let dialer = dialer.clone();
 --- a/crates/dns/src/engine.rs
 +++ b/crates/dns/src/engine.rs
 @@ -165,3 +165,3 @@
@@ -271,7 +516,7 @@
 +            host_dns,
              state: Mutex::new(GroupState {
                  cache: Cache::new(parts.cache_algorithm, parts.cache_size),
-@@ -348,4 +359,19 @@
+@@ -348,4 +359,26 @@
          let ip = msg::is_ip_request(query);
          let domain = msg::query_domain(query);
 +        // Select the host route before policy, primary or fallback clients.
@@ -279,6 +524,13 @@
 +        if let Some(host) = &self.host_dns {
 +            if req.queries.len() != 1 {
 +                return Err(io::Error::other("split DNS requires exactly one question"));
++            }
++            if host.rejected(&domain) {
++                return Ok(Batch {
++                    msg: msg::error_reply(req, ResponseCode::Refused),
++                    upstream: "REJECT".into(),
++                    cache: false,
++                });
 +            }
 +            if host.matches(&domain) {
 +                let answer = crate::client::by_deadline(cx, host.query(req)).await?;
@@ -291,7 +543,7 @@
 +        }
          let domain = (!domain.is_empty()).then_some(domain.as_str());
          let policy =
-@@ -378,4 +404,8 @@
+@@ -378,4 +411,8 @@
              let query = asked.query();
              let trace = Trace::new(query, initiator);
 +            let local = group
@@ -300,14 +552,14 @@
 +                .is_some_and(|h| h.matches(&msg::query_domain(query)));
              let result = group.run_query(&asked, Cx::new(initiator)).await;
              let cached = result
-@@ -394,5 +424,5 @@
+@@ -394,5 +431,5 @@
                          state.cache.put(key, entry);
                      }
 -                    (result.is_err() && matches!(retry, Retry::Once)).then(|| {
 +                    (result.is_err() && !local && matches!(retry, Retry::Once)).then(|| {
                          let (next_tx, next_rx) = watch::channel(None);
                          state.flights.insert(key.clone(), next_rx);
-@@ -414,5 +444,10 @@
+@@ -414,5 +451,10 @@
                  }
                  Err(err) => {
 -                    let id = trace.emit(group.events.as_ref(), Err(&err), "", false);
@@ -321,33 +573,48 @@
                  }
 --- a/crates/tunnel/src/dns_upstream.rs
 +++ b/crates/tunnel/src/dns_upstream.rs
-@@ -36,2 +36,3 @@
+@@ -24,2 +24,3 @@
+ struct Seat {
++    host_dns: Option<Arc<dyn concord_dns::HostDns>>,
+     inner: Weak<Inner>,
+@@ -36,2 +37,3 @@
  pub struct DnsUpstreams {
 +    pub(crate) policy: crate::PacketPolicy,
      seat: Arc<Seat>,
-@@ -48,2 +49,3 @@
+@@ -43,3 +45,5 @@
+     pub(crate) fn new(inner: &Arc<Inner>) -> DnsUpstreams {
++        let (policy, host_dns) = lock(&inner.next_policy).clone();
+         let seat = Arc::new(Seat {
++            host_dns,
+             inner: Arc::downgrade(inner),
+@@ -48,2 +52,3 @@
          DnsUpstreams {
-+            policy: inner.packet_policy.get().cloned().unwrap_or_default(),
++            policy,
              general: Arc::new(DnsUpstream {
-@@ -109,2 +111,6 @@
+@@ -109,2 +114,6 @@
  impl UpstreamTunnel for DnsUpstream {
 +    fn host_dns(&self) -> Option<Arc<dyn concord_dns::HostDns>> {
-+        self.seat.inner.upgrade()?.host_dns.get().cloned()
++        self.seat.host_dns.clone()
 +    }
 +
      fn begin(self: Arc<Self>) -> Arc<dyn UpstreamDialer> {
-@@ -135,3 +141,9 @@
-             target,
--            proxy: (via != RESPECT_RULES).then_some(via),
-+            proxy: held
-+                .runtime
-+                .upstreams
-+                .policy
+@@ -133,5 +142,14 @@
+             .ok_or_else(|| io_error("the core is not running"))?;
++        let policy = &held.runtime.upstreams.policy;
++        let proxy = if policy.dns_routes.contains(via) {
++            Some(via)
++        } else {
++            policy
 +                .dns_proxy
 +                .as_deref()
-+                .or_else(|| (via != RESPECT_RULES).then_some(via)),
++                .or_else(|| (via != RESPECT_RULES).then_some(via))
++        };
+         let own = tcp::Own {
+             target,
+-            proxy: (via != RESPECT_RULES).then_some(via),
++            proxy,
              mesh_use: self.mesh_use,
-@@ -160,3 +172,7 @@
+@@ -160,3 +178,7 @@
          let ruled;
 -        let target = if via == RESPECT_RULES {
 +        let pinned = self
@@ -372,10 +639,9 @@
  pub use table::{ConnTable, Registration, Tracked};
 --- a/crates/tunnel/src/route.rs
 +++ b/crates/tunnel/src/route.rs
-@@ -256,2 +256,50 @@
-         .put(key, flow.process.clone(), Instant::now());
-+}
-+
+@@ -257,4 +257,51 @@
+ }
+
 +/// Evaluate the resolved outbound, including nested groups, aliases and Smart
 +/// retries. Only VM packets and the protected resolver are subject to this veto.
 +pub(crate) fn enforce_packet_policy(
@@ -412,18 +678,21 @@
 +                || (policy.dns_proxy.is_some() && matches!(port, 53 | 853 | 784 | 8853))
 +                || doh
 +        }
-+        concord_common::InboundKind::Inner => policy
-+            .dns_proxy
-+            .as_deref()
-+            .is_some_and(|name| flow.special_proxy.as_deref() == Some(name)),
++        concord_common::InboundKind::Inner => flow.special_proxy.as_deref().is_some_and(|name| {
++            policy.dns_proxy.as_deref() == Some(name) || policy.dns_routes.contains(name)
++        }),
 +        _ => false,
 +    };
 +    if protected {
 +        return Err(CoreError::Rejected("direct egress blocked by packet policy".into()).into());
 +    }
 +    Ok(())
- }
-@@ -265,3 +313,8 @@
++}
++
+ pub(crate) async fn route(
+     flow: &mut FlowState,
+@@ -264,5 +311,10 @@
+ ) -> io::Result<Decision> {
      let decided = decide(flow, runtime, live, touch).await;
 -    if decided.is_ok() {
 +    if let Ok(decision) = &decided {
@@ -433,7 +702,9 @@
 +            enforce_packet_policy(runtime, flow, decision)?;
 +        }
          flow.timing.mark(ConnStep::Routed);
-@@ -481,2 +534,9 @@
+     }
+@@ -480,4 +532,11 @@
+                     Resolved::PassRule => ("REJECT", look("REJECT")),
                      Resolved::Route { udp: false, .. } if flow.meta.network == Network::Udp => {
 +                        if runtime.upstreams.policy.guard_webrtc
 +                            && flow.meta.inbound.kind == concord_common::InboundKind::Tun
@@ -443,45 +714,152 @@
 +                            );
 +                        }
                          run.skip();
+                         continue;
 --- a/crates/tunnel/src/runtime.rs
 +++ b/crates/tunnel/src/runtime.rs
-@@ -247,4 +247,15 @@
- pub(crate) struct InterceptorSlot(pub Arc<dyn ConnInterceptor>);
-+
+@@ -249,2 +249,13 @@
 +/// Independent of the profile. A packet host installs it before the first resolver
 +/// is built, so a replacement profile cannot weaken the host's network policy.
 +#[derive(Clone, Debug, Default, PartialEq, Eq)]
 +pub struct PacketPolicy {
 +    pub dns_proxy: Option<Arc<str>>,
++    pub dns_routes: Arc<std::collections::HashSet<String>>,
 +    pub https_resolvers: Arc<std::collections::HashSet<String>>,
 +    pub guard_webrtc: bool,
 +}
-
++
  pub(crate) struct Inner {
-+    pub packet_policy: std::sync::OnceLock<PacketPolicy>,
-+    pub host_dns: std::sync::OnceLock<Arc<dyn concord_dns::HostDns>>,
++    pub next_policy: Mutex<(PacketPolicy, Option<Arc<dyn concord_dns::HostDns>>)>,
      pub table: Arc<ConnTable>,
-@@ -314,2 +325,4 @@
-             inner: Arc::new(Inner {
-+                packet_policy: std::sync::OnceLock::new(),
-+                host_dns: std::sync::OnceLock::new(),
-                 table,
-@@ -332,1 +345,12 @@
-+    pub fn set_host_dns(
+@@ -257,2 +268,41 @@
+     status_changed: Notify,
++}
++
++pub(crate) fn guest_packet(inbound: &concord_common::InboundInfo) -> bool {
++    inbound.kind == InboundKind::Tun && inbound.name.as_ref() == "UTM"
++}
++
++/// Reuse the normal uncounted route decision. Never dial, look up a process or
++/// send a new DNS request on behalf of an already established connection.
++fn same_packet_exit(runtime: &Runtime, record: &concord_common::ConnRecord) -> bool {
++    use std::task::{Context, Poll, Waker};
++    let Some(exit) = &record.packet_exit else {
++        return true;
++    };
++    let meta = &record.meta;
++    let dst = if !meta.host.is_empty() {
++        Address::Domain(meta.host.clone(), meta.dst_port)
++    } else if let Some(ip) = meta.dst_ip {
++        Address::Socket((ip, meta.dst_port).into())
++    } else {
++        return false;
++    };
++    let mut flow = FlowState::new(FlowMeta {
++        network: meta.network,
++        inbound: meta.inbound.clone(),
++        src: meta.src,
++        dst,
++        dscp: 0,
++    });
++    flow.sniff_host = (!meta.sniff_host.is_empty()).then(|| meta.sniff_host.clone());
++    flow.dns_mode = meta.dns_mode;
++    flow.dst_ip = meta.dst_ip;
++    flow.ip_resolved = true;
++    flow.process_looked_up = true;
++    let live = runtime.live();
++    // VM policy is committed synchronously. An asynchronous script or an
++    // indeterminate decision cannot authorize keeping the previous socket.
++    let mut check = pin!(route(&mut flow, runtime, &live, Touch::No));
++    matches!(check.as_mut().poll(&mut Context::from_waker(Waker::noop())),
++        Poll::Ready(Ok(next)) if next.exit_name() == *exit && next.leaf.info().kind.is_direct() == record.direct)
+ }
+@@ -260,2 +310,15 @@
+ impl Inner {
++    /// A handshake can straddle a reload. Check after registration so a later
++    /// install will see the connection even if it races this check.
++    pub(crate) fn admit_packet(
 +        &self,
-+        host: Arc<dyn concord_dns::HostDns>,
-+    ) -> Result<(), Arc<dyn concord_dns::HostDns>> {
-+        self.inner.host_dns.set(host)
++        started: &Arc<Runtime>,
++        record: &concord_common::ConnRecord,
++    ) -> bool {
++        record.packet_exit.is_none()
++            || self.runtime.load().as_ref().is_some_and(|current| {
++                Arc::ptr_eq(started, current) || same_packet_exit(current, record)
++            })
 +    }
 +
-+    pub fn set_packet_policy(&self, policy: PacketPolicy) -> Result<(), PacketPolicy> {
-+        self.inner.packet_policy.set(policy)
+     /// The options of the config in force, for work that began in no config of its own; a
+@@ -314,2 +377,3 @@
+             inner: Arc::new(Inner {
++                next_policy: Mutex::default(),
+                 table,
+@@ -329,2 +393,12 @@
+         &self.inner
 +    }
 +
-     pub fn set_interceptor(&self, interceptor: Arc<dyn ConnInterceptor>) {
++    /// Snapshot this pair when building the next resolver. In-flight requests
++    /// keep their original runtime and a failed setup never changes live routes.
++    pub fn stage_packet_policy(
++        &self,
++        policy: PacketPolicy,
++        dns: Option<Arc<dyn concord_dns::HostDns>>,
++    ) {
++        *concord_common::sync::lock(&self.inner.next_policy) = (policy, dns);
+     }
+@@ -346,5 +420,19 @@
+     pub fn install(&self, runtime: Arc<Runtime>) {
+-        self.inner.runtime.store(Some(runtime));
++        if self.inner.runtime.swap(Some(runtime)).is_some() {
++            self.revalidate_packets();
++        }
+     }
+
++    /// Also called when rule providers update the current program in place.
++    pub fn revalidate_packets(&self) {
++        let Some(current) = self.runtime() else {
++            return;
++        };
++        for record in self.inner.table.snapshot() {
++            if !record.is_closed() && !same_packet_exit(&current, &record) {
++                record.close();
++            }
++        }
++    }
++
+     pub fn clear(&self) {
 --- a/crates/tunnel/src/target.rs
 +++ b/crates/tunnel/src/target.rs
 @@ -167,2 +167,3 @@
  ) -> io::Result<Prepared> {
 +    crate::route::enforce_packet_policy(runtime, flow, decision)?;
      let env = runtime.env_for(flow);
+--- a/crates/tunnel/src/tcp.rs
++++ b/crates/tunnel/src/tcp.rs
+@@ -80,2 +80,5 @@
+     let tracked = registration.tracked();
++    if !inner.admit_packet(&runtime, &tracked.record) {
++        return;
++    }
+     let tap = smart::tap(&runtime, &flow, &decision, &head);
+@@ -444,2 +447,5 @@
+     );
++    if crate::runtime::guest_packet(&flow.meta.inbound) {
++        record.packet_exit = Some(decision.exit_name());
++    }
+     record.rule_index = decision.rule.as_ref().and_then(|rule| rule.index);
+--- a/crates/tunnel/src/udp/session.rs
++++ b/crates/tunnel/src/udp/session.rs
+@@ -31,3 +31,6 @@
+     let (state, conn, decision) = (spec.state, spec.conn, spec.decision);
+-    let multi = decision.leaf.multi_destination_udp();
++    // One guest's UDP source port can serve destinations with different rules.
++    // Keep their cancellation and original routing metadata independent.
++    let multi =
++        !crate::runtime::guest_packet(&state.meta.inbound) && decision.leaf.multi_destination_udp();
+     let exit = match spec.via {
+@@ -103,2 +106,5 @@
+     let session = create(inner, keyed, wire).ok_or_else(aborted)?;
++    if !inner.admit_packet(runtime, &session.registration.tracked().record) {
++        return Err(aborted());
++    }
+     start_receiving(inner, &session);
