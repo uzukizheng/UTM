@@ -232,8 +232,14 @@ private struct RemoteLibraryDetail: View {
                         }
                     }
                     .sheet(isPresented: $showingFlClash) {
-                        if let server = flClashServer {
-                            UTMRemoteFlClash(server: server, id: vm.id, name: vm.config?.information.name ?? "FlClash") { showingFlClash = false }
+                        if flClashServer != nil {
+                            UTMRemoteFlClash(server: { [weak vm] in
+                                guard let spice = vm?.wrapped as? UTMRemoteSpiceVirtualMachine,
+                                      spice.config.networks.contains(where: { $0.mode == .flClash }) else {
+                                    return nil
+                                }
+                                return spice.server
+                            }, id: vm.id, name: vm.config?.information.name ?? "FlClash") { showingFlClash = false }
                         }
                     }
             }

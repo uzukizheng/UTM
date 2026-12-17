@@ -47,8 +47,10 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     private static let registryLock = NSLock()
     private static var registry: [UUID: UTMRemoteAppleDisplay] = [:]
     private static let codecs = ["hevc", "h264"]
+    /// How many out-of-order frames may wait before a missing one triggers a keyframe request.
+    private static let maximumPendingFrames = 24
     /// How long the picture has to come back before the user is offered to connect again.
-    private static let recoveryTimeout: UInt64 = 12 * NSEC_PER_SEC
+    private static let recoveryTimeout: UInt64 = 16 * NSEC_PER_SEC
     private static let pictureContext = CIContext()
 
     /// Frame rates and bitrates this device can ask for. A bitrate of 0 lets the Mac adapt it to the link.
@@ -117,6 +119,8 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     @MainActor @Published private(set) var audioUnavailableReason: String?
     /// Whether text can be copied and pasted through the Mac's clipboard. Command-C and Command-V do, then.
     @MainActor @Published private(set) var canShareClipboard = false
+    /// Whether this virtual machine is running in FlClash network mode on the Mac.
+    @MainActor @Published private(set) var usesFlClash = false
     /// What the latest copy or paste did.
     @MainActor @Published private(set) var clipboardNote: ClipboardNote?
     @MainActor private var clipboardNotes = 0
@@ -181,14 +185,26 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         return _input
     }
 
-    init(id: UUID, name: String, server: UTMRemoteClient.Remote) {
+    init(id: UUID, name: String, server: UTMRemoteClient.Remote, usesFlClash: Bool = false) {
         self.id = id
         self.name = name
         self._server = server
         self._input = InputSender(id: id, server: server, traffic: traffic)
         self._isRelayed = Published(initialValue: server.isRelayed)
+        self._usesFlClash = Published(initialValue: usesFlClash)
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
+    }
+
+    @MainActor
+    private static var preferredMaxDisplaySize: (width: Int, height: Int) {
+        #if os(macOS)
+        return (0, 0)
+        #else
+        let bounds = UIScreen.main.nativeBounds
+        let maxSide = max(Int(bounds.width.rounded(.up)), Int(bounds.height.rounded(.up)))
+        return maxSide > 0 ? (maxSide, maxSide) : (0, 0)
+        #endif
     }
 
     /// Opens the stream, on `server` when given: a connection made again since the display was created replaces the
@@ -201,20 +217,27 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
         register()
         resetFrameTimer()
+        let maxSize = Self.preferredMaxDisplaySize
         do {
-            let reply = try await self.server.openDisplay(id: id, codecs: Self.codecs, maxWidth: 0, maxHeight: 0, frameRate: frameRate)
+            let reply = try await self.server.openDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
             self.frameRate = frameRate
             self.bitrate = bitrate
-            queue.sync {
+            let needsFallbackKeyframe = queue.sync { () -> Bool in
                 codec = reply.codec
+                return expectedFrame > 0 && formatDescription == nil
             }
             size = CGSize(width: reply.width, height: reply.height)
             setCanShareClipboard(reply.canShareClipboard)
+            if let usesFlClash = reply.usesFlClash {
+                self.usesFlClash = usesFlClash
+            }
             isOpen = true
             traffic.start()
             startTimingRoundTrips()
-            // the first keyframe can arrive before this reply, when the codec was not known yet
-            requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
+            // Sync fixed bitrate for older servers without forcing a duplicate IDR keyframe unless Frame 0 failed to decode.
+            if needsFallbackKeyframe || bitrate > 0 {
+                syncStreamConfiguration(isKeyframeRequested: needsFallbackKeyframe, bitrate: bitrate > 0 ? bitrate : nil)
+            }
         } catch {
             unregister()
             throw error
@@ -228,17 +251,23 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             return
         }
         resetFrameTimer()
+        expectNewStream()
+        let maxSize = Self.preferredMaxDisplaySize
         do {
-            let reply = try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: 0, maxHeight: 0, frameRate: frameRate)
+            let reply = try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
             self.frameRate = frameRate
-            queue.sync {
+            let needsFallbackKeyframe = queue.sync { () -> Bool in
                 codec = reply.codec
-                isStartingOver = true
+                return !isStartingOver && expectedFrame > 0 && formatDescription == nil
             }
             size = CGSize(width: reply.width, height: reply.height)
             setCanShareClipboard(reply.canShareClipboard)
-            // the new stream adapts its bitrate, unless this device fixed one, and has no sound yet
-            requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
+            if let usesFlClash = reply.usesFlClash {
+                self.usesFlClash = usesFlClash
+            }
+            if needsFallbackKeyframe || bitrate > 0 {
+                syncStreamConfiguration(isKeyframeRequested: needsFallbackKeyframe, bitrate: bitrate > 0 ? bitrate : nil)
+            }
             if isAudioEnabled {
                 setAudioEnabled(true)
             }
@@ -264,7 +293,10 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 }
                 let start = DispatchTime.now().uptimeNanoseconds
                 // the lightest request the Mac answers: the virtual machines' IDs
-                if (try? await server.listVirtualMachines()) != nil {
+                let answered = (try? await UTMRemoteClient.withDeadline(5) {
+                    try await server.listVirtualMachines()
+                }) != nil
+                if answered {
                     traffic.didMeasureRoundTrip(DispatchTime.now().uptimeNanoseconds - start)
                     traffic.didSend(UTMRemoteTrafficMeter.framing + 8)
                     traffic.didReceive(UTMRemoteTrafficMeter.framing + 64)
@@ -498,6 +530,28 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
     }
 
+    /// Pauses streaming while the iOS app is in the background so the Mac immediately stops encoding and releases
+    /// its audio tap (unmuting the Mac), while keeping `isOpen` true so returning to the foreground reopens cleanly.
+    @MainActor
+    func pauseForBackground() {
+        guard isOpen else {
+            return
+        }
+        stopKeyRepeat()
+        roundTripTask?.cancel()
+        roundTripTask = nil
+        traffic.stop()
+        audioPlayer.stop()
+        unregister()
+        let server = server
+        let id = id
+        Task {
+            try? await UTMRemoteClient.withDeadline(2) {
+                try await server.closeDisplay(id: id)
+            }
+        }
+    }
+
     // MARK: - Coming back
 
     /// Opens the stream again on `server`: after the background, so that it starts from a keyframe
@@ -520,10 +574,12 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         expectNewStream()
         let id = id
         let frameRate = frameRate
+        let bitrate = bitrate
+        let maxSize = Self.preferredMaxDisplaySize
         let reply: UTMRemoteMessageServer.OpenDisplay.Reply
         do {
             reply = try await UTMRemoteClient.withDeadline(seconds) {
-                try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: 0, maxHeight: 0, frameRate: frameRate)
+                try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
             }
         } catch PeerError.errorMessage(let message) {
             didClose(reason: message)
@@ -533,11 +589,20 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             // closed, or opened again on another connection, meanwhile
             return
         }
-        setCodec(reply.codec)
+        let needsFallbackKeyframe = queue.sync { () -> Bool in
+            self.codec = reply.codec
+            return !self.isStartingOver && self.expectedFrame > 0 && self.formatDescription == nil
+        }
         size = CGSize(width: reply.width, height: reply.height)
         setCanShareClipboard(reply.canShareClipboard)
+        if let usesFlClash = reply.usesFlClash {
+            self.usesFlClash = usesFlClash
+        }
         traffic.start()
-        requestKeyframe(bitrate: bitrate > 0 ? bitrate : nil)
+        startTimingRoundTrips()
+        if needsFallbackKeyframe || bitrate > 0 {
+            syncStreamConfiguration(isKeyframeRequested: needsFallbackKeyframe, bitrate: bitrate > 0 ? bitrate : nil)
+        }
         // the new stream has no sound until asked
         if isAudioEnabled {
             setAudioEnabled(true)
@@ -768,7 +833,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
         lateFrames = 0
         pendingFrames[frame.frameNumber] = frame
-        if pendingFrames.count > 8, pendingFrames[expectedFrame] == nil, let next = pendingFrames.keys.min() {
+        if pendingFrames.count > Self.maximumPendingFrames,
+           pendingFrames[expectedFrame] == nil,
+           let next = pendingFrames.keys.min(by: { $0 &- expectedFrame < $1 &- expectedFrame }) {
             // a frame went missing: carry on from the next keyframe
             expectedFrame = next
             needsKeyframe = true
@@ -808,10 +875,14 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     }
 
     private func requestKeyframe(bitrate: Int? = nil) {
+        syncStreamConfiguration(isKeyframeRequested: true, bitrate: bitrate)
+    }
+
+    private func syncStreamConfiguration(isKeyframeRequested: Bool, bitrate: Int?) {
         let server = server
         let id = id
         Task {
-            _ = try? await server.configureDisplay(id: id, isKeyframeRequested: true, bitrate: bitrate)
+            _ = try? await server.configureDisplay(id: id, isKeyframeRequested: isKeyframeRequested, bitrate: bitrate)
         }
     }
 
@@ -829,14 +900,25 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
         let pointers = buffers.map { UnsafePointer($0) }
         let sizes = parameterSets.map(\.count)
-        var format: CMFormatDescription?
-        let status: OSStatus
-        if codec == "hevc" {
-            status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: kCFAllocatorDefault, parameterSetCount: pointers.count, parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
-        } else {
-            status = CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: kCFAllocatorDefault, parameterSetCount: pointers.count, parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &format)
+        func createHEVC() -> CMVideoFormatDescription? {
+            var format: CMFormatDescription?
+            let status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: kCFAllocatorDefault, parameterSetCount: pointers.count, parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
+            return status == noErr ? format : nil
         }
-        return status == noErr ? format : nil
+        func createH264() -> CMVideoFormatDescription? {
+            var format: CMFormatDescription?
+            let status = CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: kCFAllocatorDefault, parameterSetCount: pointers.count, parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &format)
+            return status == noErr ? format : nil
+        }
+        switch codec {
+        case "hevc":
+            return createHEVC()
+        case "h264":
+            return createH264()
+        default:
+            // Frame 0 can arrive before OpenDisplay.Reply names the codec: HEVC keyframes carry VPS/SPS/PPS (>= 3 sets).
+            return parameterSets.count >= 3 ? (createHEVC() ?? createH264()) : (createH264() ?? createHEVC())
+        }
     }
 
     /// A frame to show as soon as it is decoded.
@@ -1092,12 +1174,23 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
     private let lock = NSLock()
     private var receivedBytes = 0
     private var sentBytes = 0
+    private var lastReceiveTime: UInt64 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
     private var roundTrips: [UInt64] = []
     private var timer: Timer?
 
+    /// Seconds since any inbound stream or control bytes were recorded for this display.
+    var secondsSinceLastReceive: Double {
+        lock.lock()
+        let lastReceiveTime = lastReceiveTime
+        lock.unlock()
+        return Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) &- lastReceiveTime) / 1e9
+    }
+
     func didReceive(_ bytes: Int) {
+        let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
         lock.lock()
         receivedBytes += bytes
+        lastReceiveTime = now
         lock.unlock()
     }
 
@@ -1124,6 +1217,10 @@ final class UTMRemoteTrafficMeter: ObservableObject, @unchecked Sendable {
 
     @MainActor
     func start() {
+        let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        lock.lock()
+        lastReceiveTime = now
+        lock.unlock()
         guard timer == nil else {
             return
         }

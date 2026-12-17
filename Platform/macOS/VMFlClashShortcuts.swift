@@ -90,7 +90,7 @@ final class VMFlClashWindows: NSObject, NSWindowDelegate {
     static let shared = VMFlClashWindows()
     private var windows: [ObjectIdentifier: NSWindow] = [:]
 
-    func show(for vm: any UTMVirtualMachine, beside display: NSWindow?, server: UTMRemoteClient.Remote? = nil) {
+    func show(for vm: any UTMVirtualMachine, beside display: NSWindow?, server: (() -> UTMRemoteClient.Remote?)? = nil) {
         guard vm.state == .started else { return }
         NSApp.activate(ignoringOtherApps: true)
         let key = ObjectIdentifier(vm)
@@ -108,16 +108,19 @@ final class VMFlClashWindows: NSObject, NSWindowDelegate {
         window.title = vm.name + " · FlClash"
         let close: () -> Void = { [weak window] in window?.performClose(nil) }
         let minimum: NSSize
+        let isRemote: Bool
         if let machine = vm as? any UTMFlClashMachine, machine.flClashSettings != nil {
             let view = VMFlClashNodesView(source: .running(machine), vmName: vm.name, close: close)
             window.contentViewController = NSHostingController(rootView: view)
             minimum = VMFlClashNodesView.minimumWindowContentSize
             window.setContentSize(NSSize(width: 738, height: 520))
-        } else if let server {
+            isRemote = false
+        } else if let server, server() != nil {
             let view = UTMRemoteFlClash(server: server, id: vm.id, name: vm.name, close: close)
             window.contentViewController = NSHostingController(rootView: view)
             minimum = UTMRemoteFlClash.minimumWindowContentSize
             window.setContentSize(NSSize(width: 544, height: 468))
+            isRemote = true
         } else {
             return
         }
@@ -125,7 +128,7 @@ final class VMFlClashWindows: NSObject, NSWindowDelegate {
         addPin(to: window)
         window.delegate = self
         windows[key] = window
-        let name = "FlClash.\(server == nil ? "local" : "remote").\(vm.id)"
+        let name = "FlClash.\(isRemote ? "remote" : "local").\(vm.id)"
         if !window.setFrameUsingName(name) {
             if let display, display.isVisible, !display.isMiniaturized, let screen = display.screen {
                 let frame = Self.initialFrame(size: window.frame.size, minimum: window.minSize,

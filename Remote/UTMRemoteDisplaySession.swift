@@ -38,9 +38,17 @@ final class UTMRemoteDisplaySession {
         case h264
     }
 
-    private static let initialBitrate = 10_000_000.0
+    private static let initialDirectBitrate = 4_000_000.0
+    private static let initialRelayedBitrate = 2_000_000.0
     private static let minBitrate = 500_000.0
     private static let maxBitrate = 40_000_000.0
+    /// How long a sent frame may go unacknowledged before the session closes and frees its encoder and audio tap.
+    private static let unacknowledgedTimeout: UInt64 = 15_000_000_000
+    /// Sliding window over which base round-trip samples stay valid, and how long continuous multi-frame flight may
+    /// run without a natural single-frame sample before draining once to refresh base RTT.
+    private static let minRoundTripWindow: UInt64 = 12_000_000_000
+    private static let probeInterval: UInt64 = 15_000_000_000
+    private static let maxProbeDrainTime: UInt64 = 1_000_000_000
     /// How long the display may give no picture before the session closes.
     private static let missingPictureTimeout: UInt64 = 5_000_000_000
     /// A redraw takes the main thread for a while: at most this often.
@@ -64,7 +72,7 @@ final class UTMRemoteDisplaySession {
 
     let vmID: UUID
     private weak var vm: (any UTMRemoteDisplayableVirtualMachine)?
-    private let peer: Peer<Server>
+    private let peer: UTMRemotePeer<Server>
     private let onClose: (UTMRemoteDisplaySession) -> Void
     private let codecs: [Codec]
     private let maxWidth: Int
@@ -82,13 +90,17 @@ final class UTMRemoteDisplaySession {
     private var nextFrameNumber: UInt32 = 0
     private var encoding = 0
     private var unacknowledged: [UInt32: UInt64] = [:]
+    /// Frames sent when no earlier frame was still in flight, whose round trip has no self-induced queue in it.
+    private var isolatedFrames: Set<UInt32> = []
+    private var baseRoundTripSamples: [(time: UInt64, rtt: UInt64)] = []
     private var minRoundTrip = UInt64.max
     private var recentRoundTrips: [Double] = []
-    private var lastProbe: UInt64 = 0
+    private var lastBaseSampleTime: UInt64 = 0
+    private var probeStartedAt: UInt64 = 0
     private var isProbing = false
     private var probeFrame: UInt32?
     private var isKeyframeRequested = true
-    private var bitrate = initialBitrate
+    private var bitrate = initialDirectBitrate
     private var isBitrateFixed = false
     private var windowTicks = 0
     private var windowSkips = 0
@@ -136,10 +148,15 @@ final class UTMRemoteDisplaySession {
 
     /// The stream as the client sees it.
     var format: Server.OpenDisplay.Reply {
-        .init(codec: encoder?.codec.rawValue ?? "", width: encoder?.width ?? 0, height: encoder?.height ?? 0, canShareClipboard: clipboardUnavailableReason == nil)
+        let usesFlClash = (vm as? any UTMFlClashMachine)?.flClashSettings != nil
+        return .init(codec: encoder?.codec.rawValue ?? "",
+                     width: encoder?.width ?? 0,
+                     height: encoder?.height ?? 0,
+                     canShareClipboard: clipboardUnavailableReason == nil,
+                     usesFlClash: usesFlClash)
     }
 
-    init(vm: any UTMRemoteDisplayableVirtualMachine, id: UUID, request: Server.OpenDisplay.Request, peer: Peer<Server>, onClose: @escaping (UTMRemoteDisplaySession) -> Void) throws {
+    init(vm: any UTMRemoteDisplayableVirtualMachine, id: UUID, request: Server.OpenDisplay.Request, peer: UTMRemotePeer<Server>, isRelayed: Bool = false, onClose: @escaping (UTMRemoteDisplaySession) -> Void) throws {
         self.vm = vm
         self.vmID = id
         self.peer = peer
@@ -148,6 +165,13 @@ final class UTMRemoteDisplaySession {
         self.maxWidth = max(0, request.maxWidth)
         self.maxHeight = max(0, request.maxHeight)
         self.frameRate = request.frameRate > 0 ? min(request.frameRate, 120) : 60
+        if let target = request.bitrate, target > 0 {
+            self.isBitrateFixed = true
+            self.bitrate = min(max(Double(target), Self.minBitrate), Self.maxBitrate)
+        } else {
+            self.bitrate = isRelayed ? Self.initialRelayedBitrate : Self.initialDirectBitrate
+        }
+        self.lastBaseSampleTime = Self.now()
         guard vm.state == .started else {
             throw UTMRemoteDisplayError.notRunning
         }
@@ -222,15 +246,23 @@ final class UTMRemoteDisplaySession {
                 return
             }
         }
-        if !isProbing && now - lastProbe > 3_000_000_000 {
-            // every few seconds, drain the pipeline and send one frame alone: its round trip has no queue in it
+        if isProbing && probeFrame == nil && now &- probeStartedAt > Self.maxProbeDrainTime {
+            // Do not stall picture emission if an in-flight frame takes over a second to drain.
+            isProbing = false
+            lastBaseSampleTime = now
+        } else if !isProbing && acknowledgements > 0 && now &- lastBaseSampleTime > Self.probeInterval {
+            // Only drain once when continuous multi-frame flight has run for 15s without any natural isolated frame.
             isProbing = true
-            lastProbe = now
+            probeStartedAt = now
         }
         let inFlight = encoding + unacknowledged.count
         if isProbing ? (inFlight > 0 || probeFrame != nil) : inFlight >= allowedInFlight() {
             skippedForPacing += 1
-            windowSkips += 1
+            // Probe drains are intentional measurement pauses, not congestion drops: counting them in windowSkips
+            // would falsely cut bitrate by 20% on high-RTT links.
+            if !isProbing {
+                windowSkips += 1
+            }
             return
         }
         guard let provider = provider, let frame = provider.remoteDisplayFrame(source: source) else {
@@ -318,6 +350,10 @@ final class UTMRemoteDisplaySession {
         }
         let number = nextFrameNumber
         nextFrameNumber &+= 1
+        let wasPipelineEmpty = unacknowledged.isEmpty && encoding == 0
+        if wasPipelineEmpty {
+            isolatedFrames.insert(number)
+        }
         if isProbe && isProbing {
             probeFrame = number
         }
@@ -328,18 +364,20 @@ final class UTMRemoteDisplaySession {
                                                   isKeyframe: encoded.isKeyframe,
                                                   parameterSets: encoded.parameterSets,
                                                   data: encoded.data)
+        let payload = request.encode()
         unacknowledged[number] = Self.now()
-        if (isChange || encoded.isKeyframe) && Double(encoded.data.count * 8) > bitrate / Double(frameRate) / 2 {
+        if (isChange || encoded.isKeyframe) && Double(payload.count * 8) > bitrate / Double(frameRate) / 2 {
             lastLargeFrame = max(lastLargeFrame, captured)
         }
         framesSent += 1
         bytesSent += encoded.data.count
         keyframesSent += encoded.isKeyframe ? 1 : 0
         encodeTime += encoded.encodedAt - captured
-        let peer = peer
+        // Enqueue synchronously on @MainActor so wire transmission strictly preserves frameNumber order.
+        let reply = peer.enqueuePreencoded(id: Client.DisplayFrame.id.rawValue, data: payload)
         Task {
             do {
-                _ = try await Client.DisplayFrame.send(request, to: peer)
+                _ = try await reply.wait()
                 self.acknowledged(number)
             } catch {
                 self.close(reason: String.localizedStringWithFormat(NSLocalizedString("The client stopped acknowledging frames: %@", comment: "UTMRemoteDisplaySession"), error.localizedDescription), notifyClient: false)
@@ -348,20 +386,41 @@ final class UTMRemoteDisplaySession {
     }
 
     private func acknowledged(_ number: UInt32) {
+        let wasIsolated = isolatedFrames.remove(number) != nil
         guard let sentAt = unacknowledged.removeValue(forKey: number) else {
             return
         }
-        let roundTrip = Self.now() - sentAt
+        let now = Self.now()
+        let roundTrip = now &- sentAt
         if probeFrame == number {
-            minRoundTrip = roundTrip
             probeFrame = nil
             isProbing = false
+            recordBaseRoundTrip(roundTrip, at: now)
+        } else if wasIsolated {
+            recordBaseRoundTrip(roundTrip, at: now)
+        } else if roundTrip < minRoundTrip {
+            recordBaseRoundTrip(roundTrip, at: now, refreshesProbeTimer: false)
         } else {
-            minRoundTrip = min(minRoundTrip, roundTrip)
+            pruneBaseRoundTrips(now: now)
         }
         recentRoundTrips.append(Double(roundTrip) / 1e6)
         roundTripTime += roundTrip
         acknowledgements += 1
+    }
+
+    private func recordBaseRoundTrip(_ roundTrip: UInt64, at now: UInt64, refreshesProbeTimer: Bool = true) {
+        baseRoundTripSamples.append((time: now, rtt: roundTrip))
+        if refreshesProbeTimer {
+            lastBaseSampleTime = now
+        }
+        pruneBaseRoundTrips(now: now)
+    }
+
+    private func pruneBaseRoundTrips(now: UInt64) {
+        baseRoundTripSamples.removeAll { now &- $0.time > Self.minRoundTripWindow }
+        if let minimum = baseRoundTripSamples.map(\.rtt).min() {
+            minRoundTrip = minimum
+        }
     }
 
     /// Frames allowed in flight: enough to cover the base round trip at the frame rate, plus one.
@@ -374,6 +433,12 @@ final class UTMRemoteDisplaySession {
     /// Lowers the bitrate when acknowledgements come back later than the base round trip (a queue
     /// is building somewhere) or pacing skips many frames; raises it slowly otherwise.
     private func adaptBitrate() {
+        let now = Self.now()
+        audio?.checkStalled(now: now)
+        if let oldest = unacknowledged.values.min(), now &- oldest > Self.unacknowledgedTimeout {
+            close(reason: NSLocalizedString("The client stopped acknowledging frames.", comment: "UTMRemoteDisplaySession"), notifyClient: false)
+            return
+        }
         defer {
             recentRoundTrips.removeAll(keepingCapacity: true)
             windowTicks = 0
@@ -545,11 +610,22 @@ final class UTMRemoteDisplaySession {
             } keyDown: { scanCode in
                 recorded.append(Int(scanCode), isDown: true)
             }
+            var pressed: Set<UInt16> = []
+            defer {
+                for keyCode in pressed {
+                    _ = provider.sendKey(keyCode, isDown: false)
+                }
+            }
             for (scanCode, isDown) in recorded.keys {
                 guard !Task.isCancelled else {
                     return
                 }
                 if let keyCode = AppleKeyCodes.fromScanCode[scanCode] {
+                    if isDown {
+                        pressed.insert(keyCode)
+                    } else {
+                        pressed.remove(keyCode)
+                    }
                     _ = provider.sendKey(keyCode, isDown: isDown)
                     try? await Task.sleep(nanoseconds: 10_000_000)
                 }

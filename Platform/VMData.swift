@@ -469,6 +469,8 @@ class VMRemoteData: VMData {
 
     /// The state on the server; the only state a VM that is not loaded, such as an Apple VM, has.
     @Published var remoteState: UTMVirtualMachineState
+    /// Whether the Mac reported this virtual machine as running in FlClash network mode.
+    @Published var usesFlClash: Bool
     #if !os(macOS)
     private var existingWrapped: UTMRemoteSpiceVirtualMachine?
     #endif
@@ -481,6 +483,7 @@ class VMRemoteData: VMData {
         self.backend = item.backend
         self._isShortcut = item.isShortcut
         self.remoteState = item.state
+        self.usesFlClash = item.usesFlClash ?? false
         super.init()
         self.isTakeoverAllowed = item.isTakeoverAllowed
         // kept out of the registry of this Mac's own virtual machines, which can have the same IDs, as
@@ -495,6 +498,9 @@ class VMRemoteData: VMData {
     func update(fromRemoteItem item: UTMRemoteMessageServer.VirtualMachineInformation, server: UTMRemoteClient.Remote) {
         _isShortcut = item.isShortcut
         remoteState = item.state
+        if let usesFlClash = item.usesFlClash {
+            self.usesFlClash = usesFlClash
+        }
         isTakeoverAllowed = item.isTakeoverAllowed
         updateName(item.name)
         if let entry = registryEntry {
@@ -513,6 +519,7 @@ class VMRemoteData: VMData {
         self.backend = item.backend
         self._isShortcut = item.isShortcut
         self.remoteState = item.state
+        self.usesFlClash = item.usesFlClash ?? false
         self.existingWrapped = existingWrapped
         super.init()
         self.isTakeoverAllowed = item.isTakeoverAllowed

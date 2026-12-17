@@ -44,6 +44,7 @@ struct UTMRemoteAppleDisplayView: View {
     @State private var floatingKeyboardOffset = CGSize.zero
     @State private var isToolbarExpanded = false
     @State private var showingFlClash = false
+    @State private var keyReleaseGeneration = 0
     /// What the latest copy or paste did, shown for a moment below the buttons.
     @State private var shownClipboardNote: UTMRemoteAppleDisplay.ClipboardNote?
     @Environment(\.scenePhase) private var scenePhase
@@ -80,7 +81,7 @@ struct UTMRemoteAppleDisplayView: View {
         .background(LandscapeWhenClosed())
         .statusBarHidden()
         .sheet(isPresented: $showingFlClash) {
-            UTMRemoteFlClash(server: display.server, id: display.id, name: display.name) { showingFlClash = false }
+            UTMRemoteFlClash(server: { [weak display] in display?.server }, id: display.id, name: display.name) { showingFlClash = false }
         }
         .onChange(of: frameRate) { newValue in
             Task {
@@ -99,6 +100,15 @@ struct UTMRemoteAppleDisplayView: View {
         .onChange(of: scenePhase) { phase in
             if phase != .active {
                 // a key held now may never be released
+                keyboard.reset()
+                keyReleaseGeneration &+= 1
+                display.stopKeyRepeat()
+            }
+        }
+        .onChange(of: display.recovery) { recovery in
+            if recovery != nil {
+                keyboard.reset()
+                keyReleaseGeneration &+= 1
                 display.stopKeyRepeat()
             }
         }
@@ -170,7 +180,7 @@ struct UTMRemoteAppleDisplayView: View {
 
     /// The picture, and while it comes back, the last one shown before, with a note that says why.
     private func remoteScreen(showsCursor: Bool) -> some View {
-        DisplayRepresentable(display: display, showsCursor: showsCursor, isTouchScreen: isTouchScreen)
+        DisplayRepresentable(display: display, showsCursor: showsCursor, isTouchScreen: isTouchScreen, releaseGeneration: keyReleaseGeneration)
             .overlay {
                 if let recovery = display.recovery {
                     ZStack {
@@ -246,7 +256,7 @@ struct UTMRemoteAppleDisplayView: View {
             Label("Keyboard", systemImage: "keyboard")
         }
         Menu {
-            if display.server.capabilities?.contains(.hasFlClashControls) == true {
+            if display.usesFlClash && display.server.capabilities?.contains(.hasFlClashControls) == true {
                 Button { showingFlClash = true } label: { Label("FlClash…", systemImage: "network") }
                 Divider()
             }
@@ -714,6 +724,7 @@ private struct DisplayRepresentable: UIViewRepresentable {
     /// Whether to draw the pointer: a trackpad moves it without touching the picture.
     let showsCursor: Bool
     let isTouchScreen: Bool
+    let releaseGeneration: Int
 
     func makeUIView(context: Context) -> RemoteAppleDisplayUIView {
         RemoteAppleDisplayUIView(display: display)
@@ -723,12 +734,18 @@ private struct DisplayRepresentable: UIViewRepresentable {
         view.videoSize = display.size
         view.showsCursor = showsCursor
         view.isTouchScreen = isTouchScreen
+        if view.releaseGeneration != releaseGeneration {
+            view.releaseGeneration = releaseGeneration
+            view.releaseAllHardwareKeys()
+        }
     }
 }
 
 private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
     private let display: UTMRemoteAppleDisplay
     private var dragButtons = 0
+    private var pressedHardwareKeys: Set<Int> = []
+    var releaseGeneration = 0
     /// As on a touch screen, a finger drags and holding it right-clicks. Otherwise a finger moves the
     /// pointer, and holding it first makes it drag.
     var isTouchScreen = true
@@ -916,6 +933,24 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
         // a hardware keyboard works without showing the software one
         if window != nil {
             becomeFirstResponder()
+        } else {
+            releaseAllHardwareKeys()
+        }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        releaseAllHardwareKeys()
+        return super.resignFirstResponder()
+    }
+
+    func releaseAllHardwareKeys() {
+        guard !pressedHardwareKeys.isEmpty else {
+            return
+        }
+        let held = pressedHardwareKeys
+        pressedHardwareKeys.removeAll()
+        for scanCode in held {
+            display.key(scanCode, isDown: false)
         }
     }
 
@@ -961,6 +996,7 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
             guard scanCode != 0 else {
                 return true
             }
+            pressedHardwareKeys.insert(scanCode)
             display.key(scanCode, isDown: true)
             return false
         }
@@ -978,6 +1014,7 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
             guard scanCode != 0 else {
                 return true
             }
+            pressedHardwareKeys.remove(scanCode)
             display.key(scanCode, isDown: false)
             return false
         }
@@ -1062,7 +1099,7 @@ struct UTMRemoteAppleVMControlsView: View {
                 case .started:
                     Button {
                         perform { server in
-                            let display = UTMRemoteAppleDisplay(id: vm.id, name: vm.detailsTitleLabel, server: server)
+                            let display = UTMRemoteAppleDisplay(id: vm.id, name: vm.detailsTitleLabel, server: server, usesFlClash: vm.usesFlClash)
                             try await display.open(frameRate: frameRate, bitrate: bitrate)
                             guard isVisible else {
                                 display.close()
@@ -1126,6 +1163,9 @@ struct UTMRemoteAppleVMControlsView: View {
             }
             vm.isTakeoverAllowed = item.isTakeoverAllowed
             vm.remoteState = item.state
+            if let usesFlClash = item.usesFlClash {
+                vm.usesFlClash = usesFlClash
+            }
         } catch {
             logger.debug("Failed to get the state of \(vm.id) from the Mac: \(error)")
         }

@@ -184,21 +184,9 @@ actor UTMRemoteServer {
         while !Task.isCancelled {
             let started = Date()
             do {
-                for try await connection in Connection.advertise(on: port, forServiceType: service, txtRecord: metadata, connectionQueue: connectionQueue, identity: keyManager.identity) {
-                    let connection = try? await Connection(connection: connection, connectionQueue: connectionQueue) { connection, error in
-                        Task {
-                            guard let fingerprint = connection.fingerprint else {
-                                return
-                            }
-                            if !(error is NWError) {
-                                // connection errors are too noisy
-                                await self.notifyError(error)
-                            }
-                            await self.disconnect(fingerprint, ifEstablishedWith: connection.connection)
-                        }
-                    }
-                    if let connection = connection {
-                        await newRemoteConnection(connection)
+                for try await rawConnection in Connection.advertise(on: port, forServiceType: service, txtRecord: metadata, connectionQueue: connectionQueue, identity: keyManager.identity) {
+                    Task {
+                        await self.acceptLocalConnection(rawConnection)
                     }
                 }
                 // the listener was cancelled: the server is stopping
@@ -216,6 +204,35 @@ actor UTMRemoteServer {
                 logger.debug("server listener failed: \(error); listening again in \(delay) s")
                 try? await Task.sleep(nanoseconds: UInt64(delay) * NSEC_PER_SEC)
             }
+        }
+    }
+
+    /// Completes the TLS handshake of an accepted local connection off the listener loop, cancelling it if it
+    /// stalls so one half-open socket cannot block other clients from connecting.
+    private func acceptLocalConnection(_ rawConnection: NWConnection) async {
+        let deadline = Task {
+            try await Task.sleep(nanoseconds: 15 * NSEC_PER_SEC)
+            if rawConnection.state != .ready {
+                rawConnection.cancel()
+            }
+        }
+        defer {
+            deadline.cancel()
+        }
+        let connection = try? await Connection(connection: rawConnection, connectionQueue: connectionQueue) { connection, error in
+            Task {
+                guard let fingerprint = connection.fingerprint else {
+                    return
+                }
+                if !(error is NWError) {
+                    // connection errors are too noisy
+                    await self.notifyError(error)
+                }
+                await self.disconnect(fingerprint, ifEstablishedWith: connection.connection)
+            }
+        }
+        if let connection = connection {
+            await newRemoteConnection(connection)
         }
     }
 
@@ -253,6 +270,7 @@ actor UTMRemoteServer {
             await state.block(fingerprint)
             connection.close()
         } else {
+            pendingConnections[fingerprint]?.close()
             pendingConnections[fingerprint] = connection
             await notifyNewConnection(remoteAddress: remoteAddress, fingerprint: fingerprint, isUnknown: true)
         }
@@ -396,9 +414,9 @@ actor UTMRemoteServer {
             for (vm, session) in sessions {
                 if session.client?.id == remote.id {
                     session.client = nil
-                }
-                group.addTask {
-                    try? await vm.wrapped?.pause()
+                    group.addTask {
+                        try? await vm.wrapped?.pause()
+                    }
                 }
             }
             await group.waitForAll()
@@ -413,16 +431,18 @@ actor UTMRemoteServer {
         await withErrorNotification {
             let remote = Remote(connection: connection.connection)
             let local = Local(server: self, client: remote)
-            let peer = Peer(connection: connection, localInterface: local)
+            let peer = UTMRemotePeer(connection: connection, localInterface: local)
             remote.peer = peer
             do {
-                try await remote.handshake()
+                try await UTMRemoteClient.withDeadline(15) {
+                    try await remote.handshake()
+                }
             } catch {
+                peer.close()
                 if let error = error as? NWError, case .posix(let code) = error, code == .ECONNRESET {
                     // if the user canceled the connection, we don't do anything
                     throw ServerError.silentError(error)
                 }
-                peer.close()
                 throw error
             }
             // a client that reconnects replaces its previous connection, which may not be noticed as closed yet
@@ -1019,6 +1039,7 @@ extension UTMRemoteServer {
                     let vm = try findVM(withId: id, allowNotLoaded: true)
                     let mountedDrives = vm.registryEntry?.externalDrives.mapValues({ $0.path }) ?? [:]
                     let isTakeoverAllowed = data.vmWindows[vm] is VMRemoteSessionState && (vm.state == .started || vm.state == .paused)
+                    let usesFlClash = (vm.wrapped as? any UTMFlClashMachine)?.flClashSettings != nil
                     return M.VirtualMachineInformation(id: vm.id,
                                                        name: vm.detailsTitleLabel,
                                                        path: vm.pathUrl.path,
@@ -1029,7 +1050,8 @@ extension UTMRemoteServer {
                                                        // streamed display, which clients offer only for that backend
                                                        backend: vm.wrapped is UTMQemuVirtualMachine ? .qemu : vm.wrapped is any UTMRemoteDisplayableVirtualMachine ? .apple : .unknown,
                                                        state: vm.wrapped?.state ?? .stopped,
-                                                       mountedDrives: mountedDrives)
+                                                       mountedDrives: mountedDrives,
+                                                       usesFlClash: usesFlClash)
                 }
             }.value
             return .init(informations: informations)
@@ -1221,7 +1243,7 @@ extension UTMRemoteServer {
 extension UTMRemoteServer {
     class Remote: Identifiable {
         typealias M = UTMRemoteMessageClient
-        fileprivate(set) var peer: Peer<UTMRemoteMessageServer>!
+        fileprivate(set) var peer: UTMRemotePeer<UTMRemoteMessageServer>!
         fileprivate let connection: NWConnection
         let id = UUID()
         /// Displays of Apple virtual machines this client has open, by virtual machine
@@ -1247,7 +1269,8 @@ extension UTMRemoteServer {
                 throw UTMRemoteDisplayError.notAppleVirtualMachine
             }
             closeDisplay(of: vm.id)
-            let session = try UTMRemoteDisplaySession(vm: wrapped, id: vm.id, request: request, peer: peer) { [weak self] session in
+            let isRelayed = UTMRemoteRelaySession.session(of: connection) != nil
+            let session = try UTMRemoteDisplaySession(vm: wrapped, id: vm.id, request: request, peer: peer, isRelayed: isRelayed) { [weak self] session in
                 if self?.displaySessions[session.vmID] === session {
                     self?.displaySessions.removeValue(forKey: session.vmID)
                 }

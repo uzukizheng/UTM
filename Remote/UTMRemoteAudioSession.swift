@@ -65,20 +65,24 @@ final class UTMRemoteAudioSession {
     private static let packetsPerMessage = 2
     /// Messages that may wait for their reply before sound is dropped: about half a second.
     private static let maximumUnacknowledged = 12
+    /// How long any audio message may remain unacknowledged before recording stops so a backgrounded or vanished
+    /// client does not leave the Mac muted indefinitely, even if the virtual machine later falls silent.
+    private static let stallTimeout: UInt64 = 12_000_000_000
     static let bitrate = 128_000
 
     private let vmID: UUID
-    private let peer: Peer<UTMRemoteMessageServer>
+    private let peer: UTMRemotePeer<UTMRemoteMessageServer>
     private var stopCapture: (() -> Void)?
     private var pending: [Data] = []
     private var sequence: UInt32 = 0
     private var unacknowledged = 0
+    private var unacknowledgedTimes: [UInt32: UInt64] = [:]
     private var messagesDropped = 0
     private var failure: String?
     private var captureDiagnostics: (() -> [String: Any])?
 
     /// Sends the sound Virtualization's processes play, which is where Apple VMs play theirs.
-    convenience init(vmID: UUID, peer: Peer<UTMRemoteMessageServer>) throws {
+    convenience init(vmID: UUID, peer: UTMRemotePeer<UTMRemoteMessageServer>) throws {
         guard #available(macOS 14.2, *) else {
             throw UTMRemoteAudioError.unsupportedSystem
         }
@@ -86,7 +90,7 @@ final class UTMRemoteAudioSession {
     }
 
     /// Sends the sound of a source.
-    init(vmID: UUID, peer: Peer<UTMRemoteMessageServer>, source: UTMRemoteAudioSource) throws {
+    init(vmID: UUID, peer: UTMRemotePeer<UTMRemoteMessageServer>, source: UTMRemoteAudioSource) throws {
         self.vmID = vmID
         self.peer = peer
         let sampleRate = source.sampleRate
@@ -107,8 +111,20 @@ final class UTMRemoteAudioSession {
     }
 
     func stop() {
+        unacknowledgedTimes.removeAll()
         stopCapture?()
         stopCapture = nil
+    }
+
+    /// Stops recording if an audio packet has gone unacknowledged past `stallTimeout`, restoring the Mac's sound.
+    func checkStalled(now: UInt64 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) {
+        guard stopCapture != nil,
+              let oldest = unacknowledgedTimes.values.min(),
+              now &- oldest > Self.stallTimeout else {
+            return
+        }
+        failure = NSLocalizedString("The client stopped acknowledging sound.", comment: "UTMRemoteAudioSession")
+        stop()
     }
 
     /// What the sound has done so far, for the display's diagnostics.
@@ -134,21 +150,36 @@ final class UTMRemoteAudioSession {
             pending.removeFirst(batch.count)
             guard unacknowledged < Self.maximumUnacknowledged else {
                 messagesDropped += 1
+                checkStalled()
+                if stopCapture == nil {
+                    return
+                }
                 continue
             }
-            let request = Client.DisplayAudio.Request(id: vmID, sequence: sequence, sampleRate: sampleRate, channels: channels, magicCookie: magicCookie, packets: batch)
+            let packetSequence = sequence
+            let request = Client.DisplayAudio.Request(id: vmID, sequence: packetSequence, sampleRate: sampleRate, channels: channels, magicCookie: magicCookie, packets: batch)
+            let encoded: Data
+            do {
+                encoded = try request.encode()
+            } catch {
+                failure = error.localizedDescription
+                stop()
+                return
+            }
             sequence &+= 1
             unacknowledged += 1
-            let peer = peer
+            unacknowledgedTimes[packetSequence] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let reply = peer.enqueuePreencoded(id: Client.DisplayAudio.id.rawValue, data: encoded)
             Task {
                 do {
-                    _ = try await Client.DisplayAudio.send(request, to: peer)
+                    _ = try await reply.wait()
                 } catch {
                     // the client cannot take sound: stop recording, which also gives the Mac its sound back
                     self.failure = error.localizedDescription
                     self.stop()
                 }
-                self.unacknowledged -= 1
+                self.unacknowledgedTimes.removeValue(forKey: packetSequence)
+                self.unacknowledged = max(0, self.unacknowledged - 1)
             }
         }
     }

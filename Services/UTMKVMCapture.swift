@@ -75,7 +75,8 @@ final class UTMKVMCapture: NSObject {
     private static let comparisonTime: UInt64 = 2_000_000_000
 
     /// Guarded by `frameLock`
-    private var _soundHandler: (@Sendable (CMSampleBuffer) -> Void)?
+    private static let defaultSoundHandlerID = UUID()
+    private var _soundHandlers: [UUID: @Sendable (CMSampleBuffer) -> Void] = [:]
     private var _frameHandler: (@Sendable (CMSampleBuffer) -> Void)?
     private var _lastImageBuffer: CVImageBuffer?
     private var _generation: UInt64 = 0
@@ -108,15 +109,34 @@ final class UTMKVMCapture: NSObject {
             defer {
                 frameLock.unlock()
             }
-            return _soundHandler
+            return _soundHandlers[Self.defaultSoundHandlerID]
         }
 
         set {
-            frameLock.lock()
-            _soundHandler = newValue
-            frameLock.unlock()
-            soundPreview?.volume = newValue == nil ? 1 : 0
+            setSoundHandler(newValue, for: Self.defaultSoundHandlerID)
         }
+    }
+
+    /// Registers or removes a sound handler for one remote display session so multiple clients can listen at once
+    /// without cutting each other off.
+    func setSoundHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?, for id: UUID) {
+        let hasListeners: Bool
+        frameLock.lock()
+        if let handler = handler {
+            _soundHandlers[id] = handler
+        } else {
+            _soundHandlers.removeValue(forKey: id)
+        }
+        hasListeners = !_soundHandlers.isEmpty
+        frameLock.unlock()
+        soundPreview?.volume = hasListeners ? 0 : 1
+    }
+
+    private func clearAllSoundHandlers() {
+        frameLock.lock()
+        _soundHandlers.removeAll()
+        frameLock.unlock()
+        soundPreview?.volume = 1
     }
 
     /// Called once on the main thread if the device goes away or stops while running.
@@ -235,7 +255,7 @@ final class UTMKVMCapture: NSObject {
         onDisconnect = nil
         frameHandler = nil
         videoOutput.setSampleBufferDelegate(nil, queue: nil)
-        soundHandler = nil
+        clearAllSoundHandlers()
         soundOutput.setSampleBufferDelegate(nil, queue: nil)
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
@@ -296,7 +316,12 @@ final class UTMKVMCapture: NSObject {
 extension UTMKVMCapture: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === soundOutput {
-            soundHandler?(sampleBuffer)
+            frameLock.lock()
+            let handlers = Array(_soundHandlers.values)
+            frameLock.unlock()
+            for handler in handlers {
+                handler(sampleBuffer)
+            }
             return
         }
         let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)

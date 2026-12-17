@@ -194,7 +194,7 @@ actor UTMRemoteClient {
             throw ConnectionError.fingerprintMismatch(fingerprint)
         }
         try Task.checkCancellation()
-        let peer = Peer(connection: connection, localInterface: local)
+        let peer = UTMRemotePeer(connection: connection, localInterface: local)
         let remote = Remote(peer: peer, connection: connection.connection, host: host, isRelayed: isRelayed)
         let (isAuthenticated, device) = try await remote.handshake(password: server.password)
         if !isAuthenticated {
@@ -611,7 +611,7 @@ extension UTMRemoteClient {
 extension UTMRemoteClient {
     class Remote {
         typealias M = UTMRemoteMessageServer
-        private let peer: Peer<UTMRemoteMessageClient>
+        private let peer: UTMRemotePeer<UTMRemoteMessageClient>
         /// The connection `peer` runs on.
         private let connection: NWConnection
         let host: String
@@ -626,7 +626,7 @@ extension UTMRemoteClient {
             requests.isClosed
         }
 
-        init(peer: Peer<UTMRemoteMessageClient>, connection: NWConnection, host: String, isRelayed: Bool = false) {
+        init(peer: UTMRemotePeer<UTMRemoteMessageClient>, connection: NWConnection, host: String, isRelayed: Bool = false) {
             self.peer = peer
             self.connection = connection
             self.host = host
@@ -763,8 +763,8 @@ extension UTMRemoteClient {
             try await _changePointerTypeVirtualMachine(parameters: .init(id: id, isTabletMode: tablet))
         }
 
-        func openDisplay(id: UUID, codecs: [String], maxWidth: Int, maxHeight: Int, frameRate: Int) async throws -> M.OpenDisplay.Reply {
-            try await send(M.OpenDisplay.self, .init(id: id, codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, frameRate: frameRate))
+        func openDisplay(id: UUID, codecs: [String], maxWidth: Int, maxHeight: Int, frameRate: Int, bitrate: Int? = nil) async throws -> M.OpenDisplay.Reply {
+            try await send(M.OpenDisplay.self, .init(id: id, codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, frameRate: frameRate, bitrate: bitrate))
         }
 
         func closeDisplay(id: UUID) async throws {
@@ -965,7 +965,7 @@ extension UTMRemoteClient {
     /// finish alone.
     static func withDeadline<T>(_ seconds: Double, _ request: @escaping () async throws -> T) async throws -> T {
         let result = FirstResult<T>()
-        Task {
+        let work = Task {
             do {
                 result.resume(with: .success(try await request()))
             } catch {
@@ -978,6 +978,7 @@ extension UTMRemoteClient {
         }
         defer {
             deadline.cancel()
+            work.cancel()
         }
         return try await result.value
     }
@@ -1007,12 +1008,15 @@ private final class PendingRequests: @unchecked Sendable {
         defer {
             remove(id)
         }
-        Task {
+        let task = Task {
             do {
                 result.resume(with: .success(try await request()))
             } catch {
                 result.resume(with: .failure(error))
             }
+        }
+        defer {
+            task.cancel()
         }
         return try await result.value
     }

@@ -103,8 +103,9 @@ extension UTMKVMVirtualMachine: UTMRemoteDisplayableVirtualMachine {
         guard let capture = capture, let format = capture.soundFormat else {
             throw UTMKVMVirtualMachineError.soundUnavailable
         }
+        let listenerID = UUID()
         return try UTMKVMRemoteAudio(sampleRate: format.sampleRate, channels: format.channels, bitrate: bitrate) { [weak capture] handler in
-            capture?.soundHandler = handler
+            capture?.setSoundHandler(handler, for: listenerID)
         }
     }
 }

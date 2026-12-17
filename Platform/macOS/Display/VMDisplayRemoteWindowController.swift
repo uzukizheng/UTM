@@ -180,7 +180,7 @@ class VMDisplayRemoteWindowController: VMDisplayWindowController {
         guard remoteDisplay == nil, let remoteVM = remoteVM else {
             return
         }
-        let display = UTMRemoteAppleDisplay(id: remoteVM.id, name: remoteVM.name, server: remoteVM.server)
+        let display = UTMRemoteAppleDisplay(id: remoteVM.id, name: remoteVM.name, server: remoteVM.server, usesFlClash: remoteVM.usesFlClash)
         remoteDisplay = display
         remoteView.display = display
         display.$size.sink { [weak self] size in

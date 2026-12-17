@@ -17,7 +17,13 @@
 import Foundation
 import SwiftConnect
 
-enum UTMRemoteMessageServer: UInt8, MessageID {
+protocol UTMRemoteOrderedMessageID: MessageID, Sendable {
+    /// Whether incoming requests of this kind must be handled in arrival order on the stream lane
+    /// rather than concurrently with slow control RPCs.
+    var isOrderedStreamMessage: Bool { get }
+}
+
+enum UTMRemoteMessageServer: UInt8, UTMRemoteOrderedMessageID {
     static let version = 1
     case serverHandshake
     case listVirtualMachines
@@ -50,10 +56,19 @@ enum UTMRemoteMessageServer: UInt8, MessageID {
     case copyDisplayClipboard
     case sendDisplayKeys
     case flClashControl
+
+    var isOrderedStreamMessage: Bool {
+        switch self {
+        case .sendDisplayPointer, .sendDisplayScroll, .sendDisplayKey, .sendDisplayText, .sendDisplayKeys:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 
-enum UTMRemoteMessageClient: UInt8, MessageID {
+enum UTMRemoteMessageClient: UInt8, UTMRemoteOrderedMessageID {
     static let version = 1
     case clientHandshake
     case listHasChanged
@@ -66,6 +81,17 @@ enum UTMRemoteMessageClient: UInt8, MessageID {
     case displayDidClose
     case displayAudio
     case displayClipboardDidCopy
+
+    var isOrderedStreamMessage: Bool {
+        switch self {
+        case .mountedDrivesHasChanged, .virtualMachineDidTransition,
+             .displayFrame, .displayDidChangeFormat, .displayDidClose, .displayAudio:
+            return true
+        case .clientHandshake, .listHasChanged, .qemuConfigurationHasChanged,
+             .virtualMachineDidError, .displayClipboardDidCopy:
+            return false
+        }
+    }
 }
 
 extension UTMRemoteMessageServer {
@@ -95,6 +121,7 @@ extension UTMRemoteMessageServer {
         let backend: UTMBackend
         let state: UTMVirtualMachineState
         let mountedDrives: [String: String]
+        var usesFlClash: Bool? = nil
     }
 
     struct ListVirtualMachines: Message {
@@ -360,6 +387,8 @@ extension UTMRemoteMessageServer {
             let maxHeight: Int
             /// Most frames a second the client wants.
             let frameRate: Int
+            /// Target bitrate in bits a second; 0 or nil lets the Mac adapt it to the link.
+            var bitrate: Int? = nil
         }
 
         struct Reply: Serializable, Codable {
@@ -369,6 +398,8 @@ extension UTMRemoteMessageServer {
             /// Whether text can be copied and pasted through the Mac's clipboard, as a macOS guest with clipboard
             /// sharing on allows; nil from a Mac that cannot.
             let canShareClipboard: Bool?
+            /// Whether this virtual machine is running in FlClash network mode; nil from an older server.
+            var usesFlClash: Bool? = nil
         }
     }
 
@@ -614,41 +645,6 @@ extension UTMRemoteMessageClient {
         struct Reply: Serializable, Codable {}
     }
 
-    /// Authenticated VM controls. Only display metadata crosses the wire.
-    struct FlClashControl: Message {
-        static let id = UTMRemoteMessageServer.flClashControl
-        enum Action: Codable {
-            case groups
-            case select(group: String, node: String, reconnect: Bool)
-            case delay(group: String, node: String)
-            case connections
-            case disconnect(UInt64)
-            case profiles
-            case use(UUID)
-            case reload
-            case update(UUID)
-        }
-
-        struct Request: Serializable, Codable {
-            let id: UUID
-            let action: Action
-        }
-
-        struct Profile: Codable, Identifiable {
-            let id: UUID
-            let name: String
-            let active: Bool
-            let canUpdate: Bool
-        }
-
-        struct Reply: Serializable, Codable {
-            var groups: [UTMFlClashGroup]?
-            var delay: Int?
-            var profiles: [Profile]?
-            var connections: UTMFlClashConnections?
-        }
-    }
-
     // MARK: - Displays of Apple virtual machines
 
     /// One encoded frame of an open display. The client's reply acknowledges it: the server keeps
@@ -821,5 +817,354 @@ private struct BigEndianReader {
             position = data.endIndex
         }
         return data[position...]
+    }
+}
+
+// MARK: - Non-blocking multiplexed peer
+
+enum UTMRemotePeerError: LocalizedError {
+    case connectionClosed
+
+    var errorDescription: String? {
+        switch self {
+        case .connectionClosed:
+            return NSLocalizedString("The connection to the Mac was closed.", comment: "UTMRemotePeer")
+        }
+    }
+}
+
+/// Wire-compatible replacement for `SwiftConnect.Peer` that:
+/// 1. Resolves `.response` frames immediately in the reader loop so re-entrant RPCs (such as
+///    `listHasChanged` fetching `getVirtualMachineInformation`) never self-deadlock.
+/// 2. Separates ordered real-time media/input frames from concurrent control RPCs so slow calls
+///    (such as FlClash delay probes or disk queries) never stall video/audio ACKs or heartbeats.
+/// 3. Enqueues outbound packets synchronously under a lock into a single FIFO writer task so
+///    video frames and audio packets never overtake each other across unstructured `Task` hops.
+/// 4. Fails all pending continuations when the underlying stream ends cleanly or with an error.
+fileprivate struct UTMRemotePeerFlag: OptionSet {
+    let rawValue: UInt8
+
+    static let none = UTMRemotePeerFlag([])
+    static let response = UTMRemotePeerFlag(rawValue: 1 << 0)
+    static let error = UTMRemotePeerFlag(rawValue: 1 << 1)
+}
+
+final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendable {
+    struct EnqueuedReply: Sendable {
+        fileprivate let state: State
+        fileprivate let token: Int
+
+        func wait() async throws -> Data {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    state.awaitReply(token: token, continuation: continuation)
+                }
+            } onCancel: {
+                state.cancel(token: token)
+            }
+        }
+    }
+
+    private struct OrderedRequest: Sendable {
+        let message: LocalID
+        let token: Int
+        let payload: Data
+    }
+
+    fileprivate final class State: @unchecked Sendable {
+        private enum Slot {
+            case pending
+            case waiting(CheckedContinuation<Data, Error>)
+            case completed(Result<Data, Error>)
+        }
+
+        private let lock = NSLock()
+        private var nextToken: Int = 1
+        private var slots: [Int: Slot] = [:]
+        private var closedError: Error?
+        private let outboundContinuation: AsyncStream<Data>.Continuation
+
+        init(outboundContinuation: AsyncStream<Data>.Continuation) {
+            self.outboundContinuation = outboundContinuation
+        }
+
+        func enqueueRequest(id: UInt8, payload: Data) -> Int {
+            lock.lock()
+            let token = nextToken
+            nextToken += 1
+            if let closedError = closedError {
+                slots[token] = .completed(.failure(closedError))
+                lock.unlock()
+                return token
+            }
+            slots[token] = .pending
+            let frame = UTMRemotePeer.encodeFrame(id: id, flags: .none, token: token, payload: payload)
+            outboundContinuation.yield(frame)
+            lock.unlock()
+            return token
+        }
+
+        func enqueueResponse(id: UInt8, flags: UTMRemotePeerFlag, token: Int, payload: Data) {
+            let frame = UTMRemotePeer.encodeFrame(id: id, flags: flags, token: token, payload: payload)
+            lock.lock()
+            if closedError == nil {
+                outboundContinuation.yield(frame)
+            }
+            lock.unlock()
+        }
+
+        func awaitReply(token: Int, continuation: CheckedContinuation<Data, Error>) {
+            lock.lock()
+            switch slots[token] {
+            case .completed(let result):
+                slots.removeValue(forKey: token)
+                lock.unlock()
+                continuation.resume(with: result)
+            case .pending:
+                if let closedError = closedError {
+                    slots.removeValue(forKey: token)
+                    lock.unlock()
+                    continuation.resume(throwing: closedError)
+                } else {
+                    slots[token] = .waiting(continuation)
+                    lock.unlock()
+                }
+            case .waiting, .none:
+                lock.unlock()
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+
+        func complete(token: Int, with result: Result<Data, Error>) throws {
+            lock.lock()
+            guard token > 0 && token < nextToken else {
+                lock.unlock()
+                throw PeerError.invalidToken
+            }
+            switch slots[token] {
+            case .waiting(let continuation):
+                slots.removeValue(forKey: token)
+                lock.unlock()
+                continuation.resume(with: result)
+            case .pending:
+                slots[token] = .completed(result)
+                lock.unlock()
+            case .completed, .none:
+                // Already timed out or cancelled locally; ignore the late reply.
+                lock.unlock()
+            }
+        }
+
+        func cancel(token: Int) {
+            lock.lock()
+            let waiting: CheckedContinuation<Data, Error>?
+            switch slots.removeValue(forKey: token) {
+            case .waiting(let continuation):
+                waiting = continuation
+            case .pending, .completed, .none:
+                waiting = nil
+            }
+            lock.unlock()
+            waiting?.resume(throwing: CancellationError())
+        }
+
+        func failAll(with error: Error) {
+            lock.lock()
+            if closedError == nil {
+                closedError = error
+            }
+            let finalError = closedError ?? error
+            var continuations: [CheckedContinuation<Data, Error>] = []
+            for (token, slot) in slots {
+                switch slot {
+                case .waiting(let continuation):
+                    continuations.append(continuation)
+                    slots.removeValue(forKey: token)
+                case .pending:
+                    slots[token] = .completed(.failure(finalError))
+                case .completed:
+                    break
+                }
+            }
+            outboundContinuation.finish()
+            lock.unlock()
+            for continuation in continuations {
+                continuation.resume(throwing: finalError)
+            }
+        }
+    }
+
+    private let state: State
+    private let closeTransport: @Sendable () -> Void
+    private let localInterface: any LocalInterface<LocalID>
+    private var readerTask: Task<Void, Never>?
+    private var writerTask: Task<Void, Never>?
+    private var orderedWorkerTask: Task<Void, Never>?
+
+    convenience init(connection: Connection, localInterface: any LocalInterface<LocalID>) {
+        self.init(
+            incoming: connection.data,
+            send: { try await connection.send(data: $0) },
+            close: { connection.close() },
+            localInterface: localInterface
+        )
+    }
+
+    init(
+        incoming: AsyncThrowingStream<Data, Error>,
+        send: @escaping @Sendable (Data) async throws -> Void,
+        close: @escaping @Sendable () -> Void,
+        localInterface: any LocalInterface<LocalID>
+    ) {
+        let (outboundStream, outboundContinuation) = AsyncStream<Data>.makeStream()
+        let (orderedStream, orderedContinuation) = AsyncStream<OrderedRequest>.makeStream()
+        let state = State(outboundContinuation: outboundContinuation)
+        self.state = state
+        self.closeTransport = close
+        self.localInterface = localInterface
+
+        writerTask = Task {
+            for await frame in outboundStream {
+                do {
+                    try await send(frame)
+                } catch {
+                    state.failAll(with: error)
+                    close()
+                    break
+                }
+            }
+        }
+
+        orderedWorkerTask = Task { [localInterface] in
+            for await item in orderedStream {
+                await Self.dispatchRequest(item.message, payload: item.payload, token: item.token, localInterface: localInterface, state: state)
+            }
+        }
+
+        readerTask = Task { [localInterface] in
+            var exitError: Error = UTMRemotePeerError.connectionClosed
+            do {
+                for try await var data in incoming {
+                    do {
+                        guard let id = data.popFirst(), let rawFlags = data.popFirst() else {
+                            throw PeerError.invalidMessage
+                        }
+                        let flags = UTMRemotePeerFlag(rawValue: rawFlags)
+                        let token = try Self.decodeULEB128(&data)
+                        if flags.contains(.response) {
+                            if flags.contains(.error) {
+                                let message = String(data: data, encoding: .utf8) ?? ""
+                                try state.complete(token: token, with: .failure(PeerError.errorMessage(message)))
+                            } else {
+                                try state.complete(token: token, with: .success(data))
+                            }
+                        } else {
+                            guard let message = LocalID(rawValue: id) else {
+                                throw PeerError.unsupportedMessage(id)
+                            }
+                            let payload = Data(data)
+                            if message.isOrderedStreamMessage {
+                                orderedContinuation.yield(OrderedRequest(message: message, token: token, payload: payload))
+                            } else {
+                                Task {
+                                    await Self.dispatchRequest(message, payload: payload, token: token, localInterface: localInterface, state: state)
+                                }
+                            }
+                        }
+                    } catch {
+                        localInterface.handle(error: error)
+                    }
+                }
+            } catch {
+                exitError = error
+            }
+            orderedContinuation.finish()
+            state.failAll(with: exitError)
+        }
+    }
+
+    func close() {
+        state.failAll(with: UTMRemotePeerError.connectionClosed)
+        closeTransport()
+        readerTask?.cancel()
+        writerTask?.cancel()
+        orderedWorkerTask?.cancel()
+    }
+
+    /// Synchronously assigns a wire token and enqueues the pre-encoded payload into the FIFO outbound
+    /// stream in the caller's exact execution order.
+    func enqueuePreencoded(id: UInt8, data: Data) -> EnqueuedReply {
+        let token = state.enqueueRequest(id: id, payload: data)
+        return EnqueuedReply(state: state, token: token)
+    }
+
+    func sendWithReply(message: any MessageID, data: Data) async throws -> Data {
+        try await enqueuePreencoded(id: message.rawValue, data: data).wait()
+    }
+
+    private static func dispatchRequest(
+        _ message: LocalID,
+        payload: Data,
+        token: Int,
+        localInterface: any LocalInterface<LocalID>,
+        state: State
+    ) async {
+        do {
+            let response = try await localInterface.handle(message: message, data: payload)
+            state.enqueueResponse(id: message.rawValue, flags: .response, token: token, payload: response)
+        } catch {
+            let errorData = Data(error.localizedDescription.utf8)
+            state.enqueueResponse(id: message.rawValue, flags: [.response, .error], token: token, payload: errorData)
+        }
+    }
+
+    fileprivate static func encodeFrame(id: UInt8, flags: UTMRemotePeerFlag, token: Int, payload: Data) -> Data {
+        let tokenBytes = encodeULEB128(token)
+        var frame = Data(capacity: 2 + tokenBytes.count + payload.count)
+        frame.append(id)
+        frame.append(flags.rawValue)
+        frame.append(tokenBytes)
+        frame.append(payload)
+        return frame
+    }
+
+    private static func encodeULEB128(_ value: Int) -> Data {
+        precondition(value >= 0)
+        var bytes: [UInt8] = []
+        var copy = value
+        repeat {
+            var byte = UInt8(copy & 0x7F)
+            copy >>= 7
+            if copy != 0 {
+                byte |= 0x80
+            }
+            bytes.append(byte)
+        } while copy != 0
+        return Data(bytes)
+    }
+
+    private static func decodeULEB128(_ data: inout Data) throws -> Int {
+        var result = 0
+        var shift = 0
+        var index = data.startIndex
+        while true {
+            guard index < data.endIndex, shift <= MemoryLayout<Int>.size * 8 else {
+                throw PeerError.invalidMessage
+            }
+            let byte = data[index]
+            index += 1
+            result |= Int(byte & 0x7F) << shift
+            if byte & 0x80 == 0 {
+                data = data[index...]
+                return result
+            }
+            shift += 7
+        }
+    }
+}
+
+extension Message {
+    static func send(_ parameters: Request, to peer: UTMRemotePeer<some UTMRemoteOrderedMessageID>) async throws -> Reply {
+        try await .decode(peer.sendWithReply(message: Self.id, data: parameters.encode()))
     }
 }

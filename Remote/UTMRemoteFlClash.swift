@@ -49,10 +49,21 @@ struct UTMFlClashConnections: Codable {
 @MainActor
 struct UTMRemoteFlClash: View {
     typealias Control = UTMRemoteMessageServer.FlClashControl
-    let server: UTMRemoteClient.Remote
+    private let serverProvider: () -> UTMRemoteClient.Remote?
     let id: UUID
     let name: String
     let close: () -> Void
+
+    init(server: @escaping () -> UTMRemoteClient.Remote?, id: UUID, name: String, close: @escaping () -> Void) {
+        self.serverProvider = server
+        self.id = id
+        self.name = name
+        self.close = close
+    }
+
+    init(server: UTMRemoteClient.Remote, id: UUID, name: String, close: @escaping () -> Void) {
+        self.init(server: { server }, id: id, name: name, close: close)
+    }
 
     private enum Page { case nodes, profiles, connections }
     @State private var page = Page.nodes
@@ -62,11 +73,13 @@ struct UTMRemoteFlClash: View {
     @State private var search = ""
     @State private var pending = false
     @State private var failed = false
+    @State private var requestVersion = 0
+    @State private var activeTask: Task<Void, Never>?
+    @State private var delays: [String: [String: Int]] = [:]
+    @State private var testingDelays: Set<String> = []
     #if os(macOS)
     static let minimumWindowContentSize = NSSize(width: 440, height: 340)
-    @State private var requestVersion = 0
     #endif
-    @State private var delays: [String: [String: Int]] = [:]
 
     var body: some View {
         VStack(spacing: 12) {
@@ -74,9 +87,12 @@ struct UTMRemoteFlClash: View {
                 Image(systemName: "network").foregroundColor(.accentColor)
                 Text(verbatim: name).font(.headline).lineLimit(1)
                 Spacer()
-                if pending { ProgressView().controlSize(.small) }
+                if pending || !testingDelays.isEmpty { ProgressView().controlSize(.small) }
                 Button { refresh() } label: { Image(systemName: "arrow.clockwise") }.disabled(pending)
-                Button("Done", action: close).disabled(pending)
+                Button("Done") {
+                    activeTask?.cancel()
+                    close()
+                }
             }
             Picker("", selection: $page) {
                 Text("Nodes").tag(Page.nodes)
@@ -102,11 +118,16 @@ struct UTMRemoteFlClash: View {
         #if os(macOS)
         .frame(minWidth: Self.minimumWindowContentSize.width, maxWidth: .infinity,
                minHeight: Self.minimumWindowContentSize.height, maxHeight: .infinity)
+        #endif
         .task(id: page) {
             guard page == .connections else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: failed ? 5_000_000_000 : 1_000_000_000) } catch { return }
                 guard !pending else { continue }
+                guard let server = serverProvider() else {
+                    failed = true
+                    continue
+                }
                 let version = requestVersion
                 do {
                     let reply = try await UTMRemoteClient.withDeadline(10) {
@@ -122,10 +143,9 @@ struct UTMRemoteFlClash: View {
                 }
             }
         }
-        #endif
         .onAppear(perform: refresh)
+        .onDisappear { activeTask?.cancel() }
         .onChange(of: page) { _ in search = ""; refresh() }
-        .interactiveDismissDisabled(pending)
     }
 
     private func matches(_ text: String) -> Bool { search.isEmpty || text.localizedCaseInsensitiveContains(search) }
@@ -149,10 +169,15 @@ struct UTMRemoteFlClash: View {
                             }.contentShape(Rectangle())
                         }.disabled(!group.canSelect)
                         if !["REJECT","REJECT-DROP","PASS"].contains(node.name) {
-                            Button { send(.delay(group: group.name, node: node.name)) } label: {
-                                if let ms = delays[group.name]?[node.name] {
-                                    if ms >= 0 { Text(verbatim: "\(ms) ms") } else { Text("Failed") }
-                                } else { Image(systemName: "speedometer") }
+                            let delayKey = "\(group.name)\0\(node.name)"
+                            if testingDelays.contains(delayKey) {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Button { measureDelay(group: group.name, node: node.name) } label: {
+                                    if let ms = delays[group.name]?[node.name] {
+                                        if ms >= 0 { Text(verbatim: "\(ms) ms") } else { Text("Failed") }
+                                    } else { Image(systemName: "speedometer") }
+                                }
                             }
                         }
                     }
@@ -198,24 +223,68 @@ struct UTMRemoteFlClash: View {
         }
     }
 
+    private func measureDelay(group: String, node: String) {
+        let key = "\(group)\0\(node)"
+        guard !testingDelays.contains(key), let server = serverProvider() else {
+            if serverProvider() == nil { failed = true }
+            return
+        }
+        testingDelays.insert(key)
+        Task {
+            defer { testingDelays.remove(key) }
+            do {
+                let reply = try await UTMRemoteClient.withDeadline(10) {
+                    try await server.flClash(id: id, action: .delay(group: group, node: node))
+                }
+                guard !Task.isCancelled else { return }
+                delays[group, default: [:]][node] = reply.delay ?? -1
+            } catch {
+                if !Task.isCancelled {
+                    delays[group, default: [:]][node] = -1
+                }
+            }
+        }
+    }
+
     private func send(_ action: Control.Action) {
         guard !pending else { return }
-        #if os(macOS)
+        guard let server = serverProvider() else {
+            failed = true
+            return
+        }
         requestVersion &+= 1
-        #endif
+        let version = requestVersion
         pending = true
         failed = false
-        Task {
-            defer { pending = false }
+        let deadline: Double
+        switch action {
+        case .update, .reload, .use:
+            deadline = 30
+        default:
+            deadline = 15
+        }
+        activeTask?.cancel()
+        activeTask = Task {
+            defer {
+                if version == requestVersion {
+                    pending = false
+                }
+            }
             do {
-                let reply = try await UTMRemoteClient.withDeadline(50) {
+                let reply = try await UTMRemoteClient.withDeadline(deadline) {
                     try await server.flClash(id: id, action: action)
                 }
+                guard !Task.isCancelled, version == requestVersion else { return }
                 if let list = reply.groups { groups = list }
                 if let list = reply.profiles { profiles = list; delays.removeAll() }
                 if let list = reply.connections { rows = list.rows }
-                if case let .delay(group, node) = action { delays[group, default: [:]][node] = reply.delay }
-            } catch { failed = true }
+            } catch is CancellationError {
+                return
+            } catch {
+                if version == requestVersion {
+                    failed = true
+                }
+            }
         }
     }
 }

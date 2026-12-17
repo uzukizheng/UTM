@@ -345,13 +345,16 @@ class VMDisplayWindowController: NSWindowController, UTMVirtualMachineDelegate {
 
     var remoteFlClashServer: UTMRemoteClient.Remote? {
         guard let machine = vm as? any UTMRemoteVirtualMachine,
+              machine.usesFlClash,
               machine.server.capabilities?.contains(.hasFlClashControls) == true else { return nil }
         return machine.server
     }
 
     @objc func showFlClashNodes() {
         guard let vm, let window, flClashVM != nil || remoteFlClashServer != nil else { return }
-        VMFlClashWindows.shared.show(for: vm, beside: window, server: remoteFlClashServer)
+        VMFlClashWindows.shared.show(for: vm, beside: window) { [weak self] in
+            self?.remoteFlClashServer
+        }
     }
 
     func enterSuspended(isBusy busy: Bool) {

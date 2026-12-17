@@ -50,9 +50,30 @@ final class UTMRemoteAudioPlayer {
     private var run = 0
     private var nextSequence: UInt32?
     private var held: [UInt32: Sound] = [:]
+    private var needsEngineReconnect = false
+    private var observers: [NSObjectProtocol] = []
 
     init() {
         engine.attach(player)
+        observers.append(NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            self?.queue.async {
+                self?.needsEngineReconnect = true
+                self?.reset()
+            }
+        })
+        #if !os(macOS)
+        observers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: nil) { [weak self] _ in
+            self?.queue.async {
+                self?.reset()
+            }
+        })
+        #endif
+    }
+
+    deinit {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     func play(packets: [Data], sequence: UInt32, sampleRate: Double, channels: Int, magicCookie: Data) {
@@ -115,11 +136,16 @@ final class UTMRemoteAudioPlayer {
             return
         }
         let isNewFormat = encodedFormat?.sampleRate != sound.sampleRate || encodedFormat?.channelCount != AVAudioChannelCount(sound.channels)
-        if isNewFormat || (!sound.magicCookie.isEmpty && sound.magicCookie != magicCookie) {
+        if isNewFormat || needsEngineReconnect || (!sound.magicCookie.isEmpty && sound.magicCookie != magicCookie) {
+            needsEngineReconnect = false
             setUp(sampleRate: sound.sampleRate, channels: sound.channels, magicCookie: sound.magicCookie)
         }
         guard let decoder = decoder, let encodedFormat = encodedFormat, let decodedFormat = decodedFormat else {
             return
+        }
+        if isPlaying && !engine.isRunning {
+            // An audio interruption or route change stopped the engine: drop stale buffers and restart playback.
+            reset()
         }
         if queued > Self.maximumQueued {
             // the sound stalled and then came in a burst: drop what is queued to catch up with the picture

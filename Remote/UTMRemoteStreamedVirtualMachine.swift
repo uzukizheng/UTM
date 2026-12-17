@@ -22,6 +22,9 @@ protocol UTMRemoteVirtualMachine: UTMVirtualMachine {
     /// The connection to the Mac the virtual machine runs on.
     var server: UTMRemoteClient.Remote { get }
 
+    /// Whether this virtual machine is configured with FlClash networking.
+    @MainActor var usesFlClash: Bool { get }
+
     /// Uses a new connection to the Mac, made after the last one failed.
     func replaceServer(_ server: UTMRemoteClient.Remote)
 
@@ -81,6 +84,16 @@ final class UTMRemoteStreamedVirtualMachine<Configuration: UTMConfiguration>: UT
             serverLock.unlock()
         }
         return _server
+    }
+
+    @MainActor var usesFlClash: Bool {
+        if let appleConfig = config as? UTMAppleConfiguration {
+            return appleConfig.networks.contains(where: { $0.mode == .flClash })
+        }
+        if let qemuConfig = config as? UTMQemuConfiguration {
+            return qemuConfig.networks.contains(where: { $0.mode == .flClash })
+        }
+        return false
     }
 
     /// Where the virtual machine is on the Mac.

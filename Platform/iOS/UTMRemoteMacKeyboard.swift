@@ -209,6 +209,17 @@ final class UTMRemoteMacKeyboardModel: ObservableObject {
             latched.removeAll()
         }
     }
+
+    /// Releases every held or latched modifier when the app leaves the foreground or reconnects.
+    func reset() {
+        let down = held.union(latched)
+        held.removeAll()
+        latched.removeAll()
+        chorded.removeAll()
+        for scanCode in down {
+            send(scanCode, false)
+        }
+    }
 }
 
 /// An on-screen Mac keyboard that sends key presses, so that the Mac's own input sources and

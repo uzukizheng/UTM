@@ -1434,8 +1434,8 @@ struct UTMCapabilities: OptionSet, Codable {
 
 #if WITH_REMOTE || os(macOS)
 /// How long one attempt to connect to the Mac again may take: a Mac that also has a relay is tried directly first, for
-/// up to 5 seconds.
-private let kReconnectTimeoutSeconds: UInt64 = 15
+/// up to 5 seconds, and the relay handshake itself may take up to 20 seconds on a slow cellular link.
+private let kReconnectTimeoutSeconds: UInt64 = 30
 /// How long the Mac has to list its virtual machines on a connection made again.
 private let kReconnectListTimeoutSeconds: Double = 30
 /// How many times the Mac is tried, a while apart, before the connection is given up: after this device sleeps, its
@@ -1445,10 +1445,11 @@ private let kReconnectAttempts = 8
 private let kHeartbeatIntervalSeconds: Double = 10
 private let kHeartbeatTimeoutSeconds: Double = 10
 /// How long an open display may go without a frame: the Mac sends one at least every second while the virtual machine
-/// runs.
-private let kDisplayStallSeconds: Double = 6
+/// runs, though a large keyframe over a slow link may take longer while inbound bytes are still arriving.
+private let kDisplayStallSeconds: Double = 8
+private let kDisplayReceivingStallSeconds: Double = 20
 /// How long the Mac has to answer when an Apple virtual machine's display opens again.
-private let kDisplayReopenTimeoutSeconds: Double = 4
+private let kDisplayReopenTimeoutSeconds: Double = 8
 
 @MainActor
 class UTMRemoteData: UTMData {
@@ -1776,19 +1777,22 @@ class UTMRemoteData: UTMData {
     }
 
     /// The displays open on virtual machines that run, whose frames stopped coming, or all of them just after this device
-    /// woke. A picture on its way back is left to come; one that did not come in time is asked for again on a Mac, which
-    /// has no button for it.
+    /// woke. A picture on its way back is left to come; one that did not come in time is asked for again, and a slow link
+    /// still delivering inbound bytes gets extra headroom to finish a large keyframe.
     private func stalledAppleDisplays(afterWake: Bool) -> [UTMRemoteAppleDisplay] {
         appleDisplays.filter { display in
             guard display.isOpen, isRunning(display.id) else {
                 return false
             }
-            #if os(macOS)
             let isComingBack = display.recovery != nil && display.recovery != .stalled
-            #else
-            let isComingBack = display.recovery != nil
-            #endif
-            return !isComingBack && (afterWake || display.secondsSinceLastFrame > kDisplayStallSeconds)
+            guard !isComingBack else {
+                return false
+            }
+            if afterWake {
+                return true
+            }
+            let stallLimit = display.traffic.secondsSinceLastReceive < 2.5 ? kDisplayReceivingStallSeconds : kDisplayStallSeconds
+            return display.secondsSinceLastFrame > stallLimit
         }
     }
 
@@ -1891,6 +1895,7 @@ class UTMRemoteData: UTMData {
             center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.hasBeenInBackground = true
+                    self?.appleDisplay?.pauseForBackground()
                 }
             },
             center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
@@ -1967,6 +1972,9 @@ class UTMRemoteData: UTMData {
             for item in items {
                 if let vm = existing[item.id] {
                     (vm as? VMRemoteData)?.updateName(item.name)
+                    if let usesFlClash = item.usesFlClash {
+                        (vm as? VMRemoteData)?.usesFlClash = usesFlClash
+                    }
                 } else {
                     existing[item.id] = VMRemoteData(fromRemoteItem: item)
                 }
