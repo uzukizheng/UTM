@@ -230,6 +230,13 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             replaceConnection(with: server)
             isRelayed = server.isRelayed
         }
+        if Self.isInBackground {
+            self.frameRate = frameRate
+            self.bitrate = bitrate
+            isOpen = true
+            isPausedForBackground = true
+            return
+        }
         isPausedForBackground = false
         streamGeneration &+= 1
         let generation = streamGeneration
@@ -622,9 +629,10 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// its audio tap (unmuting the Mac), while keeping `isOpen` true so returning to the foreground reopens cleanly.
     @MainActor
     func pauseForBackground() {
-        guard isOpen, !isClosed else {
+        guard (isOpen || isOpeningStream), !isClosed else {
             return
         }
+        isOpen = true
         isPausedForBackground = true
         streamGeneration &+= 1
         stopKeyRepeat()
@@ -648,6 +656,26 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     // MARK: - Coming back
 
+    /// Clears the background pause flag once the app is active in the foreground again so an in-flight reconnect
+    /// finishing afterwards may reopen the stream.
+    @MainActor
+    func prepareForForeground() {
+        guard !Self.isInBackground else {
+            return
+        }
+        isPausedForBackground = false
+    }
+
+    /// Resumes streaming when the app returns to the foreground.
+    @MainActor
+    func resumeFromBackground(on server: UTMRemoteClient.Remote, timeout seconds: Double) async throws {
+        guard isOpen, !isClosed, !Self.isInBackground else {
+            return
+        }
+        isPausedForBackground = false
+        try await reopen(on: server, timeout: seconds)
+    }
+
     /// Opens the stream again on `server`: after the background, so that it starts from a keyframe
     /// whatever happened to it meanwhile, or on a connection made again. The Mac replaces the stream it
     /// had and numbers the new one's frames from 0. When the Mac answers that it cannot, as when the
@@ -658,7 +686,14 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         guard isOpen, !isClosed else {
             return
         }
-        isPausedForBackground = false
+        if isPausedForBackground || Self.isInBackground {
+            isPausedForBackground = true
+            if server !== self.server {
+                replaceConnection(with: server)
+                isRelayed = server.isRelayed
+            }
+            return
+        }
         streamGeneration &+= 1
         let generation = streamGeneration
         stopKeyRepeat()

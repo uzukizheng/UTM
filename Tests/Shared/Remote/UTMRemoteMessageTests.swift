@@ -586,15 +586,173 @@ final class UTMRemoteMessageTests: XCTestCase {
         let remote = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConnection, host: "127.0.0.1")
         let vmID = UUID()
 
-        let openTask = Task { @MainActor in
-            _ = try? await remote.openDisplay(id: vmID, codecs: ["avc1"], maxWidth: 1280, maxHeight: 720, frameRate: 60)
-        }
-        await Task.yield()
+        let waitOpen = try remote.enqueueOpenDisplay(id: vmID, codecs: ["avc1"], maxWidth: 1280, maxHeight: 720, frameRate: 60)
         let waitClose = try remote.enqueueCloseDisplay(id: vmID)
         try await waitClose()
-        await openTask.value
+        _ = try await waitOpen()
         await fulfillment(of: [closed], timeout: 2.0)
         XCTAssertEqual(server.received, [.openDisplay, .closeDisplay])
+    }
+
+    @MainActor
+    func testPausedDisplayReconnectKeepsStreamStoppedUntilForegroundResume() async throws {
+        final class RecordingServer: LocalInterface, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var received: [UTMRemoteMessageServer] = []
+            private var gatedOpen = false
+            private var isGateReleased = false
+            private var openGate: CheckedContinuation<Void, Never>?
+            var onGatedOpenParked: (() -> Void)?
+            var onClose: (() -> Void)?
+
+            func armOpenGate() {
+                lock.lock()
+                gatedOpen = true
+                isGateReleased = false
+                openGate = nil
+                lock.unlock()
+            }
+
+            func releaseOpenGate() {
+                lock.lock()
+                isGateReleased = true
+                let gate = openGate
+                openGate = nil
+                lock.unlock()
+                gate?.resume()
+            }
+
+            func handle(message: UTMRemoteMessageServer, data: Data) async throws -> Data {
+                lock.lock()
+                received.append(message)
+                let shouldGate = (message == .openDisplay && gatedOpen)
+                if shouldGate {
+                    gatedOpen = false
+                }
+                let closeCallback = message == .closeDisplay ? onClose : nil
+                if closeCallback != nil {
+                    onClose = nil
+                }
+                lock.unlock()
+                closeCallback?()
+                if shouldGate {
+                    await withCheckedContinuation { continuation in
+                        lock.lock()
+                        if isGateReleased {
+                            lock.unlock()
+                            continuation.resume()
+                            return
+                        }
+                        openGate = continuation
+                        let parked = onGatedOpenParked
+                        onGatedOpenParked = nil
+                        lock.unlock()
+                        parked?()
+                    }
+                }
+                switch message {
+                case .openDisplay:
+                    return try UTMRemoteMessageServer.OpenDisplay.Reply(
+                        codec: "avc1",
+                        width: 1280,
+                        height: 720,
+                        canShareClipboard: true
+                    ).encode()
+                case .listVirtualMachines:
+                    return try UTMRemoteMessageServer.ListVirtualMachines.Reply(ids: []).encode()
+                case .configureDisplayAudio:
+                    return try UTMRemoteMessageServer.ConfigureDisplayAudio.Reply(unavailableReason: nil).encode()
+                case .configureDisplay:
+                    return try UTMRemoteMessageServer.ConfigureDisplay.Reply(diagnostics: "{}").encode()
+                case .closeDisplay:
+                    return try UTMRemoteMessageServer.CloseDisplay.Reply().encode()
+                default:
+                    throw PeerError.unsupportedMessage(message.rawValue)
+                }
+            }
+
+            func handle(error: Error) {}
+        }
+
+        final class StubClientLocal: LocalInterface, @unchecked Sendable {
+            func handle(message: UTMRemoteMessageClient, data: Data) async throws -> Data { Data() }
+            func handle(error: Error) {}
+        }
+
+        let pipe = InMemoryDuplexPipe()
+        defer { pipe.close() }
+        let server = RecordingServer()
+        let pausedClose = expectation(description: "pauseForBackground sent closeDisplay")
+        server.onClose = { pausedClose.fulfill() }
+
+        let serverPeer = UTMRemotePeer(
+            incoming: pipe.serverIncoming,
+            send: pipe.serverSend,
+            close: pipe.close,
+            localInterface: server
+        )
+        let clientPeer = UTMRemotePeer(
+            incoming: pipe.clientIncoming,
+            send: pipe.clientSend,
+            close: pipe.close,
+            localInterface: StubClientLocal()
+        )
+        _ = serverPeer
+
+        let dummyConnection = NWConnection(host: "127.0.0.1", port: 1, using: .tcp)
+        let remote1 = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConnection, host: "127.0.0.1")
+        let remote2 = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConnection, host: "127.0.0.1")
+        let vmID = UUID()
+
+        // 1. Active display enters background, then reconnects in background before returning to foreground.
+        let display = UTMRemoteAppleDisplay(id: vmID, name: "VM", server: remote1)
+        defer { display.close() }
+        try await display.open(frameRate: 60, bitrate: 0)
+        display.setAudioEnabled(true)
+        display.pauseForBackground()
+        await fulfillment(of: [pausedClose], timeout: 2.0)
+        XCTAssertNil(UTMRemoteAppleDisplay.display(for: vmID))
+
+        try await display.reopen(on: remote2, timeout: 2.0)
+        XCTAssertTrue(display.server === remote2)
+        XCTAssertNil(UTMRemoteAppleDisplay.display(for: vmID))
+        let waitBarrier = try remote2.enqueueConfigureDisplay(id: vmID, isKeyframeRequested: false, bitrate: 1)
+        _ = try await waitBarrier()
+
+        let whilePaused = server.received.filter { [.openDisplay, .configureDisplayAudio, .closeDisplay].contains($0) }
+        XCTAssertEqual(whilePaused, [.openDisplay, .configureDisplayAudio, .closeDisplay])
+
+        // Returning to the foreground now reopens the stream and re-enables audio on remote2.
+        try await display.resumeFromBackground(on: remote2, timeout: 2.0)
+        let waitResumeBarrier = try remote2.enqueueConfigureDisplay(id: vmID, isKeyframeRequested: false, bitrate: 1)
+        _ = try await waitResumeBarrier()
+        let afterForeground = server.received.filter { [.openDisplay, .configureDisplayAudio, .closeDisplay].contains($0) }
+        XCTAssertEqual(afterForeground, [.openDisplay, .configureDisplayAudio, .closeDisplay, .openDisplay, .configureDisplayAudio])
+        display.close()
+
+        // 2. Entering background while initial open() is still awaiting OpenDisplay.Reply must also pause cleanly.
+        let vmID2 = UUID()
+        let displayInFlight = UTMRemoteAppleDisplay(id: vmID2, name: "VM2", server: remote1)
+        defer { displayInFlight.close() }
+        let gatedParked = expectation(description: "in-flight openDisplay parked")
+        let inFlightClosed = expectation(description: "in-flight pause sent closeDisplay")
+        server.armOpenGate()
+        server.onGatedOpenParked = { gatedParked.fulfill() }
+        server.onClose = { inFlightClosed.fulfill() }
+
+        let opening = Task { @MainActor in
+            try await displayInFlight.open(frameRate: 60, bitrate: 0)
+        }
+        await fulfillment(of: [gatedParked], timeout: 2.0)
+        displayInFlight.pauseForBackground()
+        server.releaseOpenGate()
+        await fulfillment(of: [inFlightClosed], timeout: 2.0)
+        try await opening.value
+
+        let remote3 = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConnection, host: "127.0.0.1")
+        try await displayInFlight.reopen(on: remote3, timeout: 2.0)
+        XCTAssertTrue(displayInFlight.server === remote3)
+        XCTAssertNil(UTMRemoteAppleDisplay.display(for: vmID2))
     }
 
     @MainActor
@@ -603,11 +761,13 @@ final class UTMRemoteMessageTests: XCTestCase {
             private let lock = NSLock()
             private(set) var received: [UTMRemoteMessageServer] = []
             private var openCount = 0
+            private var isFirstOpenReleased = false
             private var firstOpenGate: CheckedContinuation<Void, Never>?
             var onFirstOpenEntered: (() -> Void)?
 
             func releaseFirstOpen() {
                 lock.lock()
+                isFirstOpenReleased = true
                 let gate = firstOpenGate
                 firstOpenGate = nil
                 lock.unlock()
@@ -622,14 +782,20 @@ final class UTMRemoteMessageTests: XCTestCase {
                     openCount += 1
                     waitFirst = (openCount == 1)
                 }
-                let entered = waitFirst ? onFirstOpenEntered : nil
                 lock.unlock()
-                entered?()
                 if waitFirst {
                     await withCheckedContinuation { continuation in
                         lock.lock()
+                        if isFirstOpenReleased {
+                            lock.unlock()
+                            continuation.resume()
+                            return
+                        }
                         firstOpenGate = continuation
+                        let entered = onFirstOpenEntered
+                        onFirstOpenEntered = nil
                         lock.unlock()
+                        entered?()
                     }
                 }
                 switch message {
@@ -753,7 +919,8 @@ final class UTMRemoteMessageTests: XCTestCase {
         let open2 = Task { @MainActor in
             try await display2.open(frameRate: 60, bitrate: 0)
         }
-        await Task.yield()
+        // Drain MainActor's FIFO queue so open2 runs through its synchronous enqueueOpenDisplay call before releasing #1.
+        await Task { @MainActor in }.value
         server.releaseFirstOpen()
         try await open1.value
         try await open2.value

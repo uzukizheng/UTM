@@ -1841,6 +1841,15 @@ class UTMRemoteData: UTMData {
 
     /// Opens the displays that are on screen again, on a new connection to the Mac.
     private func reopenAppleDisplays(on server: UTMRemoteClient.Remote) async {
+        #if !os(macOS)
+        if hasBeenInBackground || UIApplication.shared.applicationState == .background {
+            for display in appleDisplays {
+                display.pauseForBackground()
+                try? await display.reopen(on: server, timeout: kDisplayReopenTimeoutSeconds)
+            }
+            return
+        }
+        #endif
         for display in appleDisplays {
             do {
                 try await display.reopen(on: server, timeout: kDisplayReopenTimeoutSeconds)
@@ -1859,6 +1868,7 @@ class UTMRemoteData: UTMData {
         guard let display = appleDisplay, display.isOpen else {
             return
         }
+        display.prepareForForeground()
         guard reconnectTask == nil else {
             // the reconnect under way opens the display again itself
             display.beginRecovery(.reconnecting)
@@ -1870,7 +1880,7 @@ class UTMRemoteData: UTMData {
                 return
             }
             do {
-                try await display.reopen(on: server, timeout: kDisplayReopenTimeoutSeconds)
+                try await display.resumeFromBackground(on: server, timeout: kDisplayReopenTimeoutSeconds)
             } catch {
                 // no answer: the connection is gone, unless the display closed or a reconnect replaced
                 // the connection meanwhile
