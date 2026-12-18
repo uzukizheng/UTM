@@ -858,16 +858,47 @@ enum UTMRemoteIncomingFrame {
 }
 
 final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendable {
-    struct EnqueuedReply: Sendable {
+    final class EnqueuedReply: @unchecked Sendable {
         fileprivate let state: State
         fileprivate let token: Int
+        private let lock = NSLock()
+        private var isConsumed = false
+
+        fileprivate init(state: State, token: Int) {
+            self.state = state
+            self.token = token
+        }
+
+        deinit {
+            lock.lock()
+            let shouldDiscard = !isConsumed
+            lock.unlock()
+            if shouldDiscard {
+                state.cancel(token: token)
+            }
+        }
+
+        private func claimConsumption() -> Bool {
+            lock.lock()
+            defer {
+                lock.unlock()
+            }
+            guard !isConsumed else {
+                return false
+            }
+            isConsumed = true
+            return true
+        }
 
         func wait() async throws -> Data {
             try await waitWithSequence().data
         }
 
         func waitWithSequence() async throws -> (data: Data, rxSequence: UInt64) {
-            try await withTaskCancellationHandler {
+            guard claimConsumption() else {
+                throw CancellationError()
+            }
+            return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     state.awaitReply(token: token, continuation: continuation)
                 }
@@ -899,8 +930,32 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
         private var closedError: Error?
         private let outboundContinuation: AsyncStream<Data>.Continuation
 
+        #if DEBUG
+        var trackedSlotCountForTesting: Int {
+            lock.lock()
+            defer {
+                lock.unlock()
+            }
+            return slots.count
+        }
+        #endif
+
         init(outboundContinuation: AsyncStream<Data>.Continuation) {
             self.outboundContinuation = outboundContinuation
+        }
+
+        func enqueueUnwatchedRequest(id: UInt8, payload: Data) {
+            lock.lock()
+            defer {
+                lock.unlock()
+            }
+            guard closedError == nil else {
+                return
+            }
+            let token = nextToken
+            nextToken += 1
+            let frame = UTMRemotePeer.encodeFrame(id: id, flags: .none, token: token, payload: payload)
+            outboundContinuation.yield(frame)
         }
 
         func enqueueRequest(
@@ -1163,6 +1218,18 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
 
     var currentOrderedSequence: UInt64 {
         state.currentOrderedSequence
+    }
+
+    #if DEBUG
+    var trackedSlotCountForTesting: Int {
+        state.trackedSlotCountForTesting
+    }
+    #endif
+
+    /// Synchronously assigns a wire token and enqueues a one-way request whose empty acknowledgement
+    /// needs no caller tracking, avoiding any slot retention in `state`.
+    func enqueueFireAndForget(id: UInt8, data: Data) {
+        state.enqueueUnwatchedRequest(id: id, payload: data)
     }
 
     /// Synchronously assigns a wire token and enqueues the pre-encoded payload into the FIFO outbound

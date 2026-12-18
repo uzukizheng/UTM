@@ -143,7 +143,7 @@ final class UTMRemoteAudioSession {
             return
         }
         sequence &+= 1
-        _ = peer.enqueuePreencoded(id: Client.DisplayAudio.id.rawValue, data: encoded)
+        peer.enqueueFireAndForget(id: Client.DisplayAudio.id.rawValue, data: encoded)
     }
 
     var isRunning: Bool {

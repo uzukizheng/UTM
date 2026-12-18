@@ -1761,6 +1761,105 @@ final class UTMRemoteMessageTests: XCTestCase {
         let afterRepeat = await serverB.snapshot()
         XCTAssertEqual(afterRepeat, afterRelease)
     }
+
+    @MainActor
+    func testAudioStallNoticesAndDiscardedEnqueuedRepliesReclaimPeerSlots() async throws {
+        final class MockSource: UTMRemoteAudioSource {
+            var onPackets: (([Data], Data) -> Void)?
+            let sampleRate = 48_000.0
+            let channels = 2
+            var diagnostics: [String: Any] { [:] }
+            func start() throws {}
+            func stop() {}
+        }
+
+        actorAudioSink: do {
+            actor AudioSink: LocalInterface {
+                typealias ID = UTMRemoteMessageClient
+                private var held: CheckedContinuation<Void, Never>?
+                private var gate: XCTestExpectation?
+                private(set) var notices = 0
+
+                func arm(_ expectation: XCTestExpectation) {
+                    gate = expectation
+                }
+
+                func release() {
+                    held?.resume()
+                    held = nil
+                }
+
+                nonisolated func handle(error: Error) {}
+
+                func handle(message: ID, data: Data) async throws -> Data {
+                    if message == .displayAudio {
+                        let req = try ID.DisplayAudio.Request.decode(data)
+                        if req.packets.isEmpty {
+                            notices += 1
+                        } else if let currentGate = gate {
+                            gate = nil
+                            await withCheckedContinuation { continuation in
+                                held = continuation
+                                currentGate.fulfill()
+                            }
+                        }
+                    }
+                    return Data()
+                }
+            }
+
+            final class EmptyHost: LocalInterface {
+                func handle(message: UTMRemoteMessageServer, data: Data) async throws -> Data { Data() }
+                func handle(error: Error) {}
+            }
+
+            let pipe = InMemoryDuplexPipe()
+            let sink = AudioSink()
+            let serverPeer = UTMRemotePeer(incoming: pipe.serverIncoming, send: pipe.serverSend, close: pipe.close, localInterface: EmptyHost())
+            let clientPeer = UTMRemotePeer(incoming: pipe.clientIncoming, send: pipe.clientSend, close: pipe.close, localInterface: sink)
+            defer {
+                serverPeer.close()
+                clientPeer.close()
+                pipe.close()
+            }
+
+            let vmID = UUID()
+            XCTAssertEqual(serverPeer.trackedSlotCountForTesting, 0)
+
+            for _ in 0..<5 {
+                let gate = expectation(description: "hold audio ACK")
+                await sink.arm(gate)
+                let source = MockSource()
+                let session = try UTMRemoteAudioSession(vmID: vmID, peer: serverPeer, source: source)
+                source.onPackets?([Data([1]), Data([2])], Data())
+                await fulfillment(of: [gate], timeout: 2.0)
+
+                session.checkStalled(now: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 13_000_000_000)
+                XCTAssertFalse(session.isRunning)
+
+                await sink.release()
+                _ = try await UTMRemoteClient.withDeadline(2.0) {
+                    try await serverPeer.sendWithReply(message: UTMRemoteMessageClient.displayFrame, data: Data())
+                }
+                let deadline = Date().addingTimeInterval(2.0)
+                while session.diagnostics["unacknowledged"] as? Int != 0 && Date() < deadline {
+                    await Task.yield()
+                }
+                XCTAssertEqual(session.diagnostics["unacknowledged"] as? Int, 0)
+                XCTAssertEqual(serverPeer.trackedSlotCountForTesting, 0, "Audio stall notice leaked a reply slot in UTMRemotePeer")
+            }
+            let totalNotices = await sink.notices
+            XCTAssertEqual(totalNotices, 5)
+
+            // Even if a caller uses enqueuePreencoded and discards EnqueuedReply without awaiting it,
+            // EnqueuedReply.deinit cancels the unconsumed slot so completed responses never accumulate.
+            _ = serverPeer.enqueuePreencoded(id: UTMRemoteMessageClient.displayFrame.rawValue, data: Data())
+            _ = try await UTMRemoteClient.withDeadline(2.0) {
+                try await serverPeer.sendWithReply(message: UTMRemoteMessageClient.displayFrame, data: Data())
+            }
+            XCTAssertEqual(serverPeer.trackedSlotCountForTesting, 0, "Discarded EnqueuedReply leaked a slot in UTMRemotePeer")
+        }
+    }
 }
 
 private final class InMemoryDuplexPipe: @unchecked Sendable {
