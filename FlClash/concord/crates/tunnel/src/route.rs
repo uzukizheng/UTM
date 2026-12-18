@@ -11,10 +11,10 @@ use concord_common::mesh::{
 use concord_common::query_trail::traced;
 use concord_common::scripts::RuleScriptRequest;
 use concord_common::{
-    Address, ConnStep, CoreError, FindProcessMode, Initiator, IpVersion, LookupIps, Network,
-    Outbound, RouteState, TunnelMode,
+    Address, ConnStep, CoreError, FindProcessMode, FlowMeta, Initiator, IpVersion, LookupIps,
+    Network, Outbound, RouteState, TunnelMode,
 };
-use concord_group::{Outbounds, Resolved, Touch};
+use concord_group::{Resolved, Touch};
 use concord_rules::{MatchCtx, RouteProgram, RuleRef, Run, Step};
 use rand::seq::IndexedRandom;
 use tokio::time::timeout;
@@ -92,6 +92,7 @@ pub(crate) struct Decision {
     /// Whether the chain passes through a smart group, worked out once when the flow is routed.
     pub smart: bool,
     pub claim: Option<MeshClaim>,
+    pub packet_sig: Option<String>,
 }
 
 impl Decision {
@@ -129,11 +130,23 @@ impl Decision {
     }
 
     fn of(
-        outbounds: &Outbounds,
+        runtime: &Runtime,
+        flow: &FlowMeta,
         target: &str,
         resolved: Resolved,
         rule: Option<MatchedRule>,
     ) -> io::Result<Self> {
+        let host_ips = |addr: &str| {
+            let host = crate::tcp::server_host(addr);
+            if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+                return String::new();
+            }
+            match runtime.dns.hosts().search(&host, false) {
+                (Some(hv), _) if !hv.is_domain => format!("{:?}", hv.ips),
+                (Some(hv), _) => format!("domain:{:?}", hv.domain),
+                _ => String::new(),
+            }
+        };
         match resolved {
             Resolved::Route {
                 leaf,
@@ -141,21 +154,32 @@ impl Decision {
                 provider_chain,
                 exit_group,
                 ..
-            } => Ok(Decision {
-                target: target.to_string(),
-                smart: outbounds.has_smart(&chain),
-                leaf,
-                chain,
-                provider_chain,
-                exit_group,
-                rule,
-                http_pending: false,
-                claim: None,
-            }),
+            } => {
+                let packet_sig = Some(runtime.outbounds.resolved_signature(
+                    leaf.info(),
+                    exit_group.as_deref(),
+                    flow,
+                    &host_ips,
+                ));
+                Ok(Decision {
+                    target: target.to_string(),
+                    smart: runtime.outbounds.has_smart(&chain),
+                    leaf,
+                    chain,
+                    provider_chain,
+                    exit_group,
+                    rule,
+                    http_pending: false,
+                    claim: None,
+                    packet_sig,
+                })
+            }
             Resolved::Rematch(leaf) => {
                 let info = leaf.info();
                 let provider = info.provider.clone().unwrap_or_else(|| Arc::from(""));
                 let chain: Box<[Arc<str>]> = Box::new([info.name.clone()]);
+                let packet_sig =
+                    Some(runtime.outbounds.resolved_signature(info, None, flow, &host_ips));
                 Ok(Decision {
                     target: target.to_string(),
                     provider_chain: Box::new([provider]),
@@ -166,6 +190,7 @@ impl Decision {
                     http_pending: false,
                     smart: false,
                     claim: None,
+                    packet_sig,
                 })
             }
             Resolved::Rejected(reason) => Err(CoreError::Rejected(reason.to_string()).into()),
@@ -190,6 +215,9 @@ impl Decision {
     }
 
     pub fn packet_signature(&self) -> String {
+        if let Some(sig) = &self.packet_sig {
+            return sig.clone();
+        }
         let exit = self.exit_name();
         match &self.exit_group {
             Some(_) => exit,
@@ -595,7 +623,7 @@ fn mesh_decision(
         payload: owner,
         index: None,
     };
-    Decision::of(&runtime.outbounds, TAILSCALE, resolved, Some(rule))
+    Decision::of(runtime, &flow.meta, TAILSCALE, resolved, Some(rule))
 }
 
 fn resolve_named(
@@ -606,7 +634,7 @@ fn resolve_named(
     name: &str,
 ) -> io::Result<Decision> {
     let resolved = runtime.outbounds.resolve(name, &flow.meta, host_key, touch);
-    Decision::of(&runtime.outbounds, name, resolved, None)
+    Decision::of(runtime, &flow.meta, name, resolved, None)
 }
 
 async fn match_rules(
@@ -683,7 +711,8 @@ async fn walk_rules<'a>(
                         let name = leaf.info().name.clone();
                         let matched = matched_rule(&runtime.program, rule);
                         return Decision::of(
-                            &runtime.outbounds,
+                            runtime,
+                            &flow.meta,
                             &name,
                             Resolved::Rematch(leaf),
                             Some(matched),
@@ -720,7 +749,7 @@ async fn walk_rules<'a>(
                     candidate
                 };
                 let matched = matched_rule(&runtime.program, rule);
-                return Decision::of(&runtime.outbounds, target, resolved, Some(matched));
+                return Decision::of(runtime, &flow.meta, target, resolved, Some(matched));
             }
         }
     }

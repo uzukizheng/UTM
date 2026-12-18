@@ -783,35 +783,219 @@
                      .await
                      .map_err(dial_error)?;
                  let mut connection =
---- a/crates/group/src/outbounds.rs
-+++ b/crates/group/src/outbounds.rs
-@@ -389,6 +389,26 @@
+--- a/crates/group/src/node.rs
++++ b/crates/group/src/node.rs
+@@ -9,20 +9,34 @@
+ pub struct Leaf {
+     outbound: Arc<dyn Outbound>,
+     provider: Option<Arc<str>>,
++    dialer_proxy: Option<Arc<str>>,
+     health: NodeHealth,
+ }
+ 
+ impl Leaf {
+     pub fn new(outbound: Arc<dyn Outbound>, provider: Option<Arc<str>>) -> Arc<Leaf> {
++        Self::with_dialer(outbound, provider, None)
++    }
++
++    pub fn with_dialer(
++        outbound: Arc<dyn Outbound>,
++        provider: Option<Arc<str>>,
++        dialer_proxy: Option<Arc<str>>,
++    ) -> Arc<Leaf> {
+         Arc::new(Leaf {
+             outbound,
+             provider,
++            dialer_proxy,
+             health: NodeHealth::default(),
          })
      }
  
-+    pub fn exit_signature(&self, resolved: &Resolved) -> Option<String> {
-+        if let Resolved::Rematch(leaf) = resolved {
-+            let info = leaf.info();
-+            return Some(format!("{}\0{:?}\0{}", node_exit(info), info.kind, info.addr));
-+        }
-+        let Resolved::Route {
-+            leaf, exit_group, ..
-+        } = resolved
-+        else {
-+            return None;
-+        };
-+        Some(match exit_group {
-+            Some(group) => load_balancer_exit(group),
-+            None => {
-+                let info = leaf.info();
-+                format!("{}\0{:?}\0{}", node_exit(info), info.kind, info.addr)
+     pub fn outbound(&self) -> &Arc<dyn Outbound> {
+         &self.outbound
++    }
++
++    pub fn dialer_proxy(&self) -> Option<&Arc<str>> {
++        self.dialer_proxy.as_ref()
+     }
+ 
+     pub fn info(&self) -> &OutboundInfo {
+--- a/crates/group/src/outbounds/build.rs
++++ b/crates/group/src/outbounds/build.rs
+@@ -308,10 +308,12 @@
+                     ConfigError::new(format!("proxy {} is the duplicate name", def.name)).into(),
+                 );
+             }
++            let dialer = (!def.common.dialer_proxy.is_empty())
++                .then(|| Arc::from(def.common.dialer_proxy.as_str()));
+             let (name, entry) = match factory.build_def(&def) {
+                 Ok(outbound) => {
+                     let name = outbound.info().name.clone();
+-                    (name, Entry::Leaf(Leaf::new(outbound, None)))
++                    (name, Entry::Leaf(Leaf::with_dialer(outbound, None, dialer)))
+                 }
+                 Err(failure) => {
+                     profile
+--- a/crates/group/src/outbounds.rs
++++ b/crates/group/src/outbounds.rs
+@@ -389,6 +389,133 @@
+         })
+     }
+ 
++    fn append_info_signature(
++        &self,
++        info: &concord_common::OutboundInfo,
++        flow: &FlowMeta,
++        host_ips: &dyn Fn(&str) -> String,
++        visited: &mut Vec<Arc<str>>,
++        out: &mut String,
++    ) {
++        use std::fmt::Write;
++        let _ = write!(
++            out,
++            "{}\0{:?}\0{}\0{}",
++            node_exit(info),
++            info.kind,
++            info.addr,
++            host_ips(&info.addr)
++        );
++        let dialer = self.node(&info.name).and_then(|n| match n {
++            Node::Leaf(leaf) => leaf.dialer_proxy().cloned(),
++            Node::Group(_) => None,
++        });
++        if let Some(via) = dialer
++            && visited.len() < 8
++            && !visited.iter().any(|seen| seen == &via)
++        {
++            visited.push(via.clone());
++            let _ = write!(out, "\0via={via}->");
++            match self.preview(&via, flow, None) {
++                Resolved::Route {
++                    leaf, exit_group, ..
++                } => {
++                    if let Some(group) = exit_group.as_deref() {
++                        self.append_group_signature(group, flow, host_ips, visited, out);
++                    } else {
++                        self.append_info_signature(leaf.info(), flow, host_ips, visited, out);
++                    }
++                }
++                Resolved::Rematch(leaf) => {
++                    self.append_info_signature(leaf.info(), flow, host_ips, visited, out);
++                }
++                _ => out.push_str("unresolved"),
 +            }
-+        })
++        }
++    }
++
++    fn append_group_signature(
++        &self,
++        group: &str,
++        flow: &FlowMeta,
++        host_ips: &dyn Fn(&str) -> String,
++        visited: &mut Vec<Arc<str>>,
++        out: &mut String,
++    ) {
++        use std::fmt::Write;
++        out.push_str(&load_balancer_exit(group));
++        if let Some(g) = self.chain_group(group) {
++            let members = g.members();
++            for member in g.listing(&members) {
++                let _ = write!(out, "\0member={member}:");
++                match self.preview(&member, flow, None) {
++                    Resolved::Route {
++                        leaf,
++                        exit_group: Some(nested),
++                        ..
++                    } if nested.as_ref() != group => {
++                        let mut branch = visited.clone();
++                        if branch.len() < 8 && !branch.iter().any(|seen| seen == &nested) {
++                            branch.push(nested.clone());
++                            self.append_group_signature(&nested, flow, host_ips, &mut branch, out);
++                        } else {
++                            let _ = write!(out, "{}", leaf.info().addr);
++                        }
++                    }
++                    Resolved::Route { leaf, .. } | Resolved::Rematch(leaf) => {
++                        let mut branch = visited.clone();
++                        self.append_info_signature(leaf.info(), flow, host_ips, &mut branch, out);
++                    }
++                    _ => out.push_str("unresolved"),
++                }
++            }
++        }
++    }
++
++    pub fn resolved_signature(
++        &self,
++        info: &concord_common::OutboundInfo,
++        exit_group: Option<&str>,
++        flow: &FlowMeta,
++        host_ips: &dyn Fn(&str) -> String,
++    ) -> String {
++        let mut out = String::new();
++        let mut visited = Vec::new();
++        match exit_group {
++            Some(group) => {
++                visited.push(Arc::from(group));
++                self.append_group_signature(group, flow, host_ips, &mut visited, &mut out);
++            }
++            None => {
++                visited.push(info.name.clone());
++                self.append_info_signature(info, flow, host_ips, &mut visited, &mut out);
++            }
++        }
++        out
++    }
++
++    pub fn exit_signature(
++        &self,
++        resolved: &Resolved,
++        flow: &FlowMeta,
++        host_ips: &dyn Fn(&str) -> String,
++    ) -> Option<String> {
++        match resolved {
++            Resolved::Rematch(leaf) => {
++                Some(self.resolved_signature(leaf.info(), None, flow, host_ips))
++            }
++            Resolved::Route {
++                leaf, exit_group, ..
++            } => Some(self.resolved_signature(
++                leaf.info(),
++                exit_group.as_deref(),
++                flow,
++                host_ips,
++            )),
++            _ => None,
++        }
 +    }
 +
      /// After the leaf, each hop already denotes a configured group, even if a provider now shadows it.
      fn chain_group(&self, name: &str) -> Option<&Arc<Group>> {
          match self.table.get(name)? {
+--- a/crates/group/src/provider/mod.rs
++++ b/crates/group/src/provider/mod.rs
+@@ -124,15 +124,20 @@
+     let mut items = Vec::with_capacity(selected.len());
+     let mut report = LoadReport::default();
+     for (index, map) in selected.iter().enumerate() {
++        let mut dialer = None;
+         let built = factory
+             .build_map(map, &mut |def| {
++                if !def.common.dialer_proxy.is_empty() {
++                    dialer = Some(Arc::from(def.common.dialer_proxy.as_str()));
++                }
+                 report.provider_node_options(provider, index, def);
+             })
+             .map_err(|err| format!("proxy {index} error: {err}"))?;
+         match built {
+-            Built::Node(outbound) => items.push(Item::Live(Node::Leaf(Leaf::new(
++            Built::Node(outbound) => items.push(Item::Live(Node::Leaf(Leaf::with_dialer(
+                 outbound,
+                 Some(provider.clone()),
++                dialer,
+             )))),
+             Built::Quarantined { name, kind, reason } => {
+                 report.quarantined_node(Some((provider, index)), &name, &reason);
 --- a/crates/proxy/src/hysteria2/realm/mod.rs
 +++ b/crates/proxy/src/hysteria2/realm/mod.rs
 @@ -66,19 +66,36 @@
@@ -964,11 +1148,113 @@
  pub use udp::ConnectionMemory;
 --- a/crates/tunnel/src/route.rs
 +++ b/crates/tunnel/src/route.rs
-@@ -189,6 +189,17 @@
+@@ -11,10 +11,10 @@
+ use concord_common::query_trail::traced;
+ use concord_common::scripts::RuleScriptRequest;
+ use concord_common::{
+-    Address, ConnStep, CoreError, FindProcessMode, Initiator, IpVersion, LookupIps, Network,
+-    Outbound, RouteState, TunnelMode,
++    Address, ConnStep, CoreError, FindProcessMode, FlowMeta, Initiator, IpVersion, LookupIps,
++    Network, Outbound, RouteState, TunnelMode,
+ };
+-use concord_group::{Outbounds, Resolved, Touch};
++use concord_group::{Resolved, Touch};
+ use concord_rules::{MatchCtx, RouteProgram, RuleRef, Run, Step};
+ use rand::seq::IndexedRandom;
+ use tokio::time::timeout;
+@@ -92,6 +92,7 @@
+     /// Whether the chain passes through a smart group, worked out once when the flow is routed.
+     pub smart: bool,
+     pub claim: Option<MeshClaim>,
++    pub packet_sig: Option<String>,
+ }
+ 
+ impl Decision {
+@@ -129,11 +130,23 @@
+     }
+ 
+     fn of(
+-        outbounds: &Outbounds,
++        runtime: &Runtime,
++        flow: &FlowMeta,
+         target: &str,
+         resolved: Resolved,
+         rule: Option<MatchedRule>,
+     ) -> io::Result<Self> {
++        let host_ips = |addr: &str| {
++            let host = crate::tcp::server_host(addr);
++            if host.is_empty() || host.parse::<IpAddr>().is_ok() {
++                return String::new();
++            }
++            match runtime.dns.hosts().search(&host, false) {
++                (Some(hv), _) if !hv.is_domain => format!("{:?}", hv.ips),
++                (Some(hv), _) => format!("domain:{:?}", hv.domain),
++                _ => String::new(),
++            }
++        };
+         match resolved {
+             Resolved::Route {
+                 leaf,
+@@ -141,21 +154,32 @@
+                 provider_chain,
+                 exit_group,
+                 ..
+-            } => Ok(Decision {
+-                target: target.to_string(),
+-                smart: outbounds.has_smart(&chain),
+-                leaf,
+-                chain,
+-                provider_chain,
+-                exit_group,
+-                rule,
+-                http_pending: false,
+-                claim: None,
+-            }),
++            } => {
++                let packet_sig = Some(runtime.outbounds.resolved_signature(
++                    leaf.info(),
++                    exit_group.as_deref(),
++                    flow,
++                    &host_ips,
++                ));
++                Ok(Decision {
++                    target: target.to_string(),
++                    smart: runtime.outbounds.has_smart(&chain),
++                    leaf,
++                    chain,
++                    provider_chain,
++                    exit_group,
++                    rule,
++                    http_pending: false,
++                    claim: None,
++                    packet_sig,
++                })
++            }
+             Resolved::Rematch(leaf) => {
+                 let info = leaf.info();
+                 let provider = info.provider.clone().unwrap_or_else(|| Arc::from(""));
+                 let chain: Box<[Arc<str>]> = Box::new([info.name.clone()]);
++                let packet_sig =
++                    Some(runtime.outbounds.resolved_signature(info, None, flow, &host_ips));
+                 Ok(Decision {
+                     target: target.to_string(),
+                     provider_chain: Box::new([provider]),
+@@ -166,6 +190,7 @@
+                     http_pending: false,
+                     smart: false,
+                     claim: None,
++                    packet_sig,
+                 })
+             }
+             Resolved::Rejected(reason) => Err(CoreError::Rejected(reason.to_string()).into()),
+@@ -189,6 +214,20 @@
          }
      }
  
 +    pub fn packet_signature(&self) -> String {
++        if let Some(sig) = &self.packet_sig {
++            return sig.clone();
++        }
 +        let exit = self.exit_name();
 +        match &self.exit_group {
 +            Some(_) => exit,
@@ -982,7 +1268,7 @@
      /// Mihomo's `Chains.String`: the outermost name with the exit in brackets.
      pub fn chain_text(&self) -> String {
          match (self.chain.first(), self.chain.last()) {
-@@ -256,6 +267,210 @@
+@@ -256,6 +295,210 @@
          .put(key, flow.process.clone(), Instant::now());
  }
  
@@ -1193,7 +1479,7 @@
  pub(crate) async fn route(
      flow: &mut FlowState,
      runtime: &Runtime,
-@@ -263,7 +478,12 @@
+@@ -263,7 +506,12 @@
      touch: Touch,
  ) -> io::Result<Decision> {
      let decided = decide(flow, runtime, live, touch).await;
@@ -1207,7 +1493,35 @@
          flow.timing.mark(ConnStep::Routed);
      }
      decided
-@@ -479,6 +699,13 @@
+@@ -375,7 +623,7 @@
+         payload: owner,
+         index: None,
+     };
+-    Decision::of(&runtime.outbounds, TAILSCALE, resolved, Some(rule))
++    Decision::of(runtime, &flow.meta, TAILSCALE, resolved, Some(rule))
+ }
+ 
+ fn resolve_named(
+@@ -386,7 +634,7 @@
+     name: &str,
+ ) -> io::Result<Decision> {
+     let resolved = runtime.outbounds.resolve(name, &flow.meta, host_key, touch);
+-    Decision::of(&runtime.outbounds, name, resolved, None)
++    Decision::of(runtime, &flow.meta, name, resolved, None)
+ }
+ 
+ async fn match_rules(
+@@ -463,7 +711,8 @@
+                         let name = leaf.info().name.clone();
+                         let matched = matched_rule(&runtime.program, rule);
+                         return Decision::of(
+-                            &runtime.outbounds,
++                            runtime,
++                            &flow.meta,
+                             &name,
+                             Resolved::Rematch(leaf),
+                             Some(matched),
+@@ -479,6 +728,13 @@
                      }
                      Resolved::PassRule => ("REJECT", look("REJECT")),
                      Resolved::Route { udp: false, .. } if flow.meta.network == Network::Udp => {
@@ -1221,6 +1535,15 @@
                          run.skip();
                          continue;
                      }
+@@ -493,7 +749,7 @@
+                     candidate
+                 };
+                 let matched = matched_rule(&runtime.program, rule);
+-                return Decision::of(&runtime.outbounds, target, resolved, Some(matched));
++                return Decision::of(runtime, &flow.meta, target, resolved, Some(matched));
+             }
+         }
+     }
 --- a/crates/tunnel/src/runtime.rs
 +++ b/crates/tunnel/src/runtime.rs
 @@ -246,7 +246,22 @@
@@ -1332,7 +1655,7 @@
                  table,
                  loopback,
                  nat: UdpNat::default(),
-@@ -329,6 +415,45 @@
+@@ -329,6 +415,47 @@
          &self.inner
      }
  
@@ -1361,7 +1684,9 @@
 +        if policy.local_only {
 +            return Some(Arc::from("REJECT"));
 +        }
-+        let proxy = policy.dns_proxy?;
++        let Some(proxy) = policy.dns_proxy else {
++            return policy.guard_direct_host.then(|| Arc::from("REJECT"));
++        };
 +        if &*proxy == "REJECT" {
 +            return Some(proxy);
 +        }
@@ -1378,7 +1703,7 @@
      pub fn set_interceptor(&self, interceptor: Arc<dyn ConnInterceptor>) {
          self.inner
              .interceptor
-@@ -344,7 +469,21 @@
+@@ -344,7 +471,21 @@
  
      /// Puts a config in force, and its options with it.
      pub fn install(&self, runtime: Arc<Runtime>) {
@@ -1508,3 +1833,13 @@
      start_receiving(inner, &session);
      #[cfg(test)]
      if let Some(hook) = lock(&inner.nat.before_plain_publish).take() {
+--- a/crates/tunnel/src/udp/tests/lifecycle.rs
++++ b/crates/tunnel/src/udp/tests/lifecycle.rs
+@@ -733,6 +733,7 @@
+         http_pending: false,
+         smart: false,
+         claim: None,
++        packet_sig: None,
+     }
+ }
+ 

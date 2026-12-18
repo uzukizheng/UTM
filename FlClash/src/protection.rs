@@ -101,14 +101,18 @@ impl Protection {
     }
 
     fn policy(&self, raw: &RawConfig) -> Result<Policy, i32> {
-        let mut names = raw
+        let declared_list: Vec<String> = raw
             .proxy_groups
             .iter()
-            .chain(&raw.proxies)
-            .filter_map(|item| crate::field(item, "name")?.as_str())
+            .filter_map(|item| crate::lenient_str(item, "name"))
+            .chain(
+                raw.proxies
+                    .iter()
+                    .filter_map(|item| crate::proxy_str(item, "name")),
+            )
             .filter(|name| {
                 !matches!(
-                    *name,
+                    name.as_str(),
                     "" | "DIRECT"
                         | "REJECT"
                         | "REJECT-DROP"
@@ -118,10 +122,18 @@ impl Protection {
                         | "DNS"
                         | "RULES"
                 )
-            });
-        let first = names.next();
-        let declared: HashSet<_> = first.into_iter().chain(names).collect();
-        let (domains, exits) = Domains::compile(raw, self.source.trusted_rules, &declared);
+            })
+            .collect();
+        let first = declared_list.first().map(String::as_str);
+        let declared: HashSet<&str> = declared_list.iter().map(String::as_str).collect();
+        let (domains, mut exits) = Domains::compile(raw, self.source.trusted_rules, &declared);
+        for line in raw.sub_rules.values().flatten() {
+            if let Ok(rule) = concord_config::parse_rule(line)
+                && declared.contains(rule.target.as_str())
+            {
+                exits.insert(rule.target);
+            }
+        }
         // A YAML proxy route is binding even when the user disables the
         // separate port guard. Select a default once, never on a dial failure.
         let proxy = if let Some(name) = &domains.match_proxy {
@@ -311,13 +323,16 @@ fn protected_list(value: &Value) -> Result<Value, i32> {
 }
 
 pub fn enforce(raw: &mut RawConfig, policy: &PacketPolicy) -> Result<(), i32> {
+    let dns = &mut raw.dns;
     let Some(proxy) = &policy.dns_proxy else {
+        crate::remove_ci(dns, "proxy-server-nameserver-policy");
+        crate::remove_ci(dns, "proxy-server-nameserver");
+        dns.insert("proxy-server-nameserver".into(), json!([REFUSE]));
         return Ok(());
     };
-    let dns = &mut raw.dns;
     let defaults = RawConfig::default();
     let blocked = &**proxy == "REJECT";
-    let enabled = crate::field(dns, "enable") == Some(&Value::Bool(true));
+    let enabled = crate::lenient_bool(dns, "enable");
     let configured_ns = crate::field(dns, "nameserver");
     let main = if blocked {
         json!([REFUSE])
@@ -329,6 +344,7 @@ pub fn enforce(raw: &mut RawConfig, policy: &PacketPolicy) -> Result<(), i32> {
         json!([SECURE_DEFAULT])
     };
     let next_policy = match crate::field(dns, "nameserver-policy") {
+        None | Some(Value::Null) => None,
         Some(Value::Object(entries)) => {
             let mut updated = entries.clone();
             for servers in updated.values_mut() {
@@ -340,10 +356,10 @@ pub fn enforce(raw: &mut RawConfig, policy: &PacketPolicy) -> Result<(), i32> {
             }
             Some(Value::Object(updated))
         }
-        _ => None,
+        Some(_) => return Err(INVALID_PROFILE),
     };
+    crate::remove_ci(dns, "nameserver-policy");
     if let Some(updated) = next_policy {
-        crate::remove_ci(dns, "nameserver-policy");
         dns.insert("nameserver-policy".into(), updated);
     }
     for key in [

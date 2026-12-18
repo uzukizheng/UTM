@@ -733,6 +733,7 @@ fn direct_decision(leaf: Arc<dyn Outbound>) -> Decision {
         http_pending: false,
         smart: false,
         claim: None,
+        packet_sig: None,
     }
 }
 

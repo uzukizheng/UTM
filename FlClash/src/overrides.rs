@@ -63,20 +63,32 @@ fn merge_named(base: &mut Map, key: &str, text: &str) -> Option<()> {
     }
     let mut items = doc.remove(key)?.as_array()?.clone();
     let mut seen = HashSet::new();
+    let item_name = |item: &Value| {
+        let map = item.as_object()?;
+        if key == "proxies" {
+            crate::proxy_str(map, "name")
+        } else {
+            crate::lenient_str(map, "name")
+        }
+    };
     for item in &items {
-        let name = item.get("name")?.as_str()?;
-        if name.trim().is_empty() || !seen.insert(name.to_string()) {
+        let name = item_name(item)?;
+        if name.trim().is_empty() || !seen.insert(name) {
             return None;
         }
     }
     if let Some(original) = base.remove(key).filter(|v| !v.is_null()) {
         for item in original.as_array()? {
-            if !seen.contains(item.get("name")?.as_str()?) {
+            if !seen.contains(&item_name(item)?) {
                 items.push(item.clone());
             }
         }
     }
-    items.retain(|item| item.get("remove") != Some(&Value::Bool(true)));
+    items.retain(|item| {
+        !item
+            .as_object()
+            .is_some_and(|map| crate::lenient_bool(map, "remove"))
+    });
     base.insert(key.to_string(), Value::Array(items));
     Some(())
 }

@@ -9,20 +9,34 @@ use crate::health::NodeHealth;
 pub struct Leaf {
     outbound: Arc<dyn Outbound>,
     provider: Option<Arc<str>>,
+    dialer_proxy: Option<Arc<str>>,
     health: NodeHealth,
 }
 
 impl Leaf {
     pub fn new(outbound: Arc<dyn Outbound>, provider: Option<Arc<str>>) -> Arc<Leaf> {
+        Self::with_dialer(outbound, provider, None)
+    }
+
+    pub fn with_dialer(
+        outbound: Arc<dyn Outbound>,
+        provider: Option<Arc<str>>,
+        dialer_proxy: Option<Arc<str>>,
+    ) -> Arc<Leaf> {
         Arc::new(Leaf {
             outbound,
             provider,
+            dialer_proxy,
             health: NodeHealth::default(),
         })
     }
 
     pub fn outbound(&self) -> &Arc<dyn Outbound> {
         &self.outbound
+    }
+
+    pub fn dialer_proxy(&self) -> Option<&Arc<str>> {
+        self.dialer_proxy.as_ref()
     }
 
     pub fn info(&self) -> &OutboundInfo {

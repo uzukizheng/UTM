@@ -190,12 +190,11 @@ fn normalized(value: &str) -> Option<String> {
 fn compile_rule_sets(raw: &RawConfig) -> HashMap<String, CompiledRuleSet> {
     let mut raw_sets = HashMap::new();
     for (name, map) in &raw.rule_providers {
-        let kind = crate::field(map, "type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("http")
-            .trim();
-        let behavior = crate::field(map, "behavior")
-            .and_then(|v| v.as_str())
+        let kind_owned = crate::lenient_str(map, "type");
+        let kind = kind_owned.as_deref().unwrap_or("http").trim();
+        let behavior_owned = crate::lenient_str(map, "behavior");
+        let behavior = behavior_owned
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if behavior.is_some_and(|b| b.eq_ignore_ascii_case("ipcidr")) {
@@ -206,10 +205,8 @@ fn compile_rule_sets(raw: &RawConfig) -> HashMap<String, CompiledRuleSet> {
             raw_sets.insert(name.clone(), CompiledRuleSet::OpaqueDomain);
             continue;
         }
-        let entries: Vec<&str> = crate::field(map, "payload")
-            .and_then(|v| v.as_array())
-            .map(|list| list.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_default();
+        let entries_owned = crate::lenient_strings(map, "payload").unwrap_or_default();
+        let entries: Vec<&str> = entries_owned.iter().map(String::as_str).collect();
         match behavior {
             Some(b) if b.eq_ignore_ascii_case("domain") => {
                 let mut builder = DomainSetBuilder::new();
@@ -254,18 +251,17 @@ fn compile_rule_sets(raw: &RawConfig) -> HashMap<String, CompiledRuleSet> {
         if raw_sets.contains_key(name) {
             continue;
         }
-        let behavior = crate::field(map, "behavior")
-            .and_then(|v| v.as_str())
+        let behavior_owned = crate::lenient_str(map, "behavior");
+        let behavior = behavior_owned
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if behavior.is_some_and(|b| !b.eq_ignore_ascii_case("classical")) {
             raw_sets.insert(name.clone(), CompiledRuleSet::OpaqueDomain);
             continue;
         }
-        let entries: Vec<&str> = crate::field(map, "payload")
-            .and_then(|v| v.as_array())
-            .map(|list| list.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_default();
+        let entries_owned = crate::lenient_strings(map, "payload").unwrap_or_default();
+        let entries: Vec<&str> = entries_owned.iter().map(String::as_str).collect();
         let mut compiled = Vec::new();
         let mut has_non_domain = false;
         for entry in entries {
@@ -978,6 +974,37 @@ rules:
                 "{all_match_rule}"
             );
         }
+    }
+
+    #[test]
+    fn host_dns_honors_scalar_rule_provider_payload_and_first_key_folding() {
+        let yaml = br#"
+proxies:
+  - {name: Exit, type: socks5, server: 127.0.0.1, port: 1}
+rule-providers:
+  scalar_domain:
+    TYPE: inline
+    type: http
+    behavior: domain
+    payload: "+.secret.corp.test"
+  scalar_classical:
+    type: inline
+    payload: "DOMAIN-KEYWORD,blocked"
+rules:
+  - RULE-SET,scalar_domain,Exit
+  - RULE-SET,scalar_classical,REJECT
+  - DOMAIN-SUFFIX,corp.test,DIRECT
+  - MATCH,Exit
+"#;
+        let (raw, _) = crate::read_profile(yaml).unwrap();
+        let declared = HashSet::from(["Exit"]);
+        let (domains, _) = Domains::compile(&raw, usize::MAX, &declared);
+        assert_eq!(
+            domains.route("api.secret.corp.test"),
+            &Route::Proxy(Arc::from("Exit"))
+        );
+        assert_eq!(domains.route("blocked.corp.test"), &Route::Reject);
+        assert_eq!(domains.route("git.corp.test"), &Route::Host);
     }
 
     #[test]

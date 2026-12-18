@@ -29,11 +29,9 @@ const STALE_SELECTION: i32 = -3;
 const LOCAL_ONLY: i32 = -4;
 
 pub(crate) fn field<'a>(map: &'a concord_config::Map, key: &str) -> Option<&'a serde_json::Value> {
-    map.get(key).or_else(|| {
-        map.iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v)
-    })
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
 }
 
 pub(crate) fn remove_ci(map: &mut concord_config::Map, key: &str) {
@@ -52,33 +50,34 @@ fn proxy_key_eq(actual: &str, canonical: &str) -> bool {
         })
 }
 
-fn proxy_field<'a>(map: &'a concord_config::Map, key: &str) -> Option<&'a serde_json::Value> {
-    map.get(key).or_else(|| {
-        map.iter()
-            .find(|(k, _)| proxy_key_eq(k, key))
-            .map(|(_, v)| v)
-    })
+pub(crate) fn proxy_field<'a>(
+    map: &'a concord_config::Map,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    map.iter()
+        .find(|(k, _)| proxy_key_eq(k, key))
+        .map(|(_, v)| v)
 }
 
 fn remove_proxy_field(map: &mut concord_config::Map, key: &str) {
     map.retain(|k, _| !proxy_key_eq(k, key));
 }
 
-fn lenient_bool(map: &concord_config::Map, key: &str) -> bool {
+pub(crate) fn lenient_bool(map: &concord_config::Map, key: &str) -> bool {
     field(map, key)
         .and_then(concord_config::lenient::to_bool)
         .unwrap_or(false)
 }
 
-fn lenient_str(map: &concord_config::Map, key: &str) -> Option<String> {
+pub(crate) fn lenient_str(map: &concord_config::Map, key: &str) -> Option<String> {
     field(map, key).and_then(concord_config::lenient::scalar_text)
 }
 
-fn proxy_str(map: &concord_config::Map, key: &str) -> Option<String> {
+pub(crate) fn proxy_str(map: &concord_config::Map, key: &str) -> Option<String> {
     proxy_field(map, key).and_then(concord_config::lenient::scalar_text)
 }
 
-fn lenient_strings(map: &concord_config::Map, key: &str) -> Option<Vec<String>> {
+pub(crate) fn lenient_strings(map: &concord_config::Map, key: &str) -> Option<Vec<String>> {
     match field(map, key)? {
         serde_json::Value::Null => Some(Vec::new()),
         serde_json::Value::Array(items) => items
@@ -110,6 +109,24 @@ fn excludes_unsafe_auto_types(group: &concord_config::Map) -> bool {
     excludes_proxy_type(group, "direct") && excludes_proxy_type(group, "rematch")
 }
 
+fn ensure_excludes_unsafe_types(map: &mut concord_config::Map) {
+    if excludes_unsafe_auto_types(map) {
+        return;
+    }
+    let mut excluded = lenient_str(map, "exclude-type").unwrap_or_default();
+    for kind in ["direct", "rematch"] {
+        if !excludes_proxy_type(map, kind) {
+            if excluded.trim().is_empty() {
+                excluded = kind.to_owned();
+            } else {
+                excluded = format!("{excluded}|{kind}");
+            }
+        }
+    }
+    remove_ci(map, "exclude-type");
+    map.insert("exclude-type".into(), excluded.into());
+}
+
 fn profile(bytes: &[u8]) -> Result<RawConfig, i32> {
     read_profile(bytes).map(|(raw, _)| raw)
 }
@@ -120,13 +137,10 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
     let doc = concord_config::yaml::parse_document(text.trim_start_matches('\u{feff}'))
         .map_err(|_| INVALID_PROFILE)?;
     let has_dns = field(&doc.root, "dns").is_some();
-    let ipv6 = field(&doc.root, "ipv6")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let ipv6 = lenient_bool(&doc.root, "ipv6");
     let mut raw = RawConfig::from_document(doc).map_err(|_| INVALID_PROFILE)?;
     if raw.rules.is_empty()
-        || !field(&raw.general, "mode")
-            .and_then(|v| v.as_str())
+        || !lenient_str(&raw.general, "mode")
             .is_some_and(|m| m.eq_ignore_ascii_case("rule"))
     {
         return Err(INVALID_PROFILE);
@@ -179,31 +193,6 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
         remove_proxy_field(proxy, "interface-name");
         remove_proxy_field(proxy, "routing-mark");
     }
-    for provider in raw.proxy_providers.values_mut() {
-        for (key, value) in provider.iter_mut() {
-            if key.eq_ignore_ascii_case("payload")
-                && let Some(items) = value.as_array_mut()
-            {
-                for proxy in items.iter_mut().filter_map(|v| v.as_object_mut()) {
-                    remove_proxy_field(proxy, "interface-name");
-                    remove_proxy_field(proxy, "routing-mark");
-                }
-            }
-        }
-        let next_override = match field(provider, "override") {
-            None | Some(serde_json::Value::Null) => Some(concord_config::Map::new()),
-            Some(serde_json::Value::Object(existing)) => Some(existing.clone()),
-            Some(_) => None,
-        };
-        if let Some(mut over) = next_override {
-            remove_proxy_field(&mut over, "interface-name");
-            remove_proxy_field(&mut over, "routing-mark");
-            over.insert("interface-name".into(), "".into());
-            over.insert("routing-mark".into(), serde_json::json!(0));
-            remove_ci(provider, "override");
-            provider.insert("override".into(), serde_json::Value::Object(over));
-        }
-    }
     let is_unsafe_auto_kind =
         |kind: &str| kind.eq_ignore_ascii_case("direct") || kind.eq_ignore_ascii_case("rematch");
     let mut direct_nodes: std::collections::HashSet<String> = raw
@@ -216,15 +205,52 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
                 .flatten()
         })
         .collect();
-    for provider in raw.proxy_providers.values() {
-        if let Some(items) = field(provider, "payload").and_then(|v| v.as_array()) {
-            for p in items.iter().filter_map(|v| v.as_object()) {
-                if proxy_str(p, "type").is_some_and(|k| is_unsafe_auto_kind(&k))
-                    && let Some(name) = proxy_str(p, "name")
-                {
-                    direct_nodes.insert(name);
+    for provider in raw.proxy_providers.values_mut() {
+        let prefix = field(provider, "override")
+            .and_then(|v| v.as_object())
+            .and_then(|o| lenient_str(o, "additional-prefix"))
+            .unwrap_or_default();
+        let suffix = field(provider, "override")
+            .and_then(|v| v.as_object())
+            .and_then(|o| lenient_str(o, "additional-suffix"))
+            .unwrap_or_default();
+        for (key, value) in provider.iter_mut() {
+            if key.eq_ignore_ascii_case("payload")
+                && let Some(items) = value.as_array_mut()
+            {
+                items.retain(|v| {
+                    let Some(p) = v.as_object() else {
+                        return true;
+                    };
+                    let unsafe_item =
+                        proxy_str(p, "type").is_some_and(|k| is_unsafe_auto_kind(&k));
+                    if unsafe_item && let Some(name) = proxy_str(p, "name") {
+                        if !prefix.is_empty() || !suffix.is_empty() {
+                            direct_nodes.insert(format!("{prefix}{name}{suffix}"));
+                        }
+                        direct_nodes.insert(name);
+                    }
+                    !unsafe_item
+                });
+                for proxy in items.iter_mut().filter_map(|v| v.as_object_mut()) {
+                    remove_proxy_field(proxy, "interface-name");
+                    remove_proxy_field(proxy, "routing-mark");
                 }
             }
+        }
+        ensure_excludes_unsafe_types(provider);
+        let next_override = match field(provider, "override") {
+            None | Some(serde_json::Value::Null) => Some(concord_config::Map::new()),
+            Some(serde_json::Value::Object(existing)) => Some(existing.clone()),
+            Some(_) => None,
+        };
+        if let Some(mut over) = next_override {
+            remove_proxy_field(&mut over, "interface-name");
+            remove_proxy_field(&mut over, "routing-mark");
+            over.insert("interface-name".into(), "".into());
+            over.insert("routing-mark".into(), serde_json::json!(0));
+            remove_ci(provider, "override");
+            provider.insert("override".into(), serde_json::Value::Object(over));
         }
     }
     let is_direct_target = |name: &str| {
@@ -300,19 +326,8 @@ fn read_profile(bytes: &[u8]) -> Result<(RawConfig, bool), i32> {
                 group.insert("proxies".into(), sanitized);
             }
         }
-        if uses_providers && !excludes_unsafe_auto_types(group) {
-            let mut excluded = lenient_str(group, "exclude-type").unwrap_or_default();
-            for kind in ["direct", "rematch"] {
-                if !excludes_proxy_type(group, kind) {
-                    if excluded.trim().is_empty() {
-                        excluded = kind.to_owned();
-                    } else {
-                        excluded = format!("{excluded}|{kind}");
-                    }
-                }
-            }
-            remove_ci(group, "exclude-type");
-            group.insert("exclude-type".into(), excluded.into());
+        if uses_providers {
+            ensure_excludes_unsafe_types(group);
         }
     }
     raw.tun = defaults.tun;

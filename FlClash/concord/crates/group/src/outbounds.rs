@@ -389,24 +389,131 @@ impl Outbounds {
         })
     }
 
-    pub fn exit_signature(&self, resolved: &Resolved) -> Option<String> {
-        if let Resolved::Rematch(leaf) = resolved {
-            let info = leaf.info();
-            return Some(format!("{}\0{:?}\0{}", node_exit(info), info.kind, info.addr));
-        }
-        let Resolved::Route {
-            leaf, exit_group, ..
-        } = resolved
-        else {
-            return None;
-        };
-        Some(match exit_group {
-            Some(group) => load_balancer_exit(group),
-            None => {
-                let info = leaf.info();
-                format!("{}\0{:?}\0{}", node_exit(info), info.kind, info.addr)
+    fn append_info_signature(
+        &self,
+        info: &concord_common::OutboundInfo,
+        flow: &FlowMeta,
+        host_ips: &dyn Fn(&str) -> String,
+        visited: &mut Vec<Arc<str>>,
+        out: &mut String,
+    ) {
+        use std::fmt::Write;
+        let _ = write!(
+            out,
+            "{}\0{:?}\0{}\0{}",
+            node_exit(info),
+            info.kind,
+            info.addr,
+            host_ips(&info.addr)
+        );
+        let dialer = self.node(&info.name).and_then(|n| match n {
+            Node::Leaf(leaf) => leaf.dialer_proxy().cloned(),
+            Node::Group(_) => None,
+        });
+        if let Some(via) = dialer
+            && visited.len() < 8
+            && !visited.iter().any(|seen| seen == &via)
+        {
+            visited.push(via.clone());
+            let _ = write!(out, "\0via={via}->");
+            match self.preview(&via, flow, None) {
+                Resolved::Route {
+                    leaf, exit_group, ..
+                } => {
+                    if let Some(group) = exit_group.as_deref() {
+                        self.append_group_signature(group, flow, host_ips, visited, out);
+                    } else {
+                        self.append_info_signature(leaf.info(), flow, host_ips, visited, out);
+                    }
+                }
+                Resolved::Rematch(leaf) => {
+                    self.append_info_signature(leaf.info(), flow, host_ips, visited, out);
+                }
+                _ => out.push_str("unresolved"),
             }
-        })
+        }
+    }
+
+    fn append_group_signature(
+        &self,
+        group: &str,
+        flow: &FlowMeta,
+        host_ips: &dyn Fn(&str) -> String,
+        visited: &mut Vec<Arc<str>>,
+        out: &mut String,
+    ) {
+        use std::fmt::Write;
+        out.push_str(&load_balancer_exit(group));
+        if let Some(g) = self.chain_group(group) {
+            let members = g.members();
+            for member in g.listing(&members) {
+                let _ = write!(out, "\0member={member}:");
+                match self.preview(&member, flow, None) {
+                    Resolved::Route {
+                        leaf,
+                        exit_group: Some(nested),
+                        ..
+                    } if nested.as_ref() != group => {
+                        let mut branch = visited.clone();
+                        if branch.len() < 8 && !branch.iter().any(|seen| seen == &nested) {
+                            branch.push(nested.clone());
+                            self.append_group_signature(&nested, flow, host_ips, &mut branch, out);
+                        } else {
+                            let _ = write!(out, "{}", leaf.info().addr);
+                        }
+                    }
+                    Resolved::Route { leaf, .. } | Resolved::Rematch(leaf) => {
+                        let mut branch = visited.clone();
+                        self.append_info_signature(leaf.info(), flow, host_ips, &mut branch, out);
+                    }
+                    _ => out.push_str("unresolved"),
+                }
+            }
+        }
+    }
+
+    pub fn resolved_signature(
+        &self,
+        info: &concord_common::OutboundInfo,
+        exit_group: Option<&str>,
+        flow: &FlowMeta,
+        host_ips: &dyn Fn(&str) -> String,
+    ) -> String {
+        let mut out = String::new();
+        let mut visited = Vec::new();
+        match exit_group {
+            Some(group) => {
+                visited.push(Arc::from(group));
+                self.append_group_signature(group, flow, host_ips, &mut visited, &mut out);
+            }
+            None => {
+                visited.push(info.name.clone());
+                self.append_info_signature(info, flow, host_ips, &mut visited, &mut out);
+            }
+        }
+        out
+    }
+
+    pub fn exit_signature(
+        &self,
+        resolved: &Resolved,
+        flow: &FlowMeta,
+        host_ips: &dyn Fn(&str) -> String,
+    ) -> Option<String> {
+        match resolved {
+            Resolved::Rematch(leaf) => {
+                Some(self.resolved_signature(leaf.info(), None, flow, host_ips))
+            }
+            Resolved::Route {
+                leaf, exit_group, ..
+            } => Some(self.resolved_signature(
+                leaf.info(),
+                exit_group.as_deref(),
+                flow,
+                host_ips,
+            )),
+            _ => None,
+        }
     }
 
     /// After the leaf, each hop already denotes a configured group, even if a provider now shadows it.

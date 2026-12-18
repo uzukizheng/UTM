@@ -112,13 +112,33 @@ fn exits(engine: &Engine, subnet: crate::Subnet) -> Picks {
         dscp: 0,
     };
     let out = &runtime.outbounds;
+    let host_ips = |addr: &str| {
+        let host = concord_common::addr::split_host_port(addr)
+            .map(|(h, _)| h)
+            .unwrap_or("");
+        if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+            return String::new();
+        }
+        match runtime.dns.hosts().search(host, false) {
+            (Some(hv), _) if !hv.is_domain => format!("{:?}", hv.ips),
+            (Some(hv), _) => format!("domain:{:?}", hv.domain),
+            _ => String::new(),
+        }
+    };
     out.groups()
         .iter()
-        .filter(|g| g.is_selectable() && g.name().as_ref() != "GLOBAL")
+        .filter(|g| g.name().as_ref() != "GLOBAL")
         .map(|g| {
+            if g.is_load_balance() {
+                let resolved = out.preview(g.name(), &flow, None);
+                let exit = out
+                    .exit_signature(&resolved, &flow, &host_ips)
+                    .unwrap_or_else(|| g.name().to_string());
+                return (g.name().to_string(), exit);
+            }
             let pick = g.now(&flow);
             let exit = out
-                .exit_signature(&out.preview(&pick, &flow, None))
+                .exit_signature(&out.preview(&pick, &flow, None), &flow, &host_ips)
                 .unwrap_or(pick);
             (g.name().to_string(), exit)
         })

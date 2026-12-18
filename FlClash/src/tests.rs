@@ -2085,3 +2085,166 @@ fn reloading_same_named_proxy_with_new_endpoint_closes_live_guest_connections() 
     assert_eq!(reload_privacy(&guest, &yaml2, Default::default()), 0);
     assert_eq!(worker.join().unwrap(), 0);
 }
+
+#[test]
+fn duplicate_case_keys_provider_shadowing_and_unprotected_proxy_nameserver_cannot_leak_guest_traffic() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let direct_canary = TcpListener::bind("127.0.0.1:0").unwrap();
+    direct_canary.set_nonblocking(true).unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let canary_port = direct_canary.local_addr().unwrap().port();
+
+    let yaml = format!(
+        r#"proxies:
+  - {{name: 1, type: socks5, server: 127.0.0.1, port: {proxy_port}}}
+proxy-providers:
+  shadow_prov:
+    type: inline
+    override:
+      additional-prefix: "Auto"
+    payload:
+      - {{name: Group, type: direct}}
+      - {{name: Safe, type: socks5, server: 127.0.0.1, port: {proxy_port}}}
+proxy-groups:
+  - {{name: AutoGroup, TYPE: url-test, type: select, proxies: [DIRECT, 1]}}
+  - {{name: HiddenSel, type: select, HIDDEN: true, hidden: false, proxies: [DIRECT, 1]}}
+dns:
+  enable: true
+  NAMESERVER-POLICY:
+    '+.test': 'tcp://127.0.0.1:{canary_port}'
+  nameserver-policy: null
+rules:
+  - NETWORK,TCP,AutoGroup
+  - MATCH,1
+"#
+    );
+
+    let (raw, mut policy) = protection::Protection::default()
+        .prepare(yaml.as_bytes())
+        .unwrap();
+    assert!(!raw.dns.contains_key("NAMESERVER-POLICY"));
+    assert!(!raw.dns.contains_key("nameserver-policy"));
+    assert_eq!(
+        raw.proxy_providers["shadow_prov"]["exclude-type"],
+        serde_json::json!("direct|rematch")
+    );
+    assert_eq!(
+        raw.proxy_groups[0]["proxies"],
+        serde_json::json!(["1"])
+    );
+    assert_eq!(
+        raw.proxy_groups[1]["proxies"],
+        serde_json::json!(["1"])
+    );
+    assert_eq!(policy.packet.dns_proxy.as_deref(), Some("1"));
+
+    // Even when privacy.dns is false and a profile has no proxy routes, proxy-server-nameserver stays refused.
+    let (raw_no_guard, _) = (protection::Protection {
+        dns: false,
+        ..Default::default()
+    })
+    .prepare(b"dns:\n  proxy-server-nameserver: [system]\nrules:\n  - MATCH,DIRECT")
+    .unwrap();
+    assert_eq!(
+        raw_no_guard.dns["proxy-server-nameserver"],
+        serde_json::json!(["rcode://refused"])
+    );
+
+    // End-to-end guest TCP flow hits Safe/1 over SOCKS5 instead of being shadowed to DIRECT.
+    policy.packet.allow_loopback_direct = true;
+    let handler = std::thread::spawn(move || {
+        let mut peer = socks_request(&proxy);
+        let mut req = [0; 10];
+        peer.read_exact(&mut req).unwrap();
+        peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).unwrap();
+    });
+    let guest = Guest::new(&yaml);
+    let _port = guest.connect("198.51.100.42:80".parse().unwrap());
+    handler.join().unwrap();
+    assert!(direct_canary.accept().is_err());
+}
+
+#[test]
+fn reloading_load_balance_members_dialer_proxy_or_proxy_hosts_closes_live_guest_connections() {
+    // 1. Proxy server hostname mapped via static `hosts:` changing IP on reload.
+    {
+        let proxy1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy1.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            loop {
+                let mut peer = socks_request(&proxy1);
+                let mut head = [0u8; 4];
+                peer.read_exact(&mut head).unwrap();
+                if head[3] != 1 {
+                    // Ignore the load-balancer's domain health-check probe (ATYP == 3).
+                    let _ = peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    continue;
+                }
+                let mut addr_port = [0u8; 6];
+                peer.read_exact(&mut addr_port).unwrap();
+                assert_eq!(&addr_port[..4], &[198, 51, 100, 21]);
+                peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut greeting = [0u8; 5];
+                peer.read_exact(&mut greeting).unwrap();
+                accepted_tx.send(()).unwrap();
+                let mut buf = [0u8; 16];
+                return peer.read(&mut buf).unwrap_or(0);
+            }
+        });
+        let yaml1 = format!(
+            "hosts:\n  edge.example: 127.0.0.1\nproxies:\n  - {{name: Exit, type: socks5, server: edge.example, port: {port}}}\nrules:\n  - MATCH,Exit"
+        );
+        let yaml2 = format!(
+            "hosts:\n  edge.example: 198.51.100.99\nproxies:\n  - {{name: Exit, type: socks5, server: edge.example, port: {port}}}\nrules:\n  - MATCH,Exit"
+        );
+        let guest = Guest::new(&yaml1);
+        let _p = guest.connect("198.51.100.21:80".parse().unwrap());
+        accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(reload_privacy(&guest, &yaml2, Default::default()), 0);
+        assert_eq!(worker.join().unwrap(), 0);
+    }
+
+    // 2. Load-balance group member endpoint changing on reload.
+    {
+        let proxy1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = proxy1.local_addr().unwrap().port();
+        let port2 = proxy2.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            loop {
+                let mut peer = socks_request(&proxy1);
+                let mut head = [0u8; 4];
+                peer.read_exact(&mut head).unwrap();
+                if head[3] != 1 {
+                    // Ignore the load-balancer's domain health-check probe (ATYP == 3).
+                    let _ = peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    continue;
+                }
+                let mut addr_port = [0u8; 6];
+                peer.read_exact(&mut addr_port).unwrap();
+                assert_eq!(&addr_port[..4], &[198, 51, 100, 22]);
+                peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut greeting = [0u8; 5];
+                peer.read_exact(&mut greeting).unwrap();
+                accepted_tx.send(()).unwrap();
+                let mut buf = [0u8; 16];
+                return peer.read(&mut buf).unwrap_or(0);
+            }
+        });
+        let yaml1 = format!(
+            "proxies:\n  - {{name: M1, type: socks5, server: 127.0.0.1, port: {port1}}}\nproxy-groups:\n  - {{name: LB, type: load-balance, proxies: [M1]}}\nrules:\n  - MATCH,LB"
+        );
+        let yaml2 = format!(
+            "proxies:\n  - {{name: M1, type: socks5, server: 127.0.0.1, port: {port2}}}\nproxy-groups:\n  - {{name: LB, type: load-balance, proxies: [M1]}}\nrules:\n  - MATCH,LB"
+        );
+        let guest = Guest::new(&yaml1);
+        let _p = guest.connect("198.51.100.22:80".parse().unwrap());
+        accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(reload_privacy(&guest, &yaml2, Default::default()), 0);
+        assert_eq!(worker.join().unwrap(), 0);
+    }
+}

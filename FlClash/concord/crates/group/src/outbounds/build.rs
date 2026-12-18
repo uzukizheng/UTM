@@ -308,10 +308,12 @@ impl Outbounds {
                     ConfigError::new(format!("proxy {} is the duplicate name", def.name)).into(),
                 );
             }
+            let dialer = (!def.common.dialer_proxy.is_empty())
+                .then(|| Arc::from(def.common.dialer_proxy.as_str()));
             let (name, entry) = match factory.build_def(&def) {
                 Ok(outbound) => {
                     let name = outbound.info().name.clone();
-                    (name, Entry::Leaf(Leaf::new(outbound, None)))
+                    (name, Entry::Leaf(Leaf::with_dialer(outbound, None, dialer)))
                 }
                 Err(failure) => {
                     profile

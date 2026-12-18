@@ -440,7 +440,9 @@ impl Tunnel {
         if policy.local_only {
             return Some(Arc::from("REJECT"));
         }
-        let proxy = policy.dns_proxy?;
+        let Some(proxy) = policy.dns_proxy else {
+            return policy.guard_direct_host.then(|| Arc::from("REJECT"));
+        };
         if &*proxy == "REJECT" {
             return Some(proxy);
         }

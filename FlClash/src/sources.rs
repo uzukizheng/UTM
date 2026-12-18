@@ -45,7 +45,10 @@ impl Source {
                 .proxy_providers
                 .values()
                 .chain(raw.rule_providers.values())
-                .any(|p| crate::field(p, "type").and_then(Value::as_str) != Some("inline"))
+                .any(|p| {
+                    !crate::lenient_str(p, "type")
+                        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("inline"))
+                })
         {
             return Err(LOCAL_ONLY);
         }
@@ -62,14 +65,12 @@ impl Source {
             }
         }
         for provider in raw.rule_providers.values() {
-            let behavior = crate::field(provider, "behavior")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let behavior_owned = crate::lenient_str(provider, "behavior");
+            let behavior = behavior_owned.as_deref().unwrap_or("").trim();
             if (behavior.is_empty() || behavior.eq_ignore_ascii_case("classical"))
-                && let Some(lines) = crate::field(provider, "payload").and_then(Value::as_array)
+                && let Some(lines) = crate::lenient_strings(provider, "payload")
             {
-                for line in lines.iter().filter_map(Value::as_str) {
+                for line in &lines {
                     if parse_entry(line).is_ok_and(|rule| needs_database(&rule.cond)) {
                         return Err(LOCAL_ONLY);
                     }
@@ -85,18 +86,17 @@ impl Source {
                 return Err(LOCAL_ONLY);
             }
         }
-        if let Some(filter) = crate::field(dns, "fake-ip-filter").and_then(Value::as_array)
-            && filter.iter().filter_map(Value::as_str).any(|s| {
+        if let Some(filter) = crate::lenient_strings(dns, "fake-ip-filter")
+            && filter.iter().any(|s| {
                 uses_geosite(s) || parse_rule(s).is_ok_and(|rule| needs_database(&rule.cond))
             })
         {
             return Err(LOCAL_ONLY);
         }
         if let Some(filter) = crate::field(dns, "fallback-filter").and_then(Value::as_object)
-            && (crate::field(filter, "geoip") == Some(&Value::Bool(true))
-                || crate::field(filter, "geosite")
-                    .and_then(Value::as_array)
-                    .is_some_and(|v| !v.is_empty()))
+            && (crate::lenient_bool(filter, "geoip")
+                || crate::lenient_strings(filter, "geosite")
+                    .is_some_and(|v| v.iter().any(|s| !s.is_empty())))
         {
             return Err(LOCAL_ONLY);
         }

@@ -70,8 +70,13 @@ pub fn subscription(bytes: &[u8]) -> Option<String> {
     };
     let mut names = Vec::new();
     for proxy in &proxies {
-        let name = proxy.get("name")?.as_str()?;
-        if name.is_empty() || matches!(name, "DIRECT" | "REJECT" | "GLOBAL" | "PROXY") {
+        let name = crate::proxy_str(proxy, "name")?;
+        if name.is_empty()
+            || matches!(
+                name.as_str(),
+                "DIRECT" | "REJECT" | "GLOBAL" | "PROXY" | "COMPATIBLE" | "PASS"
+            )
+        {
             return None;
         }
         names.push(name);
