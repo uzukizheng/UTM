@@ -1510,13 +1510,27 @@ class UTMRemoteData: UTMData {
     }
 
     /// The Apple virtual machine displays that are open, which come back on a new connection.
+    #if DEBUG
+    var appleDisplaysOverrideForTesting: [UTMRemoteAppleDisplay]?
+    #endif
     private var appleDisplays: [UTMRemoteAppleDisplay] {
+        #if DEBUG
+        if let override = appleDisplaysOverrideForTesting {
+            return override
+        }
+        #endif
         #if os(macOS)
-        vmWindows.values.compactMap { ($0 as? VMDisplayRemoteWindowController)?.remoteDisplay }
+        return vmWindows.values.compactMap { ($0 as? VMDisplayRemoteWindowController)?.remoteDisplay }
         #else
-        appleDisplay.map { [$0] } ?? []
+        return appleDisplay.map { [$0] } ?? []
         #endif
     }
+
+    #if DEBUG
+    func seedVirtualMachinesForTesting(_ vms: [VMData]) {
+        listReplace(with: vms)
+    }
+    #endif
 
     override init() {
         super.init()
@@ -2045,6 +2059,45 @@ class UTMRemoteData: UTMData {
         return true
     }
 
+    private func reconcileRemoteVirtualMachines(
+        orderedIDs: [UUID],
+        items: [UTMRemoteMessageServer.VirtualMachineInformation],
+        server: UTMRemoteClient.Remote,
+        reloadExistingOnIOS: Bool
+    ) -> [VMData] {
+        let existingByID = virtualMachines.reduce(into: [UUID: VMRemoteData]()) { partialResult, vm in
+            if let remoteVM = vm as? VMRemoteData {
+                partialResult[vm.id] = remoteVM
+            }
+        }
+        let itemsByID = items.reduce(into: [UUID: UTMRemoteMessageServer.VirtualMachineInformation]()) { partialResult, item in
+            partialResult[item.id] = item
+        }
+        #if !os(macOS)
+        let openSessionVms = VMSessionState.allActiveSessions.values.map({ $0.vm })
+        #endif
+        return orderedIDs.compactMap { id -> VMData? in
+            guard let item = itemsByID[id] else {
+                return nil
+            }
+            #if os(macOS)
+            // a virtual machine keeps its object, and with it its window, across list pushes and reconnects
+            if let existing = existingByID[id], existing.backend == item.backend {
+                existing.update(fromRemoteItem: item, server: server)
+                return existing
+            }
+            return VMRemoteData(fromRemoteItem: item)
+            #else
+            if !reloadExistingOnIOS, let existing = existingByID[id], existing.backend == item.backend {
+                existing.update(fromRemoteItem: item, server: server)
+                return existing
+            }
+            let wrapped = openSessionVms.first(where: { $0.id == item.id }) as? UTMRemoteSpiceVirtualMachine
+            return VMRemoteData(fromRemoteItem: item, existingWrapped: wrapped)
+            #endif
+        }
+    }
+
     private func listRefreshFromRemote() async throws {
         let localRevision = beginRemoteListUpdate()
         guard let server = await remoteClient.server else {
@@ -2066,22 +2119,12 @@ class UTMRemoteData: UTMData {
         ) else {
             return
         }
-        #if os(macOS)
-        // a virtual machine keeps its object, and with it its window, on a connection made again
-        let vms = items.map { item -> VMData in
-            if let existing = virtualMachines.first(where: { $0.id == item.id }) as? VMRemoteData, existing.backend == item.backend {
-                existing.update(fromRemoteItem: item, server: server)
-                return existing
-            }
-            return VMRemoteData(fromRemoteItem: item)
-        }
-        #else
-        let openSessionVms = VMSessionState.allActiveSessions.values.map({ $0.vm })
-        let vms = items.map { item in
-            let wrapped = openSessionVms.first(where: { $0.id == item.id }) as? UTMRemoteSpiceVirtualMachine
-            return VMRemoteData(fromRemoteItem: item, existingWrapped: wrapped)
-        }
-        #endif
+        let vms = reconcileRemoteVirtualMachines(
+            orderedIDs: snapshot.ids,
+            items: items,
+            server: server,
+            reloadExistingOnIOS: true
+        )
         await loadVirtualMachines(vms, server: server, localRevision: localRevision, wireSequence: snapshot.sequence)
     }
 
@@ -2141,21 +2184,12 @@ class UTMRemoteData: UTMData {
         ) else {
             return
         }
-        var existing = virtualMachines.reduce(into: [:]) { partialResult, vm in
-            partialResult[vm.id] = vm
-        }
-        // those listed already too: one renamed on the Mac keeps its ID
-        for item in fetchedItems {
-            if let vm = existing[item.id] {
-                (vm as? VMRemoteData)?.updateName(item.name)
-                if let usesFlClash = item.usesFlClash {
-                    (vm as? VMRemoteData)?.usesFlClash = usesFlClash
-                }
-            } else {
-                existing[item.id] = VMRemoteData(fromRemoteItem: item)
-            }
-        }
-        let vms = ids.compactMap({ existing[$0] })
+        let vms = reconcileRemoteVirtualMachines(
+            orderedIDs: ids,
+            items: fetchedItems,
+            server: server,
+            reloadExistingOnIOS: false
+        )
         await loadVirtualMachines(vms, server: server, localRevision: localRevision, wireSequence: wireSequence)
     }
 

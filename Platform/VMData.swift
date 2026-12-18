@@ -493,27 +493,6 @@ class VMRemoteData: VMData {
         self.registryEntryWrapped!.externalDrives = item.mountedDrives.mapValues({ UTMRegistryEntry.File(dummyFromPath: $0) })
     }
 
-    /// Takes what the Mac says of the virtual machine now, on a connection made again: the object, and
-    /// the window showing it, outlive the connection.
-    func update(fromRemoteItem item: UTMRemoteMessageServer.VirtualMachineInformation, server: UTMRemoteClient.Remote) {
-        _isShortcut = item.isShortcut
-        remoteState = item.state
-        if let usesFlClash = item.usesFlClash {
-            self.usesFlClash = usesFlClash
-        }
-        isTakeoverAllowed = item.isTakeoverAllowed
-        updateName(item.name)
-        if let entry = registryEntry {
-            entry.isSuspended = item.isSuspended
-            entry.externalDrives = item.mountedDrives.mapValues({ UTMRegistryEntry.File(dummyFromPath: $0) })
-        }
-        if let vm = wrapped as? any UTMRemoteVirtualMachine {
-            vm.replaceServer(server)
-            Task {
-                await vm.updateRemoteState(item.state)
-            }
-        }
-    }
     #else
     init(fromRemoteItem item: UTMRemoteMessageServer.VirtualMachineInformation, existingWrapped: UTMRemoteSpiceVirtualMachine? = nil) {
         self.backend = item.backend
@@ -528,6 +507,45 @@ class VMRemoteData: VMData {
         self.registryEntryWrapped!.name = item.name
         self.registryEntryWrapped!.isSuspended = item.isSuspended
         self.registryEntryWrapped!.externalDrives = item.mountedDrives.mapValues({ UTMRegistryEntry.File(dummyFromPath: $0) })
+    }
+    #endif
+
+    /// Takes what the Mac says of the virtual machine now, on a list update or a connection made again:
+    /// the object, and any window showing it, outlive the connection.
+    func update(fromRemoteItem item: UTMRemoteMessageServer.VirtualMachineInformation, server: UTMRemoteClient.Remote) {
+        _isShortcut = item.isShortcut
+        remoteState = item.state
+        if let usesFlClash = item.usesFlClash {
+            self.usesFlClash = usesFlClash
+        }
+        isTakeoverAllowed = item.isTakeoverAllowed
+        updateName(item.name)
+        if let entry = registryEntry {
+            entry.isSuspended = item.isSuspended
+            entry.externalDrives = item.mountedDrives.mapValues({ UTMRegistryEntry.File(dummyFromPath: $0) })
+        }
+        #if os(macOS)
+        if let vm = wrapped as? any UTMRemoteVirtualMachine {
+            vm.replaceServer(server)
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                await (self.wrapped as? any UTMRemoteVirtualMachine)?.updateRemoteState(self.remoteState)
+            }
+        }
+        #else
+        if let vm = wrapped as? UTMRemoteSpiceVirtualMachine {
+            vm.replaceServer(server)
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                await (self.wrapped as? UTMRemoteSpiceVirtualMachine)?.updateRemoteState(self.remoteState)
+            }
+        }
+        #endif
+    }
+
+    #if DEBUG
+    func installWrappedForTesting(_ vm: any UTMVirtualMachine) {
+        wrapped = vm
     }
     #endif
 

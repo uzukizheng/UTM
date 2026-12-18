@@ -148,6 +148,10 @@ final class UTMRemoteSpiceVirtualMachine: UTMSpiceVirtualMachine {
         // not needed
     }
 
+    func replaceServer(_ server: UTMRemoteClient.Remote) {
+        self.server = server
+    }
+
     func reconnectServer(_ body: () async throws -> UTMRemoteClient.Remote) async throws {
         try await _state.operation(during: .resuming) {
             self.server = try await body()

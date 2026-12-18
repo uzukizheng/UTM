@@ -1468,6 +1468,299 @@ final class UTMRemoteMessageTests: XCTestCase {
         _ = try await barrier3()
         XCTAssertEqual(host.audioEnableRequests, requestsBeforeBackgroundNotice, "Backgrounded display must not re-enable Mac audio capture")
     }
+
+    @MainActor
+    func testLoadedRemoteVMRebindsConnectionAndUpdatesStateWhenPushOvertakesReconnect() async throws {
+        typealias S = UTMRemoteMessageServer
+        typealias C = UTMRemoteMessageClient
+
+        actor ReconnectVMServer: LocalInterface {
+            typealias ID = UTMRemoteMessageServer
+            let id: UUID
+            let gate: XCTestExpectation?
+            private var parked: CheckedContinuation<Void, Never>?
+            private var released = false
+
+            init(id: UUID, gate: XCTestExpectation?) {
+                self.id = id
+                self.gate = gate
+            }
+
+            func release() {
+                released = true
+                parked?.resume()
+                parked = nil
+            }
+
+            nonisolated func handle(error: Error) {}
+
+            func handle(message: ID, data: Data) async throws -> Data {
+                switch message {
+                case .listVirtualMachines:
+                    return try ID.ListVirtualMachines.Reply(ids: [id]).encode()
+                case .getVirtualMachineInformation:
+                    let req = try ID.GetVirtualMachineInformation.Request.decode(data)
+                    if let gate = gate, req.ids.count == 1 && !released {
+                        await withCheckedContinuation { continuation in
+                            parked = continuation
+                            gate.fulfill()
+                        }
+                    }
+                    let isPush = req.ids.count > 1
+                    let infos = req.ids.map { vmID in
+                        ID.VirtualMachineInformation(
+                            id: vmID,
+                            name: isPush ? "Fresh" : "Snapshot",
+                            path: "/Mock.utm",
+                            isShortcut: false,
+                            isSuspended: false,
+                            isTakeoverAllowed: true,
+                            backend: vmID == id ? .apple : .qemu,
+                            state: .started,
+                            mountedDrives: ["drive0": "boot.iso"],
+                            usesFlClash: true
+                        )
+                    }
+                    return try ID.GetVirtualMachineInformation.Reply(informations: infos).encode()
+                default:
+                    throw PeerError.unsupportedMessage(message.rawValue)
+                }
+            }
+        }
+
+        for overlap in [false, true] {
+            let id = UUID()
+            let second = UUID()
+            let data = UTMRemoteData()
+            let oldPipe = InMemoryDuplexPipe()
+            let newPipe = InMemoryDuplexPipe()
+            let oldServer = ReconnectVMServer(id: id, gate: nil)
+            let oldServerPeer = UTMRemotePeer(incoming: oldPipe.serverIncoming, send: oldPipe.serverSend, close: oldPipe.close, localInterface: oldServer)
+            let oldLocal = UTMRemoteClient.Local(data: data)
+            let oldClientPeer = UTMRemotePeer(incoming: oldPipe.clientIncoming, send: oldPipe.clientSend, close: oldPipe.close, localInterface: oldLocal)
+            let dummyConn = NWConnection(host: "127.0.0.1", port: 1, using: .tcp)
+            let oldRemote = UTMRemoteClient.Remote(peer: oldClientPeer, connection: dummyConn, host: "127.0.0.1")
+            oldLocal.bindServerForTesting(oldRemote)
+
+            let gate = expectation(description: "snapshot details held (overlap=\(overlap))")
+            let newServer = ReconnectVMServer(id: id, gate: gate)
+            let newServerPeer = UTMRemotePeer(incoming: newPipe.serverIncoming, send: newPipe.serverSend, close: newPipe.close, localInterface: newServer)
+            let newLocal = UTMRemoteClient.Local(data: data)
+            let newClientPeer = UTMRemotePeer(incoming: newPipe.clientIncoming, send: newPipe.clientSend, close: newPipe.close, localInterface: newLocal)
+            let newRemote = UTMRemoteClient.Remote(peer: newClientPeer, connection: dummyConn, host: "127.0.0.1")
+            newLocal.bindServerForTesting(newRemote)
+            defer {
+                Task { await data.remoteClient.setConnectOverrideForTesting(nil) }
+                oldRemote.close()
+                oldServerPeer.close()
+                newRemote.close()
+                newServerPeer.close()
+                oldPipe.close()
+                newPipe.close()
+            }
+
+            await data.remoteClient.setConnectOverrideForTesting { _ in oldRemote }
+            try await data.remoteClient.connect(.init())
+
+            let initialItem = S.VirtualMachineInformation(
+                id: id,
+                name: "Initial",
+                path: "/Mock.utm",
+                isShortcut: false,
+                isSuspended: true,
+                isTakeoverAllowed: false,
+                backend: .apple,
+                state: .paused,
+                mountedDrives: [:],
+                usesFlClash: false
+            )
+            let vm = VMRemoteData(fromRemoteItem: initialItem)
+            let config = UTMAppleConfiguration()
+            config.information.name = "Initial"
+            let wrapped = UTMRemoteStreamedVirtualMachine(
+                forRemoteServer: oldRemote,
+                remotePath: initialItem.path,
+                isShortcut: false,
+                entry: try XCTUnwrap(vm.registryEntry),
+                config: config
+            )
+            await wrapped.updateRemoteState(.paused)
+            vm.installWrappedForTesting(wrapped)
+            data.seedVirtualMachinesForTesting([vm])
+            XCTAssertTrue(vm.isLoaded)
+            XCTAssertEqual(vm.remoteState, .paused)
+
+            await data.remoteClient.setConnectOverrideForTesting { _ in newRemote }
+            let reconnectTask = Task { @MainActor in
+                try await data.reconnect(to: .init())
+            }
+            await fulfillment(of: [gate], timeout: 2.0)
+            XCTAssertTrue(oldRemote.isClosed)
+
+            if overlap {
+                let push = newServerPeer.enqueuePreencoded(
+                    id: C.ListHasChanged.id.rawValue,
+                    data: try C.ListHasChanged.Request(ids: [id, second]).encode()
+                )
+                _ = try await UTMRemoteClient.withDeadline(2.0) { try await push.wait() }
+                XCTAssertEqual(data.virtualMachines.map(\.id), [id, second])
+            }
+
+            await newServer.release()
+            try await reconnectTask.value
+            await Task { @MainActor in }.value
+
+            let currentIDs = try await newRemote.listVirtualMachines()
+            XCTAssertEqual(currentIDs, [id])
+            let viaRetainedVM = try? await wrapped.server.listVirtualMachines()
+            XCTAssertTrue(data.virtualMachines.first === vm, "overlap=\(overlap) lost VMRemoteData identity")
+            XCTAssertTrue(wrapped.server === newRemote, "overlap=\(overlap) retained VM kept closed server")
+            XCTAssertEqual(viaRetainedVM, [id], "overlap=\(overlap) RPC via retained VM failed")
+            XCTAssertEqual(vm.remoteState, .started)
+            XCTAssertEqual(wrapped.state, .started)
+            XCTAssertTrue(vm.isTakeoverAllowed)
+            XCTAssertTrue(vm.usesFlClash)
+            if overlap {
+                XCTAssertEqual(data.virtualMachines.map(\.id), [id, second])
+                XCTAssertEqual(vm.detailsTitleLabel, "Fresh")
+            } else {
+                XCTAssertEqual(data.virtualMachines.map(\.id), [id])
+                XCTAssertEqual(vm.detailsTitleLabel, "Snapshot")
+            }
+        }
+    }
+
+    @MainActor
+    func testEndToEndReconnectDefersAndCompletesForegroundDisplayResumeDuringListRefresh() async throws {
+        actor GateServer: LocalInterface {
+            typealias ID = UTMRemoteMessageServer
+            private var events: [ID] = []
+            private var pending: CheckedContinuation<Void, Never>?
+            private let gate: XCTestExpectation?
+            private var released = false
+
+            init(gate: XCTestExpectation?) {
+                self.gate = gate
+            }
+
+            func release() {
+                released = true
+                pending?.resume()
+                pending = nil
+            }
+
+            func snapshot() -> [ID] {
+                events
+            }
+
+            nonisolated func handle(error: Error) {}
+
+            func handle(message: ID, data: Data) async throws -> Data {
+                switch message {
+                case .listVirtualMachines:
+                    return try ID.ListVirtualMachines.Reply(ids: []).encode()
+                case .getVirtualMachineInformation:
+                    if let gate = gate, !released {
+                        await withCheckedContinuation { continuation in
+                            pending = continuation
+                            gate.fulfill()
+                        }
+                    }
+                    return try ID.GetVirtualMachineInformation.Reply(informations: []).encode()
+                case .openDisplay:
+                    events.append(message)
+                    return try ID.OpenDisplay.Reply(codec: "avc1", width: 1280, height: 720, canShareClipboard: true).encode()
+                case .closeDisplay:
+                    events.append(message)
+                    return try ID.CloseDisplay.Reply().encode()
+                case .configureDisplayAudio:
+                    let req = try ID.ConfigureDisplayAudio.Request.decode(data)
+                    if req.isEnabled {
+                        events.append(message)
+                    }
+                    return try ID.ConfigureDisplayAudio.Reply(unavailableReason: nil).encode()
+                case .configureDisplay:
+                    return try ID.ConfigureDisplay.Reply(diagnostics: "{}").encode()
+                default:
+                    throw PeerError.unsupportedMessage(message.rawValue)
+                }
+            }
+        }
+
+        final class EmptyClientLocal: LocalInterface {
+            func handle(message: UTMRemoteMessageClient, data: Data) async throws -> Data { Data() }
+            func handle(error: Error) {}
+        }
+
+        let dummyConn = NWConnection(host: "127.0.0.1", port: 1, using: .tcp)
+        let listGate = expectation(description: "reconnect list refresh held at getVirtualMachineInformation")
+        let serverA = GateServer(gate: nil)
+        let serverB = GateServer(gate: listGate)
+        let pipeA = InMemoryDuplexPipe()
+        let pipeB = InMemoryDuplexPipe()
+        let serverPeerA = UTMRemotePeer(incoming: pipeA.serverIncoming, send: pipeA.serverSend, close: pipeA.close, localInterface: serverA)
+        let clientPeerA = UTMRemotePeer(incoming: pipeA.clientIncoming, send: pipeA.clientSend, close: pipeA.close, localInterface: EmptyClientLocal())
+        let remoteA = UTMRemoteClient.Remote(peer: clientPeerA, connection: dummyConn, host: "127.0.0.1")
+
+        let serverPeerB = UTMRemotePeer(incoming: pipeB.serverIncoming, send: pipeB.serverSend, close: pipeB.close, localInterface: serverB)
+        let clientPeerB = UTMRemotePeer(incoming: pipeB.clientIncoming, send: pipeB.clientSend, close: pipeB.close, localInterface: EmptyClientLocal())
+        let remoteB = UTMRemoteClient.Remote(peer: clientPeerB, connection: dummyConn, host: "127.0.0.1")
+
+        let vmID = UUID()
+        let data = UTMRemoteData()
+        let display = UTMRemoteAppleDisplay(id: vmID, name: "Probe", server: remoteA)
+        data.appleDisplaysOverrideForTesting = [display]
+        defer {
+            display.close()
+            data.appleDisplaysOverrideForTesting = nil
+            Task { await data.remoteClient.setConnectOverrideForTesting(nil) }
+            remoteA.close()
+            remoteB.close()
+            serverPeerA.close()
+            serverPeerB.close()
+            pipeA.close()
+            pipeB.close()
+        }
+
+        func barrier(_ remote: UTMRemoteClient.Remote) async throws {
+            let waiter = try remote.enqueueConfigureDisplay(id: vmID, isKeyframeRequested: false, bitrate: nil)
+            _ = try await UTMRemoteClient.withDeadline(2.0) { try await waiter() }
+        }
+
+        try await display.open(frameRate: 60, bitrate: 0)
+        display.setAudioEnabled(true)
+        data.handleDidEnterBackground()
+        try await barrier(remoteA)
+
+        await data.remoteClient.setConnectOverrideForTesting { _ in remoteB }
+        let reconnectJob = Task { @MainActor in
+            try await data.reconnect(to: .init())
+        }
+        await fulfillment(of: [listGate], timeout: 3.0)
+        XCTAssertTrue(display.server === remoteB)
+        XCTAssertNil(UTMRemoteAppleDisplay.display(for: vmID))
+
+        data.handleDidBecomeActive()
+        XCTAssertEqual(display.recovery, .reconnecting)
+        try await barrier(remoteB)
+        let beforeRelease = await serverB.snapshot()
+        XCTAssertTrue(beforeRelease.isEmpty)
+
+        await serverB.release()
+        try await reconnectJob.value
+        try await barrier(remoteB)
+
+        let afterRelease = await serverB.snapshot()
+        XCTAssertTrue(UTMRemoteAppleDisplay.display(for: vmID) === display)
+        XCTAssertEqual(afterRelease, [.openDisplay, .configureDisplayAudio])
+        XCTAssertEqual(display.recovery, .resuming)
+
+        // Repeated foreground activation is idempotent.
+        data.handleDidBecomeActive()
+        try await barrier(remoteB)
+        let afterRepeat = await serverB.snapshot()
+        XCTAssertEqual(afterRepeat, afterRelease)
+    }
 }
 
 private final class InMemoryDuplexPipe: @unchecked Sendable {

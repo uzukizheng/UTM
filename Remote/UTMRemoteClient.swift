@@ -575,6 +575,12 @@ extension UTMRemoteClient {
             self._server = server
         }
 
+        #if DEBUG
+        func bindServerForTesting(_ server: Remote?) {
+            self.server = server
+        }
+        #endif
+
         private func activeDisplay(for id: UUID) -> UTMRemoteAppleDisplay? {
             guard let display = UTMRemoteAppleDisplay.display(for: id) else {
                 return nil
