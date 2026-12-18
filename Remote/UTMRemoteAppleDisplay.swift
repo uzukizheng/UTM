@@ -143,7 +143,12 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     @MainActor private var recoveryCount = 0
     @MainActor private var recoveryTimeoutTask: Task<Void, Never>?
     @MainActor private var isPausedForBackground = false
+    @MainActor private var isClosed = false
     @MainActor private var streamGeneration: UInt64 = 0
+    private let streamWatermarkLock = NSLock()
+    private var openingStreams = 0
+    private var pendingOpenAcceptedWatermark: UInt64?
+    private var activeStreamWatermark: UInt64 = 0
 
     // decoding, on `queue`
     private let queue = DispatchQueue(label: "UTM Remote Apple Display")
@@ -214,6 +219,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// one it was created with.
     @MainActor
     func open(on server: UTMRemoteClient.Remote? = nil, frameRate: Int, bitrate: Int) async throws {
+        guard !isClosed else {
+            throw UTMRemoteClient.ClientError.connectionClosed
+        }
         if let server = server, server !== self.server {
             replaceConnection(with: server)
             isRelayed = server.isRelayed
@@ -225,10 +233,21 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         register()
         resetFrameTimer()
         let maxSize = Self.preferredMaxDisplaySize
+        beginOpeningStream()
         do {
-            let reply = try await targetServer.openDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
-            guard !isPausedForBackground, generation == streamGeneration, targetServer === self.server else {
-                if (isPausedForBackground || !isOpen), targetServer === self.server, let waitClose = try? targetServer.enqueueCloseDisplay(id: id) {
+            let waitOpen = try targetServer.enqueueOpenDisplay(
+                id: id,
+                codecs: Self.codecs,
+                maxWidth: maxSize.width,
+                maxHeight: maxSize.height,
+                frameRate: frameRate,
+                bitrate: bitrate > 0 ? bitrate : nil,
+                onReplySequence: { [weak self] seq in self?.recordAcceptedStreamSequence(seq) }
+            )
+            let (reply, _) = try await waitOpen()
+            endOpeningStream()
+            guard !isClosed, !isPausedForBackground, generation == streamGeneration, targetServer === self.server else {
+                if (isClosed || isPausedForBackground), targetServer === self.server, canSendCloseDisplayForVM, let waitClose = try? targetServer.enqueueCloseDisplay(id: id) {
                     Task {
                         try? await UTMRemoteClient.withDeadline(2) {
                             try await waitClose()
@@ -256,8 +275,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 syncStreamConfiguration(isKeyframeRequested: needsFallbackKeyframe, bitrate: bitrate > 0 ? bitrate : nil)
             }
         } catch {
+            endOpeningStream()
             if generation == streamGeneration {
-                unregister()
+                _ = unregister()
             }
             throw error
         }
@@ -266,7 +286,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// Asks for another frame rate. The Mac takes one only when a display opens, so the stream opens again.
     @MainActor
     func setFrameRate(_ frameRate: Int) async {
-        guard isOpen, !isPausedForBackground, frameRate != self.frameRate else {
+        guard isOpen, !isClosed, !isPausedForBackground, frameRate != self.frameRate else {
             return
         }
         streamGeneration &+= 1
@@ -275,10 +295,21 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         resetFrameTimer()
         expectNewStream()
         let maxSize = Self.preferredMaxDisplaySize
+        beginOpeningStream()
         do {
-            let reply = try await targetServer.openDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
-            guard isOpen, !isPausedForBackground, generation == streamGeneration, targetServer === self.server else {
-                if (!isOpen || isPausedForBackground), targetServer === self.server, let waitClose = try? targetServer.enqueueCloseDisplay(id: id) {
+            let waitOpen = try targetServer.enqueueOpenDisplay(
+                id: id,
+                codecs: Self.codecs,
+                maxWidth: maxSize.width,
+                maxHeight: maxSize.height,
+                frameRate: frameRate,
+                bitrate: bitrate > 0 ? bitrate : nil,
+                onReplySequence: { [weak self] seq in self?.recordAcceptedStreamSequence(seq) }
+            )
+            let (reply, _) = try await waitOpen()
+            endOpeningStream()
+            guard isOpen, !isClosed, !isPausedForBackground, generation == streamGeneration, targetServer === self.server else {
+                if (!isOpen || isClosed || isPausedForBackground), targetServer === self.server, canSendCloseDisplayForVM, let waitClose = try? targetServer.enqueueCloseDisplay(id: id) {
                     Task {
                         try? await UTMRemoteClient.withDeadline(2) {
                             try await waitClose()
@@ -290,7 +321,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             self.frameRate = frameRate
             let needsFallbackKeyframe = queue.sync { () -> Bool in
                 codec = reply.codec
-                return !isStartingOver && expectedFrame > 0 && formatDescription == nil
+                return !isStartingOver && expectedFrame > 0 && self.formatDescription == nil
             }
             size = CGSize(width: reply.width, height: reply.height)
             setCanShareClipboard(reply.canShareClipboard)
@@ -304,11 +335,12 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 setAudioEnabled(true)
             }
         } catch {
+            endOpeningStream()
             guard generation == streamGeneration else {
                 return
             }
             // the Mac closed the old stream before it tried to open this one
-            unregister()
+            _ = unregister()
             isOpen = false
             closedReason = error.localizedDescription
         }
@@ -365,16 +397,17 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     func setAudioEnabled(_ isEnabled: Bool) {
         isAudioEnabled = isEnabled
         audioUnavailableReason = nil
-        if isEnabled {
+        if isEnabled && !isPausedForBackground && !isClosed {
             audioPlayer.enable()
         } else {
             audioPlayer.stop()
         }
-        guard isOpen else {
+        guard isOpen, !isPausedForBackground, !isClosed else {
             return
         }
         let server = server
         let id = id
+        let generation = streamGeneration
         Task { @MainActor in
             let reason: String?
             do {
@@ -382,7 +415,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             } catch {
                 reason = isEnabled ? error.localizedDescription : nil
             }
-            if isAudioEnabled == isEnabled {
+            if isOpen, !isPausedForBackground, !isClosed, generation == streamGeneration, isAudioEnabled == isEnabled {
                 audioUnavailableReason = reason
             }
         }
@@ -547,9 +580,11 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     @MainActor
     func close() {
-        guard isOpen else {
+        guard !isClosed else {
             return
         }
+        let wasOpenOrOpening = isOpen || isOpeningStream
+        isClosed = true
         isOpen = false
         isPausedForBackground = false
         streamGeneration &+= 1
@@ -559,9 +594,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         roundTripTask?.cancel()
         audioPlayer.stop()
         setCanShareClipboard(false)
-        unregister()
+        let ownedRegistry = unregister()
         input.close()
-        if let waitClose = try? server.enqueueCloseDisplay(id: id) {
+        if wasOpenOrOpening, (ownedRegistry || Self.display(for: id) == nil), let waitClose = try? server.enqueueCloseDisplay(id: id) {
             Task {
                 try? await waitClose()
             }
@@ -572,7 +607,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// its audio tap (unmuting the Mac), while keeping `isOpen` true so returning to the foreground reopens cleanly.
     @MainActor
     func pauseForBackground() {
-        guard isOpen else {
+        guard isOpen, !isClosed else {
             return
         }
         isPausedForBackground = true
@@ -582,12 +617,12 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         roundTripTask = nil
         traffic.stop()
         audioPlayer.stop()
-        unregister()
+        let ownedRegistry = unregister()
         input.close()
         connectionLock.lock()
         _input = UTMRemoteInputSender(id: id, server: _server, traffic: traffic)
         connectionLock.unlock()
-        if let waitClose = try? server.enqueueCloseDisplay(id: id) {
+        if (ownedRegistry || Self.display(for: id) == nil), let waitClose = try? server.enqueueCloseDisplay(id: id) {
             Task {
                 try? await UTMRemoteClient.withDeadline(2) {
                     try await waitClose()
@@ -605,7 +640,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// - Throws: When the Mac does not answer within `seconds`, or the connection fails: it is gone.
     @MainActor
     func reopen(on server: UTMRemoteClient.Remote, timeout seconds: Double) async throws {
-        guard isOpen else {
+        guard isOpen, !isClosed else {
             return
         }
         isPausedForBackground = false
@@ -624,20 +659,34 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         let bitrate = bitrate
         let maxSize = Self.preferredMaxDisplaySize
         let reply: UTMRemoteMessageServer.OpenDisplay.Reply
+        beginOpeningStream()
         do {
-            let waitOpen = try server.enqueueOpenDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
+            let waitOpen = try server.enqueueOpenDisplay(
+                id: id,
+                codecs: Self.codecs,
+                maxWidth: maxSize.width,
+                maxHeight: maxSize.height,
+                frameRate: frameRate,
+                bitrate: bitrate > 0 ? bitrate : nil,
+                onReplySequence: { [weak self] seq in self?.recordAcceptedStreamSequence(seq) }
+            )
             reply = try await UTMRemoteClient.withDeadline(seconds) {
-                try await waitOpen()
+                try await waitOpen().reply
             }
+            endOpeningStream()
         } catch PeerError.errorMessage(let message) {
+            endOpeningStream()
             if generation == streamGeneration {
-                didClose(reason: message)
+                applyServerClose(reason: message)
             }
             return
+        } catch {
+            endOpeningStream()
+            throw error
         }
-        guard isOpen, !isPausedForBackground, generation == streamGeneration, server === self.server else {
+        guard isOpen, !isClosed, !isPausedForBackground, generation == streamGeneration, server === self.server else {
             // closed, paused for background, or opened again meanwhile
-            if (!isOpen || isPausedForBackground), server === self.server, let waitClose = try? server.enqueueCloseDisplay(id: id) {
+            if (!isOpen || isClosed || isPausedForBackground), server === self.server, canSendCloseDisplayForVM, let waitClose = try? server.enqueueCloseDisplay(id: id) {
                 Task {
                     try? await UTMRemoteClient.withDeadline(2) {
                         try await waitClose()
@@ -748,8 +797,67 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         _input = UTMRemoteInputSender(id: id, server: server, traffic: traffic)
         connectionLock.unlock()
         oldInput.close()
+        resetStreamWatermark()
         // a key held across the old connection no longer repeats; pressed again, it does
         stopKeyRepeat()
+    }
+
+    private var isOpeningStream: Bool {
+        streamWatermarkLock.lock()
+        defer {
+            streamWatermarkLock.unlock()
+        }
+        return openingStreams > 0
+    }
+
+    private func beginOpeningStream() {
+        streamWatermarkLock.lock()
+        openingStreams += 1
+        pendingOpenAcceptedWatermark = nil
+        streamWatermarkLock.unlock()
+    }
+
+    private func recordAcceptedStreamSequence(_ sequence: UInt64) {
+        streamWatermarkLock.lock()
+        pendingOpenAcceptedWatermark = sequence
+        if sequence > activeStreamWatermark {
+            activeStreamWatermark = sequence
+        }
+        streamWatermarkLock.unlock()
+    }
+
+    private func endOpeningStream() {
+        streamWatermarkLock.lock()
+        openingStreams = max(0, openingStreams - 1)
+        streamWatermarkLock.unlock()
+    }
+
+    private func resetStreamWatermark() {
+        streamWatermarkLock.lock()
+        pendingOpenAcceptedWatermark = nil
+        activeStreamWatermark = 0
+        streamWatermarkLock.unlock()
+    }
+
+    private func shouldIgnoreDidClose(orderedSequence: UInt64) -> Bool {
+        streamWatermarkLock.lock()
+        defer {
+            streamWatermarkLock.unlock()
+        }
+        if openingStreams > 0 && pendingOpenAcceptedWatermark == nil {
+            return true
+        }
+        if orderedSequence > 0 && activeStreamWatermark > 0 && orderedSequence < activeStreamWatermark {
+            return true
+        }
+        return false
+    }
+
+    private var canSendCloseDisplayForVM: Bool {
+        guard let current = Self.display(for: id) else {
+            return true
+        }
+        return current === self
     }
 
     // On `queue` without waiting for it: it may be flushing the layer, which the main thread must not wait on.
@@ -819,12 +927,17 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         Self.registryLock.unlock()
     }
 
-    private func unregister() {
+    @discardableResult
+    private func unregister() -> Bool {
         Self.registryLock.lock()
+        defer {
+            Self.registryLock.unlock()
+        }
         if Self.registry[id] === self {
             Self.registry.removeValue(forKey: id)
+            return true
         }
-        Self.registryLock.unlock()
+        return false
     }
 
     // MARK: - From the Mac
@@ -866,16 +979,32 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
     }
 
-    func didClose(reason: String) {
-        unregister()
+    func didClose(reason: String, orderedSequence: UInt64 = 0) {
+        if orderedSequence > 0 && shouldIgnoreDidClose(orderedSequence: orderedSequence) {
+            return
+        }
+        _ = unregister()
         audioPlayer.stop()
         Task { @MainActor in
-            isOpen = false
-            endRecovery()
-            traffic.stop()
-            roundTripTask?.cancel()
-            closedReason = reason
+            applyServerClose(reason: reason)
         }
+    }
+
+    @MainActor
+    private func applyServerClose(reason: String) {
+        isClosed = true
+        isOpen = false
+        isPausedForBackground = false
+        streamGeneration &+= 1
+        stopKeyRepeat()
+        endRecovery()
+        traffic.stop()
+        roundTripTask?.cancel()
+        audioPlayer.stop()
+        setCanShareClipboard(false)
+        _ = unregister()
+        input.close()
+        closedReason = reason
     }
 
     // MARK: - Decoding

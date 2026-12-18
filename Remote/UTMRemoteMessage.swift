@@ -857,6 +857,10 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
         fileprivate let token: Int
 
         func wait() async throws -> Data {
+            try await waitWithSequence().data
+        }
+
+        func waitWithSequence() async throws -> (data: Data, rxSequence: UInt64) {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     state.awaitReply(token: token, continuation: continuation)
@@ -870,18 +874,20 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
     private struct OrderedRequest: Sendable {
         let message: LocalID
         let token: Int
+        let sequence: UInt64
         let payload: Data
     }
 
     fileprivate final class State: @unchecked Sendable {
         private enum Slot {
             case pending
-            case waiting(CheckedContinuation<Data, Error>)
-            case completed(Result<Data, Error>)
+            case waiting(CheckedContinuation<(data: Data, rxSequence: UInt64), Error>)
+            case completed(Result<(data: Data, rxSequence: UInt64), Error>)
         }
 
         private let lock = NSLock()
         private var nextToken: Int = 1
+        private var currentOrderedSequenceValue: UInt64 = 0
         private var slots: [Int: Slot] = [:]
         private var closedError: Error?
         private let outboundContinuation: AsyncStream<Data>.Continuation
@@ -915,7 +921,21 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
             lock.unlock()
         }
 
-        func awaitReply(token: Int, continuation: CheckedContinuation<Data, Error>) {
+        var currentOrderedSequence: UInt64 {
+            lock.lock()
+            defer {
+                lock.unlock()
+            }
+            return currentOrderedSequenceValue
+        }
+
+        func setCurrentOrderedSequence(_ sequence: UInt64) {
+            lock.lock()
+            currentOrderedSequenceValue = sequence
+            lock.unlock()
+        }
+
+        func awaitReply(token: Int, continuation: CheckedContinuation<(data: Data, rxSequence: UInt64), Error>) {
             lock.lock()
             switch slots[token] {
             case .completed(let result):
@@ -937,7 +957,8 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
             }
         }
 
-        func complete(token: Int, with result: Result<Data, Error>) throws {
+        func complete(token: Int, rxSequence: UInt64, with result: Result<Data, Error>) throws {
+            let sequenced = result.map { (data: $0, rxSequence: rxSequence) }
             lock.lock()
             guard token > 0 && token < nextToken else {
                 lock.unlock()
@@ -947,9 +968,9 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
             case .waiting(let continuation):
                 slots.removeValue(forKey: token)
                 lock.unlock()
-                continuation.resume(with: result)
+                continuation.resume(with: sequenced)
             case .pending:
-                slots[token] = .completed(result)
+                slots[token] = .completed(sequenced)
                 lock.unlock()
             case .completed, .none:
                 // Already timed out or cancelled locally; ignore the late reply.
@@ -959,7 +980,7 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
 
         func cancel(token: Int) {
             lock.lock()
-            let waiting: CheckedContinuation<Data, Error>?
+            let waiting: CheckedContinuation<(data: Data, rxSequence: UInt64), Error>?
             switch slots.removeValue(forKey: token) {
             case .waiting(let continuation):
                 waiting = continuation
@@ -976,7 +997,7 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
                 closedError = error
             }
             let finalError = closedError ?? error
-            var continuations: [CheckedContinuation<Data, Error>] = []
+            var continuations: [CheckedContinuation<(data: Data, rxSequence: UInt64), Error>] = []
             for (token, slot) in slots {
                 switch slot {
                 case .waiting(let continuation):
@@ -1037,12 +1058,14 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
 
         orderedWorkerTask = Task { [localInterface] in
             for await item in orderedStream {
+                state.setCurrentOrderedSequence(item.sequence)
                 await Self.dispatchRequest(item.message, payload: item.payload, token: item.token, localInterface: localInterface, state: state)
             }
         }
 
         readerTask = Task { [localInterface] in
             var exitError: Error = UTMRemotePeerError.connectionClosed
+            var rxSequence: UInt64 = 0
             do {
                 for try await var data in incoming {
                     do {
@@ -1054,12 +1077,14 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
                         guard token > 0 else {
                             throw PeerError.invalidMessage
                         }
+                        rxSequence &+= 1
+                        let frameSequence = rxSequence
                         if flags.contains(.response) {
                             if flags.contains(.error) {
                                 let message = String(data: data, encoding: .utf8) ?? ""
-                                try state.complete(token: token, with: .failure(PeerError.errorMessage(message)))
+                                try state.complete(token: token, rxSequence: frameSequence, with: .failure(PeerError.errorMessage(message)))
                             } else {
-                                try state.complete(token: token, with: .success(data))
+                                try state.complete(token: token, rxSequence: frameSequence, with: .success(data))
                             }
                         } else {
                             guard let message = LocalID(rawValue: id) else {
@@ -1067,7 +1092,7 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
                             }
                             let payload = Data(data)
                             if message.isOrderedStreamMessage {
-                                orderedContinuation.yield(OrderedRequest(message: message, token: token, payload: payload))
+                                orderedContinuation.yield(OrderedRequest(message: message, token: token, sequence: frameSequence, payload: payload))
                             } else {
                                 Task {
                                     await Self.dispatchRequest(message, payload: payload, token: token, localInterface: localInterface, state: state)
@@ -1101,6 +1126,10 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
         readerTask?.cancel()
         writerTask?.cancel()
         orderedWorkerTask?.cancel()
+    }
+
+    var currentOrderedSequence: UInt64 {
+        state.currentOrderedSequence
     }
 
     /// Synchronously assigns a wire token and enqueues the pre-encoded payload into the FIFO outbound

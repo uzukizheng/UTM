@@ -215,10 +215,12 @@ final class UTMRemoteDisplaySession {
         onClose(self)
         logger.debug("remote display of \(vmID) closed: \(reason)")
         if notifyClient {
-            let peer = peer
             let request = Client.DisplayDidClose.Request(id: vmID, reason: reason)
-            Task {
-                _ = try? await Client.DisplayDidClose.send(request, to: peer)
+            if let encoded = try? request.encode() {
+                let reply = peer.enqueuePreencoded(id: Client.DisplayDidClose.id.rawValue, data: encoded)
+                Task {
+                    _ = try? await reply.wait()
+                }
             }
         }
     }

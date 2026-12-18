@@ -231,16 +231,30 @@ actor UTMRemoteServer {
     }
 
     func stop() async {
+        await MainActor.run {
+            state.setServerActive(false)
+            state.disconnectAll()
+            state.setExternalAddress()
+        }
+        for connection in pendingConnections.values {
+            connection.close()
+        }
+        pendingConnections.removeAll()
+        let activeRemotes = Array(establishedConnections.values)
+        establishedConnections.removeAll()
+        for remote in activeRemotes {
+            remote.close()
+            Task { @MainActor in
+                await suspendSessions(for: remote)
+            }
+        }
         stopRelay()
-        await state.disconnectAll()
         unregisterNotifications()
         if let listener = listener {
             self.listener = nil
             listener.cancel()
             _ = await listener.result
         }
-        await state.setExternalAddress()
-        await state.setServerActive(false)
     }
 
     private func newRemoteConnection(_ connection: Connection) async {
@@ -473,6 +487,17 @@ actor UTMRemoteServer {
             if let displaced = displaced, displaced !== previous {
                 await migrateSessions(from: displaced, to: remote)
                 await displaced.closeAndWait()
+            }
+            let stillPermitted = await MainActor.run {
+                state.isServerActive && !state.isBlocked(fingerprint) && state.isConnected(fingerprint)
+            }
+            guard stillPermitted, establishedConnections[fingerprint] === remote else {
+                if establishedConnections[fingerprint] === remote {
+                    establishedConnections.removeValue(forKey: fingerprint)
+                }
+                local.rejectActivation()
+                await remote.closeAndWait()
+                return
             }
             local.activate()
         }
@@ -1001,6 +1026,20 @@ extension UTMRemoteServer {
             }
         }
 
+        private func checkAuthenticated() -> Bool {
+            activationLock.lock()
+            defer {
+                activationLock.unlock()
+            }
+            return isAuthenticated
+        }
+
+        private func setAuthenticated(_ value: Bool) {
+            activationLock.lock()
+            isAuthenticated = value
+            activationLock.unlock()
+        }
+
         private func requireClient() throws -> UTMRemoteServer.Remote {
             guard let client = client else {
                 throw UTMRemotePeerError.connectionClosed
@@ -1017,7 +1056,7 @@ extension UTMRemoteServer {
             if message == .serverHandshake {
                 return try await _handshake(parameters: .decode(data)).encode()
             }
-            guard isAuthenticated, await waitForActivation() else {
+            guard checkAuthenticated(), await waitForActivation() else {
                 throw ServerError.notAuthenticated
             }
             switch message {
@@ -1108,14 +1147,18 @@ extension UTMRemoteServer {
 
         private func _handshake(parameters: M.ServerHandshake.Request) async throws -> M.ServerHandshake.Reply {
             let serverPassword = await server.serverPassword
+            var authenticated = false
             if await server.isServerPasswordRequired && !serverPassword.isEmpty {
                 if serverPassword == parameters.password {
-                    isAuthenticated = true
+                    authenticated = true
                 }
             } else {
-                isAuthenticated = true
+                authenticated = true
             }
-            return .init(version: UTMRemoteMessageServer.version, isAuthenticated: isAuthenticated, capabilities: .current, model: MacDevice.current.model)
+            if authenticated {
+                setAuthenticated(true)
+            }
+            return .init(version: UTMRemoteMessageServer.version, isAuthenticated: checkAuthenticated(), capabilities: .current, model: MacDevice.current.model)
         }
 
         private func _listVirtualMachines(parameters: M.ListVirtualMachines.Request) async throws -> M.ListVirtualMachines.Reply {

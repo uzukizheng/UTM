@@ -194,8 +194,10 @@ actor UTMRemoteClient {
             throw ConnectionError.fingerprintMismatch(fingerprint)
         }
         try Task.checkCancellation()
-        let peer = UTMRemotePeer(connection: connection, localInterface: local)
+        let connectionLocal = Local(data: local.data)
+        let peer = UTMRemotePeer(connection: connection, localInterface: connectionLocal)
         let remote = Remote(peer: peer, connection: connection.connection, host: host, isRelayed: isRelayed)
+        connectionLocal.server = remote
         let (isAuthenticated, device) = try await remote.handshake(password: server.password)
         if !isAuthenticated {
             if server.password == nil {
@@ -532,9 +534,21 @@ extension UTMRemoteClient {
         typealias M = UTMRemoteMessageClient
 
         fileprivate let data: UTMRemoteData
+        fileprivate weak var server: Remote?
 
-        init(data: UTMRemoteData) {
+        init(data: UTMRemoteData, server: Remote? = nil) {
             self.data = data
+            self.server = server
+        }
+
+        private func activeDisplay(for id: UUID) -> UTMRemoteAppleDisplay? {
+            guard let display = UTMRemoteAppleDisplay.display(for: id) else {
+                return nil
+            }
+            if let server = server, display.server !== server {
+                return nil
+            }
+            return display
         }
 
         func handle(message: M, data: Data) async throws -> Data {
@@ -554,25 +568,31 @@ extension UTMRemoteClient {
             case .displayFrame:
                 // decoding happens off this connection, which only waits for the frame to be queued
                 let frame = try M.DisplayFrame.Request.decode(data)
-                UTMRemoteAppleDisplay.display(for: frame.id)?.receive(frame)
+                guard let display = activeDisplay(for: frame.id) else {
+                    throw ClientError.displayNotOpen
+                }
+                display.receive(frame)
                 // the reply, SerializableVoid, is empty: it acknowledges the frame
                 return Data()
             case .displayDidChangeFormat:
                 let request = try M.DisplayDidChangeFormat.Request.decode(data)
-                UTMRemoteAppleDisplay.display(for: request.id)?.formatDidChange(codec: request.codec, width: request.width, height: request.height)
+                activeDisplay(for: request.id)?.formatDidChange(codec: request.codec, width: request.width, height: request.height)
                 return try M.DisplayDidChangeFormat.Reply().encode()
             case .displayDidClose:
                 let request = try M.DisplayDidClose.Request.decode(data)
-                UTMRemoteAppleDisplay.display(for: request.id)?.didClose(reason: request.reason)
+                activeDisplay(for: request.id)?.didClose(reason: request.reason, orderedSequence: server?.currentOrderedSequence ?? 0)
                 return try M.DisplayDidClose.Reply().encode()
             case .displayAudio:
                 let request = try M.DisplayAudio.Request.decode(data)
-                UTMRemoteAppleDisplay.display(for: request.id)?.receiveAudio(request)
+                guard let display = activeDisplay(for: request.id) else {
+                    throw ClientError.displayNotOpen
+                }
+                display.receiveAudio(request)
                 // the reply, SerializableVoid, is empty: it acknowledges the sound
                 return Data()
             case .displayClipboardDidCopy:
                 let request = try M.DisplayClipboardDidCopy.Request.decode(data)
-                UTMRemoteAppleDisplay.display(for: request.id)?.didCopy(text: request.text, unavailableReason: request.unavailableReason)
+                activeDisplay(for: request.id)?.didCopy(text: request.text, unavailableReason: request.unavailableReason)
                 return try M.DisplayClipboardDidCopy.Reply().encode()
             }
         }
@@ -628,6 +648,10 @@ extension UTMRemoteClient {
         /// Whether the connection was closed here.
         var isClosed: Bool {
             requests.isClosed
+        }
+
+        var currentOrderedSequence: UInt64 {
+            peer.currentOrderedSequence
         }
 
         init(peer: UTMRemotePeer<UTMRemoteMessageClient>, connection: NWConnection, host: String, isRelayed: Bool = false) {
@@ -774,10 +798,18 @@ extension UTMRemoteClient {
 
         func openDisplay(id: UUID, codecs: [String], maxWidth: Int, maxHeight: Int, frameRate: Int, bitrate: Int? = nil) async throws -> M.OpenDisplay.Reply {
             let waitOpen = try enqueueOpenDisplay(id: id, codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, frameRate: frameRate, bitrate: bitrate)
-            return try await waitOpen()
+            return try await waitOpen().reply
         }
 
-        func enqueueOpenDisplay(id: UUID, codecs: [String], maxWidth: Int, maxHeight: Int, frameRate: Int, bitrate: Int? = nil) throws -> @Sendable () async throws -> M.OpenDisplay.Reply {
+        func enqueueOpenDisplay(
+            id: UUID,
+            codecs: [String],
+            maxWidth: Int,
+            maxHeight: Int,
+            frameRate: Int,
+            bitrate: Int? = nil,
+            onReplySequence: (@Sendable (UInt64) -> Void)? = nil
+        ) throws -> @Sendable () async throws -> (reply: M.OpenDisplay.Reply, rxSequence: UInt64) {
             guard !requests.isClosed else {
                 throw ClientError.connectionClosed
             }
@@ -786,7 +818,9 @@ extension UTMRemoteClient {
             let requests = requests
             return {
                 try await requests.wait {
-                    try .decode(try await reply.wait())
+                    let sequenced = try await reply.waitWithSequence()
+                    onReplySequence?(sequenced.rxSequence)
+                    return (reply: try .decode(sequenced.data), rxSequence: sequenced.rxSequence)
                 }
             }
         }
@@ -1012,6 +1046,7 @@ extension UTMRemoteClient {
     enum ClientError: LocalizedError {
         case versionMismatch
         case connectionClosed
+        case displayNotOpen
 
         var errorDescription: String? {
             switch self {
@@ -1019,6 +1054,8 @@ extension UTMRemoteClient {
                 return NSLocalizedString("The server interface version does not match the client.", comment: "UTMRemoteClient")
             case .connectionClosed:
                 return NSLocalizedString("The connection to the Mac was closed.", comment: "UTMRemoteClient")
+            case .displayNotOpen:
+                return NSLocalizedString("The display is not open.", comment: "UTMRemoteClient")
             }
         }
     }

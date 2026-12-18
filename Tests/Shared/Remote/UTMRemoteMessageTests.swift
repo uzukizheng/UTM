@@ -596,6 +596,189 @@ final class UTMRemoteMessageTests: XCTestCase {
         await fulfillment(of: [closed], timeout: 2.0)
         XCTAssertEqual(server.received, [.openDisplay, .closeDisplay])
     }
+
+    @MainActor
+    func testStaleDisplayDidCloseAndInFlightClosePreserveNewDisplayStream() async throws {
+        final class GatedOpenServer: LocalInterface, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var received: [UTMRemoteMessageServer] = []
+            private var openCount = 0
+            private var firstOpenGate: CheckedContinuation<Void, Never>?
+            var onFirstOpenEntered: (() -> Void)?
+
+            func releaseFirstOpen() {
+                lock.lock()
+                let gate = firstOpenGate
+                firstOpenGate = nil
+                lock.unlock()
+                gate?.resume()
+            }
+
+            func handle(message: UTMRemoteMessageServer, data: Data) async throws -> Data {
+                lock.lock()
+                received.append(message)
+                var waitFirst = false
+                if message == .openDisplay {
+                    openCount += 1
+                    waitFirst = (openCount == 1)
+                }
+                let entered = waitFirst ? onFirstOpenEntered : nil
+                lock.unlock()
+                entered?()
+                if waitFirst {
+                    await withCheckedContinuation { continuation in
+                        lock.lock()
+                        firstOpenGate = continuation
+                        lock.unlock()
+                    }
+                }
+                switch message {
+                case .openDisplay:
+                    return try UTMRemoteMessageServer.OpenDisplay.Reply(
+                        codec: "avc1",
+                        width: 1280,
+                        height: 720,
+                        canShareClipboard: true
+                    ).encode()
+                case .closeDisplay:
+                    return try UTMRemoteMessageServer.CloseDisplay.Reply().encode()
+                case .configureDisplay:
+                    return try UTMRemoteMessageServer.ConfigureDisplay.Reply(diagnostics: "{}").encode()
+                case .listVirtualMachines:
+                    return try UTMRemoteMessageServer.ListVirtualMachines.Reply(ids: []).encode()
+                default:
+                    throw PeerError.unsupportedMessage(message.rawValue)
+                }
+            }
+
+            func handle(error: Error) {}
+        }
+
+        final class ForwardingClientLocal: LocalInterface, @unchecked Sendable {
+            weak var server: UTMRemoteClient.Remote?
+            var slowFirstFrameGate: CheckedContinuation<Void, Never>?
+            private let lock = NSLock()
+
+            func releaseSlowFrame() {
+                lock.lock()
+                let gate = slowFirstFrameGate
+                slowFirstFrameGate = nil
+                lock.unlock()
+                gate?.resume()
+            }
+
+            func handle(message: UTMRemoteMessageClient, data: Data) async throws -> Data {
+                switch message {
+                case .displayFrame:
+                    let frame = try UTMRemoteMessageClient.DisplayFrame.Request.decode(data)
+                    if frame.frameNumber == 999 {
+                        await withCheckedContinuation { continuation in
+                            lock.lock()
+                            slowFirstFrameGate = continuation
+                            lock.unlock()
+                        }
+                    }
+                    guard let display = UTMRemoteAppleDisplay.display(for: frame.id),
+                          server == nil || display.server === server else {
+                        throw UTMRemoteClient.ClientError.displayNotOpen
+                    }
+                    return Data()
+                case .displayDidClose:
+                    let req = try UTMRemoteMessageClient.DisplayDidClose.Request.decode(data)
+                    if let display = UTMRemoteAppleDisplay.display(for: req.id),
+                       server == nil || display.server === server {
+                        display.didClose(reason: req.reason, orderedSequence: server?.currentOrderedSequence ?? 0)
+                    }
+                    return try UTMRemoteMessageClient.DisplayDidClose.Reply().encode()
+                default:
+                    return Data()
+                }
+            }
+
+            func handle(error: Error) {}
+        }
+
+        let pipe = InMemoryDuplexPipe()
+        defer { pipe.close() }
+        let server = GatedOpenServer()
+        let firstOpenArrived = expectation(description: "first openDisplay arrived")
+        server.onFirstOpenEntered = { firstOpenArrived.fulfill() }
+
+        let serverPeer = UTMRemotePeer(
+            incoming: pipe.serverIncoming,
+            send: pipe.serverSend,
+            close: pipe.close,
+            localInterface: server
+        )
+        let clientLocal = ForwardingClientLocal()
+        let clientPeer = UTMRemotePeer(
+            incoming: pipe.clientIncoming,
+            send: pipe.clientSend,
+            close: pipe.close,
+            localInterface: clientLocal
+        )
+
+        let dummyConnection = NWConnection(host: "127.0.0.1", port: 1, using: .tcp)
+        let remote = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConnection, host: "127.0.0.1")
+        clientLocal.server = remote
+        let vmID = UUID()
+
+        // 1. Start opening display1, close display1 BEFORE OpenDisplay.Reply #1 returns, and immediately open display2.
+        let display1 = UTMRemoteAppleDisplay(id: vmID, name: "VM", server: remote)
+        let open1 = Task { @MainActor in
+            try await display1.open(frameRate: 60, bitrate: 0)
+        }
+        await fulfillment(of: [firstOpenArrived], timeout: 2.0)
+        display1.close()
+
+        let display2 = UTMRemoteAppleDisplay(id: vmID, name: "VM", server: remote)
+        let open2 = Task { @MainActor in
+            try await display2.open(frameRate: 60, bitrate: 0)
+        }
+        await Task.yield()
+        server.releaseFirstOpen()
+        try await open1.value
+        try await open2.value
+
+        XCTAssertFalse(display1.isOpen)
+        XCTAssertTrue(display2.isOpen)
+        XCTAssertTrue(UTMRemoteAppleDisplay.display(for: vmID) === display2)
+        XCTAssertEqual(Array(server.received.prefix(3)), [.openDisplay, .closeDisplay, .openDisplay])
+
+        // 2. Simulate an old session's DisplayDidClose queued behind a slow ordered frame BEFORE reopen()'s OpenDisplay.Reply.
+        let slowFrame = UTMRemoteMessageClient.DisplayFrame.Request(
+            id: vmID, frameNumber: 999, captureTime: 1, pointerSequence: 0, isKeyframe: false, parameterSets: [], data: Data([0])
+        )
+        let slowReply = serverPeer.enqueuePreencoded(id: UTMRemoteMessageClient.DisplayFrame.id.rawValue, data: slowFrame.encode())
+        let staleClosePayload = try UTMRemoteMessageClient.DisplayDidClose.Request(id: vmID, reason: "old session closed").encode()
+        let staleCloseReply = serverPeer.enqueuePreencoded(id: UTMRemoteMessageClient.DisplayDidClose.id.rawValue, data: staleClosePayload)
+
+        // Let readerTask ingest both ordered messages (rxSequence 2 and 3) while orderedWorkerTask is parked on frame 999.
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // Reopen display2: OpenDisplay.Reply arrives with rxSequence > staleClose's rxSequence.
+        try await display2.reopen(on: remote, timeout: 2.0)
+        clientLocal.releaseSlowFrame()
+        _ = try? await slowReply.wait()
+        _ = try? await staleCloseReply.wait()
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // Stale DisplayDidClose must NOT tear down display2!
+        XCTAssertTrue(display2.isOpen)
+        XCTAssertNil(display2.closedReason)
+
+        // 3. Closing display2 unregisters it, so subsequent orphan frames fail fast instead of being silently ACKed.
+        display2.close()
+        let orphanFrame = UTMRemoteMessageClient.DisplayFrame.Request(
+            id: vmID, frameNumber: 1, captureTime: 2, pointerSequence: 0, isKeyframe: false, parameterSets: [], data: Data([0])
+        )
+        do {
+            _ = try await serverPeer.sendWithReply(message: UTMRemoteMessageClient.displayFrame, data: orphanFrame.encode())
+            XCTFail("Expected orphan DisplayFrame to be rejected when no display is open")
+        } catch {
+            // Expected error response so server immediately stops streaming & releases audio tap.
+        }
+    }
 }
 
 private final class InMemoryDuplexPipe: @unchecked Sendable {
