@@ -16,7 +16,14 @@
 
 在此模型下，防泄漏的核心铁律是 **Fail-Closed（故障闭锁）**：
 
-> **任何未匹配规则、代理节点故障、配置语法歧义、代理组误选 `DIRECT`、引导期资源拉取异常或 Fake-IP 缓存失配，唯一合法的结果都是「拒绝连接 / 断网」，在任何条件下都绝不允许静默降级为宿主机公网直连或向非授权上游泄漏 DNS 查询。**
+> **任何客机（Guest VM）未匹配规则、代理节点故障、配置语法歧义、代理组误选 `DIRECT`、未固定出口的引导资源异常或 Fake-IP 缓存失配，唯一合法的结果都是「拒绝客机连接 / 客机断网」，在任何条件下都绝不允许将客机流量静默降级为宿主机公网直连或向非授权上游泄漏客机 DNS 查询。**
+
+### 威胁边界澄清：严防「客机流量」，不折腾「宿主机控制面流量」（防过度设计踩坑）
+
+在安全设计与代码审查时，必须严格区分**客机数据面（Guest Data/DNS Plane）**与**宿主机控制面（Mac Host Control Plane）**：
+
+- **必须 100% 严防的对象（客机数据面）**：从虚拟机唯一虚拟网卡进入的一切 TCP / UDP / ICMP / DNS 报文。它们携带客机内的会话凭据、API Key、浏览器指纹与访问目标，即使面对第三方订阅转换器生成的怪异 YAML（如重复大小写键、单行标量 `payload`、`proxy-providers` 混入 `direct` 节点与自动组重名），也绝不能误走 `DIRECT` 或误入宿主机 `dns_open(NULL)`。
+- **按宿主机常规应用处理的对象（宿主机控制面，同 UTM Remote）**：宿主机 Mac 本身已常驻 SmartVPN、UTM Remote Server/Relay、订阅下载器与 WebDAV 备份。FlClash 在宿主机侧发起的**不含任何客机业务载荷或客机查询域名**的控制面请求——包括节点延迟测速 / 健康检查（`generate_204`）、监控面板「出口 IP / 服务连通性」手动检测，以及用户在开启「允许远程源」后显式为企业内网规则集配置 `proxy: DIRECT`（经宿主机 SmartVPN 拉取内网 `rule-provider`）——均属于宿主机自身合法控制流量。**切勿在后续迭代或审查中一刀切封死引擎 `Initiator::Other` 测速或显式 `provider.proxy: DIRECT` 拉取**，否则会破坏延迟测速、监控诊断与企业内网规则集拉取，却对客机防泄漏毫无增益。
 
 ---
 
@@ -63,7 +70,7 @@
 ### L1：配置清洗、宽松语法对齐与外部资源封锁
 - **默认「仅限本地配置」**（[sources.rs](src/sources.rs)）：每台 VM 按 UUID 独立保存授权，新 VM 与存量迁移 VM 默认开启。开启期间拒绝远程订阅、HTTP/File `proxy-providers` 与 `rule-providers`，并递归扫描顶层 `rules`、`sub-rules`、`nameserver-policy`、`fake-ip-filter`、`fallback-filter`，凡引用 `GEOSITE`、`IP-ASN` 或非 `LAN` 的 `GEOIP` 一律在建连前拦截（`LOCAL_ONLY`），杜绝引擎后台首次触发式下载数据库泄漏宿主机请求。
 - **全路径 `MATCH,REJECT` 兜底**（[lib.rs](src/lib.rs)）：强制要求 `mode: rule` 且 `rules` 非空，并在顶层 `rules` 及每一条 `sub-rules` 子规则列表末尾强制追加 `MATCH,REJECT`，堵死 Concord 在规则表或 `rematch` 子规则走完（`Step::Done`）时默认回退 `DIRECT` 的行为。
-- **零解析差异的自动组/隐藏组直连剥离**（[lib.rs](src/lib.rs)）：完全复用 Concord 的宽松标量解析规则（`to_bool` / `scalar_text`，兼容 `hidden: "true"`、标量 `proxies: DIRECT`、标量 `use: prov`、`include-all: "true"`、数字节点名等 YAML 变体），将所有代理组的默认/直连型 `empty-fallback` 改写为 `REJECT`，并从所有自动选组（`url-test` / `fallback` / `smart` / `load-balance`）及 `hidden: true` 组中递归剥离 `DIRECT`、`COMPATIBLE`、`type: direct`、`type: rematch` 节点和包含直连路径的嵌套 `select` 子组，同时为关联 Provider 的自动/隐藏组自动注入 `exclude-type: direct|rematch`。
+- **零解析差异的自动组/隐藏组与 Provider 直连剥离**（[lib.rs](src/lib.rs)）：完全对齐 Concord 的首键优先大小写/下划线折叠顺序（`Fields::build`）与宽松标量解析规则（`to_bool` / `scalar_text`，兼容重复大小写键、`hidden: "true"`、标量 `proxies`/`use`/`payload`、`include-all: "true"`、数字节点名等 YAML 变体），将所有代理组的默认/直连型 `empty-fallback` 改写为 `REJECT`，从所有自动选组（`url-test` / `fallback` / `smart` / `load-balance`）、`hidden: true` 组及全部 `proxy-providers` 中剥离 `DIRECT`、`COMPATIBLE`、`type: direct`、`type: rematch` 节点（统一强制注入 `exclude-type: direct|rematch`，杜绝 Provider 同名节点遮蔽自动代理组）。
 - **出站绑定与实验特性清零**（[lib.rs](src/lib.rs)）：大小写及下划线不敏感地清空 `general`、`proxies`、内联及远程 `proxy-providers`（强制写入 `override`）中的 `interface-name` 与 `routing-mark`，清空 `hosts: lan`、`tun`、`mesh`、`mitm`、`ntp`、`listeners` 及 `experimental`（永久关闭 `dialer-ip4p-convert`）。
 - **引导期（Bootstrap）Fail-Closed**（[lib.rs](src/lib.rs)、[runtime.rs](concord/crates/tunnel/src/runtime.rs)）：当用户显式允许远程来源时，外部规则集与地理数据库仅允许经静态引导代理下载；若配置缺少可用静态引导代理，则 `Tunnel::resource_proxy()` 强制返回 `REJECT`（绝不返回 `None` 退回宿主机直连）。
 
@@ -82,7 +89,7 @@
 - **WebRTC 全协议栈封锁**：开启 WebRTC 防泄漏（默认开启）时，无条件禁止客机一切 UDP 直连（含 QUIC HTTP/3、局域网 UDP、任意非标端口 STUN/TURN），若命中的代理节点不支持 UDP 立即拒绝，绝不向后顺延匹配直连规则；同时拦截 TCP `3478`、`5349`、`19302–19309`。
 
 ### L4：运行时热切换清洗与 SmartVPN / 有线↔无线漫游
-- **零残留连接切断**（[nodes.rs](src/nodes.rs)、[runtime.rs](concord/crates/tunnel/src/runtime.rs)）：手动或远程切换节点、自动组健康检查切流、热重载修改了同名节点的 `server:port`/协议类型，或新增/修改了直连域名的静态 `hosts` 映射时，立即关闭受影响（或整台 VM）的活动连接、重置多路复用会话池并清空 DNS 连接池与缓存。
+- **零残留连接切断**（[nodes.rs](src/nodes.rs)、[runtime.rs](concord/crates/tunnel/src/runtime.rs)）：手动或远程切换节点、自动组健康检查切流、热重载修改了同名节点 / `load-balance` 成员 / `dialer-proxy` 链式跳板的 `server:port` 或协议类型，或修改了直连域名及代理服务器域名的静态 `hosts` 映射时，立即关闭受影响（或整台 VM）的活动连接、重置多路复用会话池并清空 DNS 连接池与缓存。
 - **有线 `enX` ↔ 无线 `en0` 切换与 SmartVPN 天然兼容**：
   - `DIRECT` 出站套接字不绑定特定物理接口（不调用 `IP_BOUND_IF`），因此白名单企业内网流量由 macOS 内核路由表自然送入 SmartVPN `utun` 隧道，有线与 Wi-Fi 反复切换时无需重启 VM；
   - `DohClient` 在 5s 查询截止时间取消时通过 `Drop` 守卫即时剔除绑定在旧网卡上的失效 HTTP/2 连接，避免长达 45s 的连接池假死（[doh.rs](concord/crates/dns/src/doh.rs)）；

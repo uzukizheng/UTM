@@ -83,10 +83,21 @@ or reviews, **never treat the following intentional fail-closed behaviors as
      private/host addresses blocked on `DIRECT`, and keep `experimental`
      (`dialer-ip4p-convert`) disabled.
    - Keep `MATCH,REJECT` appended to both `rules` and every `sub-rules` list, strip
-     `DIRECT`/`COMPATIBLE`/`direct`/`rematch` from automatic and hidden groups using
-     Concord's lenient YAML coercions, and keep `Tunnel::resource_proxy()`
-     fail-closed (`REJECT`, never `None`/`DIRECT`) when bootstrap lacks the proxy.
+     `DIRECT`/`COMPATIBLE`/`direct`/`rematch` from automatic/hidden groups and all
+     `proxy-providers` using Concord's first-key-wins case-folding and lenient YAML
+     coercions, and keep `Tunnel::resource_proxy()` fail-closed (`REJECT`, never
+     `None`/`DIRECT`) when unpinned bootstrap lacks a proxy.
    - **Never bind `DIRECT` sockets on macOS to a physical interface (`IP_BOUND_IF`):**
      host `interface-name`/`routing-mark` are stripped so explicit corporate
      `DIRECT` whitelist traffic traverses the host's SmartVPN `utun` tunnel and
      survives wired (`enX`) ↔ Wi-Fi (`en0`) switching seamlessly.
+5. **Threat-model boundary — isolate Guest VM traffic, never cripple Mac-host control-plane traffic:**
+   - The zero-leak boundary applies strictly to **Guest VM packets and Guest DNS queries**
+     entering from the virtual NIC.
+   - Mac-host control-plane traffic carrying **zero guest payload or guest domains** —
+     UTM Remote/Relay, Mac subscription/WebDAV sync, latency/health-check probes,
+     Monitor UI outbound/service checks, and user-authorized (`allow_remote`) providers
+     explicitly configured with `proxy: DIRECT` (e.g. corporate SmartVPN rule-sets) —
+     runs in the Mac host context by design. During reviews or changes, **never flag or
+     block host control-plane dials as "leaks"**, as that breaks health checks, monitor
+     tools, and intranet providers without improving guest VM isolation.

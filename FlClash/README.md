@@ -8,11 +8,13 @@ This fork links the Rust core from [FlClash 0.9.6](https://github.com/concord-ne
 
 `UTM FlClash` 为每台 Apple Virtualization 虚拟机提供**进程内五层 Fail-Closed（宁可断网、绝不漏 IP）纵深防御**：
 - **物理与启动零回退**：唯一 `VZFileHandleNetworkDeviceAttachment` 终结于进程内私有 `UnixDatagram` 套接字对，禁多网卡与 USB 透传，配置缺失/节点失效直接阻断开机，绝不回退 `Shared`（`vmnet`）。
-- **配置与宽松语法全量清洗**：`rules` 与全部 `sub-rules` 末尾强制追加 `MATCH,REJECT`，`empty-fallback` 强制 `REJECT`，按 Concord 同款宽松标量语义剥离全部自动组与隐藏组的 `DIRECT` / `COMPATIBLE` / `direct` / `rematch` 出口，并清空 `interface-name`、`routing-mark`、`tun`、`listeners` 与 `experimental`（禁用 `ip4p`）。
+- **配置与宽松语法全量清洗**：`rules` 与全部 `sub-rules` 末尾强制追加 `MATCH,REJECT`，`empty-fallback` 强制 `REJECT`，按 Concord 同款首键优先折叠与宽松标量语义剥离全部自动组、隐藏组与 `proxy-providers` 的 `DIRECT` / `COMPATIBLE` / `direct` / `rematch` 出口（杜绝 Provider 节点重名劫持代理组），并清空 `interface-name`、`routing-mark`、`tun`、`listeners` 与 `experimental`（禁用 `ip4p`）。
 - **Split-DNS 三值遮蔽与零引导泄漏**：全端口 53 透明劫持；仅本地显式 `DOMAIN` 与多标签 `DOMAIN-SUFFIX` 直连白名单可调用宿主机 `dns_open(NULL)`（无缝走宿主机 SmartVPN 分流 DNS），其余查询强制经代理出口 `#RULES` 连接池承载，`proxy-server-nameserver` 固定 `rcode://refused` 杜绝节点域名引导期泄漏，并封锁直连 `853/784/8853` 及已知 DoH 端点。
-- **解析后二次验真与宿主机漫游共存**：Fake-IP / 域名直连解析出真实 IP 后二次拦截宿主机本机接口 IP、回环、链路本地、`198.18.0.0/15` 及 IPv6 过渡/IP4P 封装私网地址（免疫 DNS Rebinding），默认封锁全部客机 UDP 直连与 TCP STUN/TURN 端口；同时宿主机 `DIRECT` 套接字不绑死物理网卡，天然沿系统路由进入 SmartVPN `utun` 并在有线/无线切换间无缝漫游。
+- **解析后二次验真与宿主机漫游共存**：Fake-IP / 域名直连解析出真实 IP 后二次拦截宿主机本机接口 IP、回环、链路本地、`198.18.0.0/15` 及 IPv6 过渡/IP4P 封装私网地址（免疫 DNS Rebinding），默认封锁全部客机 UDP 直连与 TCP STUN/TURN 端口；热重载变更节点、`load-balance` 成员、`dialer-proxy` 跳板或静态 `hosts` 时即刻切断旧连接；宿主机 `DIRECT` 套接字不绑死物理网卡，天然沿系统路由进入 SmartVPN `utun` 并在有线/无线切换间无缝漫游。
 
-> **防退化声明（特性而非 Bug）**：① 任何 `select` 代理组选中 `DIRECT` 时受保护 DNS 必定拦截断网（直连白名单只能在本地配置中显式写 `,DIRECT` 规则，不能经代理组中转）；② 代理节点 `server:` 必须填字面量 IP 或静态 `hosts`（防引导期 DNS 泄漏，关掉端口守卫也不会放开域名解析）；③ `RULE-SET`、单标签后缀、通配符或远程订阅不自动授予宿主机 DNS；④ `198.18.0.0/15` 与宿主机自身网卡 IP 永久禁止直连。完整原理解析见 [ZeroLeakArchitecture.md](ZeroLeakArchitecture.md)。
+> **防退化与边界声明（特性而非 Bug，切勿误改）**：
+> - **四条客机 Fail-Closed 红线**：① 任何 `select` 代理组选中 `DIRECT` 时受保护 DNS 必定拦截断网（直连白名单只能在本地配置中显式写 `,DIRECT` 规则，不能经代理组中转）；② 代理节点 `server:` 必须填字面量 IP 或静态 `hosts`（防引导期 DNS 泄漏，关掉端口守卫也不会放开域名解析）；③ `RULE-SET`、单标签后缀、通配符或远程订阅不自动授予宿主机 DNS；④ `198.18.0.0/15` 与宿主机自身网卡 IP 永久禁止直连。
+> - **防护边界（只严防虚拟机客机流量，不封锁宿主机自身控制面）**：防泄漏边界仅针对**虚拟机虚拟网卡发出的客机数据包与客机 DNS**；宿主机侧不含任何客机业务数据的控制面流量（UTM Remote/Relay、宿主订阅与 WebDAV 下载、节点测速/健康检查、监控面板出口检测，以及开启「允许远程源」后显式配置 `proxy: DIRECT` 走宿主 SmartVPN 拉取的企业内网规则集）按普通宿主机流量正常放行，切勿当作“泄漏”封锁。完整架构解析见 [ZeroLeakArchitecture.md](ZeroLeakArchitecture.md)。
 
 每台 VM 的「仅限本地配置」默认开启，包括没有单独授权的旧 VM。此时只接受本地 YAML、手动覆写和写在同一配置中的 inline 节点或规则。禁止订阅下载、更新、使用订阅缓存、外部提供者和依赖下载的 GeoSite、GeoIP、ASN 数据库。内置的 GEOIP,LAN 不依赖下载。已有订阅保留，启动前请切换到本地 YAML。若某台 VM 确实需要远程来源，可在「配置管理…」或运行中「配置」页面单独关闭限制。授权只保存在这台 Mac 上，不从备份或订阅继承。
 
