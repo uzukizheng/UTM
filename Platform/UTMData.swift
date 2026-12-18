@@ -1489,14 +1489,16 @@ class UTMRemoteData: UTMData {
     /// Set when this device wakes, or the app is back from the background, for the connection and the displays to be
     /// checked at once.
     private var isWakeCheckDue = false
+    /// Whether the app went to the background since it was last active: a display's decoder stops there.
+    private var hasBeenInBackground = false
+    /// Set when the app returns to the foreground while `reconnectTask` is still finishing (for example during
+    /// `listRefreshFromRemote()` after `reopenAppleDisplays` already ran in the background).
+    private var isForegroundResumeDeferred = false
 
     #if os(macOS)
     private var wakeObserver: NSObjectProtocol?
     #else
     private var lifecycleObservers: [NSObjectProtocol] = []
-
-    /// Whether the app went to the background since it was last active: a display's decoder stops there.
-    private var hasBeenInBackground = false
     #endif
 
     override var isRemoteList: Bool {
@@ -1605,7 +1607,14 @@ class UTMRemoteData: UTMData {
             }
         }
         #endif
-        _ = try await task.value
+        let remote = try await task.value
+        if reconnectTask == task {
+            reconnectTask = nil
+            if remoteActivity == .reconnecting {
+                remoteActivity = nil
+            }
+        }
+        await completeDeferredForegroundResumeIfNeeded(on: remote)
     }
 
     /// One attempt to connect to the Mac again. The displays that are open come back on the new connection, and the
@@ -1839,18 +1848,26 @@ class UTMRemoteData: UTMData {
         }
     }
 
+    private var isSystemInBackground: Bool {
+        #if os(macOS)
+        false
+        #else
+        UIApplication.shared.applicationState == .background
+        #endif
+    }
+
     /// Opens the displays that are on screen again, on a new connection to the Mac.
-    private func reopenAppleDisplays(on server: UTMRemoteClient.Remote) async {
-        #if !os(macOS)
-        if hasBeenInBackground || UIApplication.shared.applicationState == .background {
-            for display in appleDisplays {
+    func reopenAppleDisplays(on server: UTMRemoteClient.Remote, displays: [UTMRemoteAppleDisplay]? = nil) async {
+        let targetDisplays = displays ?? appleDisplays
+        if hasBeenInBackground || isSystemInBackground {
+            for display in targetDisplays {
                 display.pauseForBackground()
                 try? await display.reopen(on: server, timeout: kDisplayReopenTimeoutSeconds)
             }
             return
         }
-        #endif
-        for display in appleDisplays {
+        isForegroundResumeDeferred = false
+        for display in targetDisplays {
             do {
                 try await display.reopen(on: server, timeout: kDisplayReopenTimeoutSeconds)
             } catch {
@@ -1860,38 +1877,107 @@ class UTMRemoteData: UTMData {
         }
     }
 
-    #if !os(macOS)
-    /// Brings the display's picture back when the app is active again after the background, where the
-    /// decoder stopped, and the connection may have too. Opening the display again on the same
-    /// connection tells which: the Mac answers at once, or the connection is made again.
-    private func resumeAppleDisplay() {
-        guard let display = appleDisplay, display.isOpen else {
+    /// Completes a foreground display resume that arrived while `reconnectTask` was still refreshing the VM list
+    /// after `reopenAppleDisplays` had already skipped opening in the background.
+    func completeDeferredForegroundResumeIfNeeded(
+        on server: UTMRemoteClient.Remote,
+        displays: [UTMRemoteAppleDisplay]? = nil,
+        isCurrentServer: Bool? = nil
+    ) async {
+        guard isForegroundResumeDeferred else {
             return
         }
-        display.prepareForForeground()
-        guard reconnectTask == nil else {
-            // the reconnect under way opens the display again itself
-            display.beginRecovery(.reconnecting)
+        isForegroundResumeDeferred = false
+        let serverStillActive: Bool
+        if let isCurrentServer = isCurrentServer {
+            serverStillActive = isCurrentServer
+        } else if server.isClosed {
+            serverStillActive = false
+        } else {
+            let current = await remoteClient.server
+            serverStillActive = (current === server)
+        }
+        guard !hasBeenInBackground, !isSystemInBackground, serverStillActive else {
             return
         }
-        display.beginRecovery(.resuming)
-        Task {
-            guard let server = await remoteClient.server else {
-                return
-            }
+        for display in (displays ?? appleDisplays) where display.needsForegroundStreamResume {
+            display.beginRecovery(.resuming)
             do {
                 try await display.resumeFromBackground(on: server, timeout: kDisplayReopenTimeoutSeconds)
             } catch {
-                // no answer: the connection is gone, unless the display closed or a reconnect replaced
-                // the connection meanwhile
-                if appleDisplay === display, await remoteClient.server === server {
-                    server.close()
-                    await remoteClient.reconnect()
+                display.stall()
+            }
+        }
+    }
+
+    func handleDidEnterBackground(displays: [UTMRemoteAppleDisplay]? = nil) {
+        hasBeenInBackground = true
+        isForegroundResumeDeferred = false
+        for display in displays ?? appleDisplays {
+            display.pauseForBackground()
+        }
+    }
+
+    /// Brings the display's picture back when the app is active again after the background, where the
+    /// decoder stopped, and the connection may have too. Opening the display again on the same
+    /// connection tells which: the Mac answers at once, or the connection is made again.
+    func handleDidBecomeActive(
+        displays: [UTMRemoteAppleDisplay]? = nil,
+        isReconnecting: Bool? = nil,
+        currentServer: (() async -> UTMRemoteClient.Remote?)? = nil
+    ) {
+        let targetDisplays = displays ?? appleDisplays
+        guard hasBeenInBackground else {
+            // the app was only interrupted, as by Control Center
+            for display in targetDisplays {
+                display.discardKeptPicture()
+            }
+            return
+        }
+        hasBeenInBackground = false
+        let openDisplays = targetDisplays.filter(\.isOpen)
+        guard !openDisplays.isEmpty else {
+            // the connection is checked even when no display is open
+            isWakeCheckDue = true
+            return
+        }
+        for display in openDisplays {
+            display.prepareForForeground()
+        }
+        if isReconnecting ?? (reconnectTask != nil) {
+            // the reconnect under way opens the display itself, or right after its list refresh finishes
+            isForegroundResumeDeferred = true
+            for display in openDisplays {
+                display.beginRecovery(.reconnecting)
+            }
+            return
+        }
+        isForegroundResumeDeferred = false
+        for display in openDisplays {
+            display.beginRecovery(.resuming)
+        }
+        let resolveServer = currentServer ?? { [remoteClient] in await remoteClient?.server }
+        Task {
+            guard let server = await resolveServer() else {
+                return
+            }
+            for display in openDisplays {
+                do {
+                    try await display.resumeFromBackground(on: server, timeout: kDisplayReopenTimeoutSeconds)
+                } catch {
+                    // no answer: the connection is gone, unless the display closed or a reconnect replaced
+                    // the connection meanwhile
+                    if (displays ?? self.appleDisplays).contains(where: { $0 === display }),
+                       await resolveServer() === server {
+                        server.close()
+                        await self.remoteClient?.reconnect()
+                    }
                 }
             }
         }
     }
 
+    #if !os(macOS)
     /// Follows the app in and out of the foreground for the display. Its picture is kept while still
     /// on screen, as the notification comes before the app leaves the foreground.
     private func observeLifecycle() {
@@ -1904,27 +1990,12 @@ class UTMRemoteData: UTMData {
             },
             center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.hasBeenInBackground = true
-                    self?.appleDisplay?.pauseForBackground()
+                    self?.handleDidEnterBackground()
                 }
             },
             center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self = self else {
-                        return
-                    }
-                    if self.hasBeenInBackground {
-                        self.hasBeenInBackground = false
-                        if let display = self.appleDisplay, display.isOpen {
-                            self.resumeAppleDisplay()
-                        } else {
-                            // the connection is checked even when no display is open
-                            self.isWakeCheckDue = true
-                        }
-                    } else {
-                        // the app was only interrupted, as by Control Center
-                        self.appleDisplay?.discardKeptPicture()
-                    }
+                    self?.handleDidBecomeActive()
                 }
             },
         ]

@@ -625,6 +625,12 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
     }
 
+    /// Whether an open display returned from background pause still needs its remote stream started.
+    @MainActor
+    var needsForegroundStreamResume: Bool {
+        isOpen && !isClosed && !isPausedForBackground && !isOpeningStream && Self.display(for: id) !== self
+    }
+
     /// Pauses streaming while the iOS app is in the background so the Mac immediately stops encoding and releases
     /// its audio tap (unmuting the Mac), while keeping `isOpen` true so returning to the foreground reopens cleanly.
     @MainActor
@@ -632,6 +638,8 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         guard (isOpen || isOpeningStream), !isClosed else {
             return
         }
+        let wasAlreadyPaused = isPausedForBackground
+        let hadInFlightOpen = isOpeningStream
         isOpen = true
         isPausedForBackground = true
         streamGeneration &+= 1
@@ -645,7 +653,8 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         connectionLock.lock()
         _input = UTMRemoteInputSender(id: id, server: _server, traffic: traffic)
         connectionLock.unlock()
-        if (ownedRegistry || Self.display(for: id) == nil), let waitClose = try? server.enqueueCloseDisplay(id: id) {
+        if !wasAlreadyPaused, (ownedRegistry || (hadInFlightOpen && Self.display(for: id) == nil)),
+           let waitClose = try? server.enqueueCloseDisplay(id: id) {
             Task {
                 try? await UTMRemoteClient.withDeadline(2) {
                     try await waitClose()
@@ -672,7 +681,11 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         guard isOpen, !isClosed, !Self.isInBackground else {
             return
         }
+        let neededResume = isPausedForBackground || Self.display(for: id) !== self || server !== self.server
         isPausedForBackground = false
+        guard neededResume else {
+            return
+        }
         try await reopen(on: server, timeout: seconds)
     }
 

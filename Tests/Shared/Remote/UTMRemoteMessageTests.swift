@@ -756,6 +756,168 @@ final class UTMRemoteMessageTests: XCTestCase {
     }
 
     @MainActor
+    func testForegroundResumeAcrossAllReconnectPhases() async throws {
+        final class RecordingServer: LocalInterface, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var received: [UTMRemoteMessageServer] = []
+            var onClose: (() -> Void)?
+            var onAudioConfigured: (() -> Void)?
+
+            func clearLog() {
+                lock.lock()
+                received.removeAll()
+                lock.unlock()
+            }
+
+            func handle(message: UTMRemoteMessageServer, data: Data) async throws -> Data {
+                lock.lock()
+                received.append(message)
+                let closeCallback = message == .closeDisplay ? onClose : nil
+                if closeCallback != nil {
+                    onClose = nil
+                }
+                let audioCallback = message == .configureDisplayAudio ? onAudioConfigured : nil
+                if audioCallback != nil {
+                    onAudioConfigured = nil
+                }
+                lock.unlock()
+                closeCallback?()
+                audioCallback?()
+                switch message {
+                case .openDisplay:
+                    return try UTMRemoteMessageServer.OpenDisplay.Reply(
+                        codec: "avc1",
+                        width: 1280,
+                        height: 720,
+                        canShareClipboard: true
+                    ).encode()
+                case .listVirtualMachines:
+                    return try UTMRemoteMessageServer.ListVirtualMachines.Reply(ids: []).encode()
+                case .configureDisplayAudio:
+                    return try UTMRemoteMessageServer.ConfigureDisplayAudio.Reply(unavailableReason: nil).encode()
+                case .configureDisplay:
+                    return try UTMRemoteMessageServer.ConfigureDisplay.Reply(diagnostics: "{}").encode()
+                case .closeDisplay:
+                    return try UTMRemoteMessageServer.CloseDisplay.Reply().encode()
+                default:
+                    throw PeerError.unsupportedMessage(message.rawValue)
+                }
+            }
+
+            func handle(error: Error) {}
+        }
+
+        final class StubClientLocal: LocalInterface, @unchecked Sendable {
+            func handle(message: UTMRemoteMessageClient, data: Data) async throws -> Data { Data() }
+            func handle(error: Error) {}
+        }
+
+        let pipe = InMemoryDuplexPipe()
+        defer { pipe.close() }
+        let server = RecordingServer()
+        let serverPeer = UTMRemotePeer(
+            incoming: pipe.serverIncoming,
+            send: pipe.serverSend,
+            close: pipe.close,
+            localInterface: server
+        )
+        let clientPeer = UTMRemotePeer(
+            incoming: pipe.clientIncoming,
+            send: pipe.clientSend,
+            close: pipe.close,
+            localInterface: StubClientLocal()
+        )
+        _ = serverPeer
+
+        let dummyConnection = NWConnection(host: "127.0.0.1", port: 1, using: .tcp)
+        let remote1 = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConnection, host: "127.0.0.1")
+        let vmID = UUID()
+        let data = UTMRemoteData()
+        let display = UTMRemoteAppleDisplay(id: vmID, name: "VM", server: remote1)
+        defer { display.close() }
+
+        let initialAudio = expectation(description: "initial audio configured")
+        server.onAudioConfigured = { initialAudio.fulfill() }
+        try await display.open(frameRate: 60, bitrate: 0)
+        display.setAudioEnabled(true)
+        await fulfillment(of: [initialAudio], timeout: 2.0)
+
+        func filteredLog() -> [UTMRemoteMessageServer] {
+            server.received.filter { [.openDisplay, .configureDisplayAudio, .closeDisplay].contains($0) }
+        }
+
+        // Phase A: Foreground arrives BEFORE connection replacement (`reopenAppleDisplays`).
+        server.clearLog()
+        let closeA = expectation(description: "background close A")
+        server.onClose = { closeA.fulfill() }
+        data.handleDidEnterBackground(displays: [display])
+        await fulfillment(of: [closeA], timeout: 2.0)
+        XCTAssertNil(UTMRemoteAppleDisplay.display(for: vmID))
+
+        let remote2 = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConnection, host: "127.0.0.1")
+        data.handleDidBecomeActive(displays: [display], isReconnecting: true, currentServer: { remote2 })
+        await data.reopenAppleDisplays(on: remote2, displays: [display])
+        await data.completeDeferredForegroundResumeIfNeeded(on: remote2, displays: [display], isCurrentServer: true)
+        let barrierA = try remote2.enqueueConfigureDisplay(id: vmID, isKeyframeRequested: false, bitrate: 1)
+        _ = try await barrierA()
+        XCTAssertTrue(UTMRemoteAppleDisplay.display(for: vmID) === display)
+        XCTAssertEqual(filteredLog(), [.closeDisplay, .openDisplay, .configureDisplayAudio])
+
+        // Phase B: Foreground arrives AFTER connection replacement in background, DURING `listRefreshFromRemote()`.
+        server.clearLog()
+        let closeB = expectation(description: "background close B")
+        server.onClose = { closeB.fulfill() }
+        data.handleDidEnterBackground(displays: [display])
+        await fulfillment(of: [closeB], timeout: 2.0)
+
+        let remote3 = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConnection, host: "127.0.0.1")
+        await data.reopenAppleDisplays(on: remote3, displays: [display])
+        XCTAssertTrue(display.server === remote3)
+        XCTAssertNil(UTMRemoteAppleDisplay.display(for: vmID))
+
+        // App becomes active while `reconnectTask` is still refreshing the VM list.
+        data.handleDidBecomeActive(displays: [display], isReconnecting: true, currentServer: { remote3 })
+        XCTAssertEqual(display.recovery, .reconnecting)
+        await data.completeDeferredForegroundResumeIfNeeded(on: remote3, displays: [display], isCurrentServer: true)
+        let barrierB = try remote3.enqueueConfigureDisplay(id: vmID, isKeyframeRequested: false, bitrate: 1)
+        _ = try await barrierB()
+        XCTAssertTrue(UTMRemoteAppleDisplay.display(for: vmID) === display)
+        XCTAssertEqual(display.recovery, .resuming)
+        XCTAssertEqual(filteredLog(), [.closeDisplay, .openDisplay, .configureDisplayAudio])
+
+        // Calling resumeFromBackground explicitly afterwards is idempotent (no duplicate OpenDisplay).
+        try await display.resumeFromBackground(on: remote3, timeout: 2.0)
+        let barrierB2 = try remote3.enqueueConfigureDisplay(id: vmID, isKeyframeRequested: false, bitrate: 1)
+        _ = try await barrierB2()
+        XCTAssertEqual(filteredLog(), [.closeDisplay, .openDisplay, .configureDisplayAudio])
+
+        // Phase C: Foreground arrives during list refresh, then app re-enters background before refresh completes.
+        server.clearLog()
+        let closeC = expectation(description: "background close C")
+        server.onClose = { closeC.fulfill() }
+        data.handleDidEnterBackground(displays: [display])
+        await fulfillment(of: [closeC], timeout: 2.0)
+
+        let remote4 = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConnection, host: "127.0.0.1")
+        await data.reopenAppleDisplays(on: remote4, displays: [display])
+        data.handleDidBecomeActive(displays: [display], isReconnecting: true, currentServer: { remote4 })
+        data.handleDidEnterBackground(displays: [display])
+        await data.completeDeferredForegroundResumeIfNeeded(on: remote4, displays: [display], isCurrentServer: true)
+        let barrierC = try remote4.enqueueConfigureDisplay(id: vmID, isKeyframeRequested: false, bitrate: 1)
+        _ = try await barrierC()
+        XCTAssertNil(UTMRemoteAppleDisplay.display(for: vmID))
+        XCTAssertEqual(filteredLog(), [.closeDisplay])
+
+        // Phase D: Foreground arrives AFTER reconnect and list refresh have completely finished.
+        let resumedAudioD = expectation(description: "resumed audio D")
+        server.onAudioConfigured = { resumedAudioD.fulfill() }
+        data.handleDidBecomeActive(displays: [display], isReconnecting: false, currentServer: { remote4 })
+        await fulfillment(of: [resumedAudioD], timeout: 2.0)
+        XCTAssertTrue(UTMRemoteAppleDisplay.display(for: vmID) === display)
+        XCTAssertEqual(filteredLog(), [.closeDisplay, .openDisplay, .configureDisplayAudio])
+    }
+
+    @MainActor
     func testStaleDisplayDidCloseAndInFlightClosePreserveNewDisplayStream() async throws {
         final class GatedOpenServer: LocalInterface, @unchecked Sendable {
             private let lock = NSLock()
