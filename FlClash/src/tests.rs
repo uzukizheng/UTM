@@ -2521,3 +2521,183 @@ fn expired_and_flushed_redir_host_mappings_do_not_authorize_direct() {
         "Monitor flush did not clear active reverse DNS mapping"
     );
 }
+
+fn check_cached_real_ip_preserves_domain_proxy_across_switch_and_flush(
+    mode: &str,
+    action: &str,
+    test_data: bool,
+) {
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fallback = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = if test_data { "Net" } else { "DIRECT" };
+    let mode_line = match mode {
+        "implicit" => String::new(),
+        "filtered" => "  enhanced-mode: fake-ip\n  fake-ip-filter: ['vm.test']\n".to_owned(),
+        _ => format!("  enhanced-mode: {mode}\n"),
+    };
+    let yaml = format!(
+        "proxies:\n  - {{name: NodeA, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: NodeB, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: Net, type: socks5, server: 127.0.0.1, port: {}}}\nproxy-groups:\n  - {{name: PROXY, type: select, proxies: [NodeA, NodeB, DIRECT]}}\ndns:\n  enable: true\n{mode_line}  nameserver: ['tcp://127.0.0.1:9953']\nrules:\n  - DOMAIN,vm.test,PROXY\n  - IP-CIDR,10.20.0.0/16,{target},no-resolve\n  - MATCH,REJECT",
+        a.local_addr().unwrap().port(),
+        b.local_addr().unwrap().port(),
+        fallback.local_addr().unwrap().port()
+    );
+    let guest = Guest::new(&yaml);
+    let ip = [10, 20, 0, 44];
+    answer_proxied_dns(&guest, &a, PRIVACY_QUERY, ip, 120);
+    let before = query_route(&guest, "10.20.0.44", "443");
+    assert!(before.contains("NodeA"), "mode={mode} before={before}");
+
+    match action {
+        "switch" => {
+            guest
+                .0
+                .request(nodes::Request::Select("PROXY".into(), "NodeB".into()))
+                .unwrap();
+        }
+        "switch_direct" => {
+            guest
+                .0
+                .request(nodes::Request::Select("PROXY".into(), "DIRECT".into()))
+                .unwrap();
+        }
+        "flush" => {
+            assert_eq!(
+                guest
+                    .0
+                    .request(nodes::Request::Monitor(serde_json::json!({"action": "flush"}))),
+                Some(serde_json::json!(true))
+            );
+        }
+        "stay" => {}
+        _ => unreachable!(),
+    }
+
+    if action == "switch_direct" {
+        // Invariant #1: Switching PROXY to DIRECT must fail-closed even when an IP-CIDR ,DIRECT
+        // rule sits below DOMAIN,vm.test,PROXY.
+        assert_eq!(
+            query_route(&guest, "10.20.0.44", "443"),
+            "BLOCKED",
+            "mode={mode} group->DIRECT fell through to IP-CIDR DIRECT"
+        );
+        return;
+    }
+
+    let expect = if action == "switch" { "NodeB" } else { "NodeA" };
+    let named = query_route(&guest, "vm.test", "443");
+    let by_ip = query_route(&guest, "10.20.0.44", "443");
+    assert!(named.contains(expect), "mode={mode} action={action} named={named}");
+    assert!(by_ip.contains(expect), "mode={mode} action={action} by_ip={by_ip}");
+
+    if test_data {
+        let sinks = [(&a, "NodeA"), (&b, "NodeB"), (&fallback, "Net")];
+        for (sock, _) in sinks {
+            sock.set_nonblocking(true).unwrap();
+        }
+        guest.connect((ip, 443).into());
+        let deadline = Instant::now() + WAIT;
+        let (mut s, received) = 'wait: loop {
+            for (sock, name) in sinks {
+                if let Ok((s, _)) = sock.accept() {
+                    break 'wait (s, name);
+                }
+            }
+            assert!(Instant::now() < deadline, "mode={mode} action={action} timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        let mut hello = [0; 3];
+        s.read_exact(&mut hello).unwrap();
+        assert_eq!(hello, [5, 1, 0]);
+        s.write_all(&[5, 0]).unwrap();
+        let mut header = [0; 4];
+        s.read_exact(&mut header).unwrap();
+        let n = match header[3] {
+            1 => 4,
+            3 => {
+                let mut l = [0];
+                s.read_exact(&mut l).unwrap();
+                l[0] as usize
+            }
+            _ => panic!("unexpected ATYP {}", header[3]),
+        };
+        let mut addr = vec![0; n + 2];
+        s.read_exact(&mut addr).unwrap();
+        s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        let mut payload = [0; 5];
+        s.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"hello");
+        assert_eq!(received, expect, "mode={mode} action={action} received={received}");
+    }
+}
+
+#[test]
+fn unexpired_guest_real_ip_preserves_proxy_and_group_fail_closed_across_switch_and_flush() {
+    for mode in ["implicit", "redir-host", "filtered", "normal"] {
+        for action in ["stay", "switch", "flush"] {
+            for test_data in [false, true] {
+                check_cached_real_ip_preserves_domain_proxy_across_switch_and_flush(
+                    mode, action, test_data,
+                );
+            }
+        }
+        check_cached_real_ip_preserves_domain_proxy_across_switch_and_flush(
+            mode,
+            "switch_direct",
+            false,
+        );
+    }
+
+    // Synthetic Fake-IP control: switching nodes and flushing DNS cache keeps routing to NodeB.
+    let yaml = "proxies:\n  - {name: NodeA, type: socks5, server: 127.0.0.1, port: 1}\n  - {name: NodeB, type: socks5, server: 127.0.0.1, port: 2}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [NodeA, NodeB]}\nrules:\n  - DOMAIN,vm.test,PROXY\n  - IP-CIDR,10.20.0.0/16,DIRECT,no-resolve\n  - MATCH,REJECT";
+    let guest = Guest::new(yaml);
+    let ip = guest_ip(&guest).to_string();
+    assert!(query_route(&guest, &ip, "443").contains("NodeA"));
+    guest
+        .0
+        .request(nodes::Request::Select("PROXY".into(), "NodeB".into()))
+        .unwrap();
+    assert!(query_route(&guest, &ip, "443").contains("NodeB"));
+    guest
+        .0
+        .request(nodes::Request::Monitor(serde_json::json!({"action": "flush"})))
+        .unwrap();
+    assert!(query_route(&guest, &ip, "443").contains("NodeB"));
+}
+
+#[test]
+fn configured_doh_hostname_keeps_direct_veto_across_node_switch_and_cache_flush() {
+    for action in ["switch", "flush"] {
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let yaml = format!(
+            "proxies:\n  - {{name: NodeA, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: NodeB, type: socks5, server: 127.0.0.1, port: {}}}\nproxy-groups:\n  - {{name: PROXY, type: select, proxies: [NodeA, NodeB]}}\ndns:\n  enable: true\n  enhanced-mode: redir-host\n  nameserver: ['tcp://127.0.0.1:9953']\n  nameserver-policy:\n    'corp.test': 'https://vm.test/dns-query'\nrules:\n  - IP-CIDR,10.20.0.0/16,DIRECT,no-resolve\n  - MATCH,PROXY",
+            a.local_addr().unwrap().port(),
+            b.local_addr().unwrap().port()
+        );
+        let guest = Guest::new(&yaml);
+        answer_proxied_dns(&guest, &a, PRIVACY_QUERY, [10, 20, 0, 44], 120);
+        assert_eq!(query_route(&guest, "10.20.0.44", "443"), "BLOCKED");
+        if action == "switch" {
+            guest
+                .0
+                .request(nodes::Request::Select("PROXY".into(), "NodeB".into()))
+                .unwrap();
+        } else {
+            guest
+                .0
+                .request(nodes::Request::Monitor(serde_json::json!({"action": "flush"})))
+                .unwrap();
+        }
+        assert_eq!(
+            query_route(&guest, "10.20.0.44", "443"),
+            "BLOCKED",
+            "action={action} DoH hostname lost direct veto before TTL expired"
+        );
+        let next = if action == "switch" { &b } else { &a };
+        answer_proxied_dns(&guest, next, PRIVACY_QUERY, [10, 20, 0, 44], 120);
+        assert_eq!(query_route(&guest, "10.20.0.44", "443"), "BLOCKED");
+    }
+}

@@ -428,6 +428,15 @@ pub(crate) fn is_forbidden_direct_ip_with(ip: std::net::IpAddr, allow_loopback: 
     is_own_ip(canonical)
 }
 
+fn is_explicit_direct(decision: &Decision) -> bool {
+    decision.rule.is_some()
+        && decision.target == "DIRECT"
+        && decision.chain.len() == 1
+        && decision.provider_chain.iter().all(|p| p.is_empty())
+        && decision.exit_group.is_none()
+        && decision.leaf.info().name.as_ref() == "DIRECT"
+}
+
 /// Evaluate the resolved outbound, including nested groups, aliases and Smart
 /// retries. Only VM packets and the protected resolver are subject to this veto.
 pub(crate) fn enforce_packet_policy(
@@ -441,12 +450,7 @@ pub(crate) fn enforce_packet_policy(
     }
     let protected = match flow.meta.inbound.kind {
         concord_common::InboundKind::Tun => {
-            let explicit_direct = decision.rule.is_some()
-                && decision.target == "DIRECT"
-                && decision.chain.len() == 1
-                && decision.provider_chain.iter().all(|p| p.is_empty())
-                && decision.exit_group.is_none()
-                && decision.leaf.info().name.as_ref() == "DIRECT";
+            let explicit_direct = is_explicit_direct(decision);
             let port = flow.meta.dst.port();
             let unpacked_fake = flow.meta.dst.ip().is_some_and(|ip| {
                 matches!(
@@ -475,6 +479,7 @@ pub(crate) fn enforce_packet_policy(
                 && policy.guard_dns
                 && (flow.meta.dst.domain().is_some_and(resolver)
                     || flow.host.as_deref().is_some_and(resolver)
+                    || flow.revoked_reverse_host.as_deref().is_some_and(resolver)
                     || flow.sniff_host.as_deref().is_some_and(resolver)
                     || raw_ip.is_some_and(|ip| is_https_resolver_ip(policy, ip))
                     || (flow.dst_ip != raw_ip
@@ -512,7 +517,44 @@ pub(crate) async fn route(
     live: &LiveOptions,
     touch: Touch,
 ) -> io::Result<Decision> {
-    let decided = decide(flow, runtime, live, touch).await;
+    let mut precomputed = None;
+    if flow.reverse_host_direct_revoked
+        && flow.meta.inbound.kind == concord_common::InboundKind::Tun
+        && runtime.upstreams.policy.guard_direct_host
+        && flow.sniff_host.is_none()
+        && flow.meta.dst.domain().is_none()
+    {
+        // Unexpired reverse mappings retain protective restrictions (PROXY, REJECT, group->DIRECT
+        // fail-closed, and DoH guards) across node switches and DNS cache flushes, while revoking
+        // any domain-based explicit DIRECT whitelist grant until the domain is resolved again.
+        let mut probe = flow.clone();
+        let probed = decide(&mut probe, runtime, live, Touch::No).await;
+        if probed.as_ref().is_ok_and(is_explicit_direct) {
+            flow.revoked_reverse_host = flow.host.take();
+            flow.reverse_host_direct_revoked = false;
+            flow.dns_mode = None;
+            flow.ip_resolved = false;
+            flow.dns_queries.clear();
+            flow.dst_ip = match &flow.meta.dst {
+                concord_common::Address::Socket(addr) => {
+                    Some(concord_common::addr::unmap(addr.ip()))
+                }
+                concord_common::Address::Domain(text, _) => text
+                    .split_once('%')
+                    .map_or(text.as_str(), |(ip, _)| ip)
+                    .parse()
+                    .ok()
+                    .map(concord_common::addr::unmap),
+            };
+        } else if touch == Touch::No {
+            *flow = probe;
+            precomputed = Some(probed);
+        }
+    }
+    let decided = match precomputed {
+        Some(result) => result,
+        None => decide(flow, runtime, live, touch).await,
+    };
     if let Ok(decision) = &decided {
         // Port zero is also used by the host's read-only echo route check.
         // All real dials, including port zero, are checked again by prepare.

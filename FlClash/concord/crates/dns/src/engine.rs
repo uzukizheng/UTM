@@ -190,6 +190,10 @@ impl Resolver {
         self.host_for(ip)
     }
 
+    pub fn find_mapped_answer_by_ip(&self, ip: IpAddr) -> Option<(Host, Option<u64>, bool)> {
+        self.host_for_with_status(ip)
+    }
+
     pub fn insert_host_by_ip(&self, ip: IpAddr, host: &str) {
         self.enhancer.insert_mapping(ip, host, None);
     }
@@ -271,7 +275,7 @@ impl Resolver {
     }
 
     fn clear_mappings(&self) {
-        self.enhancer.clear_mapping();
+        self.enhancer.revoke_direct_mappings();
         if let Some(own) = &self.own {
             own.clear_mappings();
         }

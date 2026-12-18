@@ -50,6 +50,8 @@ pub(crate) struct FlowState {
     pub mesh_use: MeshUse,
     pub timing: ConnTiming,
     pub dns_queries: Vec<u64>,
+    pub reverse_host_direct_revoked: bool,
+    pub revoked_reverse_host: Option<Host>,
 }
 
 /// `netip.ParseAddr`: an IPv6 literal may carry a `%zone`, which the address drops.
@@ -130,6 +132,8 @@ impl FlowState {
             mesh_use: MeshUse::Allowed,
             timing: ConnTiming::start(),
             dns_queries: Vec::new(),
+            reverse_host_direct_revoked: false,
+            revoked_reverse_host: None,
         }
     }
 
@@ -314,8 +318,9 @@ impl FlowState {
 /// `preHandleMetadata`. An error means a fake-ip with no record behind it.
 pub(crate) fn pre_handle(flow: &mut FlowState, dns: &Resolver) -> Result<(), String> {
     if let (true, None, Some(ip)) = (dns.mapping_enabled(), &flow.host, flow.dst_ip) {
-        if let Some((host, query)) = dns.find_answer_by_ip(ip) {
+        if let Some((host, query, direct_allowed)) = dns.find_mapped_answer_by_ip(ip) {
             flow.note_queries(query);
+            flow.reverse_host_direct_revoked = !direct_allowed;
             flow.dns_mode = Some(DnsMode::RedirHost);
             let is_fake = dns.is_fake_ip(ip);
             let (node, found) = if is_fake {

@@ -31,6 +31,7 @@ pub(crate) struct MappedHost {
     host: Host,
     query: Option<u64>,
     expires_at: Option<Instant>,
+    direct_revoked: bool,
 }
 
 impl MappedHost {
@@ -92,6 +93,7 @@ impl Enhancer {
                     host: Host::from(host),
                     query,
                     expires_at: None,
+                    direct_revoked: false,
                 },
             );
         }
@@ -124,15 +126,34 @@ impl Enhancer {
                         host: host.clone(),
                         query,
                         expires_at: Some(ttl_expiry(now, ttl)),
+                        direct_revoked: false,
                     },
                 );
             }
         }
     }
 
-    pub(crate) fn clear_mapping(&self) {
+    /// Revokes domain-based `DIRECT` authorization on cached reverse mappings while keeping
+    /// unexpired hostname associations alive so proxy rules, `REJECT` rules, and DoH guards
+    /// continue protecting addresses still cached by the guest OS within their DNS TTL.
+    pub(crate) fn revoke_direct_mappings(&self) {
         if let Some(mapping) = &self.mapping {
-            lock(mapping).clear();
+            let now = Instant::now();
+            let mut mapping = lock(mapping);
+            let retained: Vec<(IpAddr, MappedHost)> = mapping
+                .entries_oldest_first()
+                .into_iter()
+                .filter(|(_, entry)| !entry.is_expired(now))
+                .map(|(ip, entry)| {
+                    let mut updated = entry.clone();
+                    updated.direct_revoked = true;
+                    (ip, updated)
+                })
+                .collect();
+            mapping.clear();
+            for (ip, entry) in retained {
+                mapping.insert(ip, entry);
+            }
         }
     }
 
@@ -486,8 +507,13 @@ impl Resolver {
     }
 
     pub(crate) fn host_for(&self, ip: IpAddr) -> Option<(Host, Option<u64>)> {
+        self.host_for_with_status(ip)
+            .map(|(host, query, _)| (host, query))
+    }
+
+    pub(crate) fn host_for_with_status(&self, ip: IpAddr) -> Option<(Host, Option<u64>, bool)> {
         if let Some(host) = self.fake_ip_host(ip) {
-            return Some((host, None));
+            return Some((host, None, true));
         }
         let mapping = self.enhancer.mapping.as_ref()?;
         let now = Instant::now();
@@ -497,7 +523,7 @@ impl Resolver {
             mapping.remove(&ip);
             return None;
         }
-        Some((entry.host.clone(), entry.query))
+        Some((entry.host.clone(), entry.query, !entry.direct_revoked))
     }
 
     pub(crate) fn fake_ip_host(&self, ip: IpAddr) -> Option<Host> {

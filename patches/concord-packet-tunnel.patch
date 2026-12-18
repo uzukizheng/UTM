@@ -450,7 +450,18 @@
      }
  
      pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
-@@ -254,6 +254,7 @@
+@@ -188,6 +188,10 @@
+ 
+     pub fn find_answer_by_ip(&self, ip: IpAddr) -> Option<(Host, Option<u64>)> {
+         self.host_for(ip)
++    }
++
++    pub fn find_mapped_answer_by_ip(&self, ip: IpAddr) -> Option<(Host, Option<u64>, bool)> {
++        self.host_for_with_status(ip)
+     }
+ 
+     pub fn insert_host_by_ip(&self, ip: IpAddr, host: &str) {
+@@ -254,6 +258,7 @@
  
      pub fn clear_cache(&self) {
          self.system.flush();
@@ -458,7 +469,7 @@
          self.clear_groups();
      }
  
-@@ -265,9 +266,17 @@
+@@ -265,9 +270,17 @@
      pub fn reset_connections_and_clear_cache(&self) {
          self.system.flush();
          self.reset_clients();
@@ -467,7 +478,7 @@
      }
  
 +    fn clear_mappings(&self) {
-+        self.enhancer.clear_mapping();
++        self.enhancer.revoke_direct_mappings();
 +        if let Some(own) = &self.own {
 +            own.clear_mappings();
 +        }
@@ -486,7 +497,7 @@
  
  use concord_common::dial::DnsHop;
  use concord_common::query_trail::traced;
-@@ -23,10 +24,34 @@
+@@ -23,10 +24,35 @@
  const MAPPING_SIZE: usize = 4096;
  const FAKE_RECORD_TTL: u32 = 600;
  const HOSTS_TTL: u32 = 10;
@@ -499,6 +510,7 @@
 +    host: Host,
 +    query: Option<u64>,
 +    expires_at: Option<Instant>,
++    direct_revoked: bool,
 +}
  
 +impl MappedHost {
@@ -523,7 +535,7 @@
  /// What fake-ip and redir-host add on top of the plain resolver: the pools, the
  /// address-to-name memory the tunnel reads, and the filter.
  pub(crate) struct Enhancer {
-@@ -60,23 +85,57 @@
+@@ -60,23 +86,77 @@
      }
  
      pub(crate) fn insert_mapping(&self, ip: IpAddr, host: &str, query: Option<u64>) {
@@ -535,6 +547,7 @@
 +                    host: Host::from(host),
 +                    query,
 +                    expires_at: None,
++                    direct_revoked: false,
 +                },
 +            );
 +        }
@@ -571,22 +584,41 @@
 +                        host: host.clone(),
 +                        query,
 +                        expires_at: Some(ttl_expiry(now, ttl)),
++                        direct_revoked: false,
 +                    },
 +                );
              }
          }
      }
  
-+    pub(crate) fn clear_mapping(&self) {
++    /// Revokes domain-based `DIRECT` authorization on cached reverse mappings while keeping
++    /// unexpired hostname associations alive so proxy rules, `REJECT` rules, and DoH guards
++    /// continue protecting addresses still cached by the guest OS within their DNS TTL.
++    pub(crate) fn revoke_direct_mappings(&self) {
 +        if let Some(mapping) = &self.mapping {
-+            lock(mapping).clear();
++            let now = Instant::now();
++            let mut mapping = lock(mapping);
++            let retained: Vec<(IpAddr, MappedHost)> = mapping
++                .entries_oldest_first()
++                .into_iter()
++                .filter(|(_, entry)| !entry.is_expired(now))
++                .map(|(ip, entry)| {
++                    let mut updated = entry.clone();
++                    updated.direct_revoked = true;
++                    (ip, updated)
++                })
++                .collect();
++            mapping.clear();
++            for (ip, entry) in retained {
++                mapping.insert(ip, entry);
++            }
 +        }
 +    }
 +
      pub(crate) fn fake_ip_enabled(&self) -> bool {
          self.mode == DnsMode::FakeIp
      }
-@@ -90,10 +149,13 @@
+@@ -90,10 +170,13 @@
          if let (Some(mine), Some(theirs)) = (&self.mapping, &old.mapping)
              && !std::ptr::eq(mine, theirs)
          {
@@ -601,7 +633,7 @@
              }
          }
          [(&self.pool4, &old.pool4), (&self.pool6, &old.pool6)]
-@@ -157,8 +219,11 @@
+@@ -157,8 +240,11 @@
      pub(crate) async fn serve(&self, req: &Message, origin: Origin) -> io::Result<Message> {
          let asked = Asked::of(req)?;
          let query = asked.query();
@@ -614,7 +646,7 @@
              msg::query_domain(query)
          } else {
              String::new()
-@@ -207,6 +272,9 @@
+@@ -207,6 +293,9 @@
          if let Some(mut resp) = self.scripts.kept_reply(script, host, query.query_type) {
              resp.metadata.id = req.metadata.id;
              resp.queries = req.queries.clone();
@@ -624,7 +656,7 @@
              return Ok(Some(resp));
          }
          let generation = self.scripts.generation();
-@@ -222,6 +290,9 @@
+@@ -222,6 +311,9 @@
                  resp = self
                      .ask_script_servers(script, host, generation, &servers, req, initiator)
                      .await?;
@@ -634,7 +666,7 @@
              }
              DnsScriptAnswer::Resolve => return Ok(None),
          }
-@@ -237,9 +308,14 @@
+@@ -237,9 +329,14 @@
          let query = asked.query();
          let mut resp = msg::empty_answer(asked.message());
          match query.query_type {
@@ -650,7 +682,7 @@
              RecordType::CNAME => {
                  if let Some(cname) = msg::cname_record(&query.name, HOSTS_TTL, &record.domain) {
                      resp.answers.insert(0, cname);
-@@ -269,7 +345,7 @@
+@@ -269,7 +366,7 @@
                  _ => continue,
              }
              if let Some(host) = host {
@@ -659,7 +691,7 @@
              }
          }
      }
-@@ -290,6 +366,9 @@
+@@ -290,6 +387,9 @@
              return answer;
          }
          let en = &self.enhancer;
@@ -669,7 +701,7 @@
          let mut strip_hints = false;
          if en.mode == DnsMode::FakeIp {
              if en
-@@ -305,7 +384,7 @@
+@@ -305,7 +405,7 @@
                  return Ok(resp);
              }
          }
@@ -678,7 +710,7 @@
              self.resolve_asked(asked, origin).await?
          } else {
              self.resolve_mapped(asked, host, initiator).await?
-@@ -354,13 +433,17 @@
+@@ -354,13 +454,17 @@
          let (resp, queries) = traced(self.resolve_asked(asked, Origin::Listener(initiator))).await;
          let resp = resp?;
          if msg::is_ip_request(asked.query()) {
@@ -699,8 +731,18 @@
      async fn resolve_asked(&self, asked: &Asked<'_>, origin: Origin) -> io::Result<Message> {
          let req = asked.message();
          let qtype = asked.query().query_type;
-@@ -407,8 +490,14 @@
-             return Some((host, None));
+@@ -403,12 +507,23 @@
+     }
+ 
+     pub(crate) fn host_for(&self, ip: IpAddr) -> Option<(Host, Option<u64>)> {
++        self.host_for_with_status(ip)
++            .map(|(host, query, _)| (host, query))
++    }
++
++    pub(crate) fn host_for_with_status(&self, ip: IpAddr) -> Option<(Host, Option<u64>, bool)> {
+         if let Some(host) = self.fake_ip_host(ip) {
+-            return Some((host, None));
++            return Some((host, None, true));
          }
          let mapping = self.enhancer.mapping.as_ref()?;
 +        let now = Instant::now();
@@ -711,7 +753,7 @@
 +            mapping.remove(&ip);
 +            return None;
 +        }
-+        Some((entry.host.clone(), entry.query))
++        Some((entry.host.clone(), entry.query, !entry.direct_revoked))
      }
  
      pub(crate) fn fake_ip_host(&self, ip: IpAddr) -> Option<Host> {
@@ -1380,6 +1422,37 @@
              ruled = lookup.lookup(target).await?;
              &ruled
          } else {
+--- a/crates/tunnel/src/flow.rs
++++ b/crates/tunnel/src/flow.rs
+@@ -50,6 +50,8 @@
+     pub mesh_use: MeshUse,
+     pub timing: ConnTiming,
+     pub dns_queries: Vec<u64>,
++    pub reverse_host_direct_revoked: bool,
++    pub revoked_reverse_host: Option<Host>,
+ }
+ 
+ /// `netip.ParseAddr`: an IPv6 literal may carry a `%zone`, which the address drops.
+@@ -130,6 +132,8 @@
+             mesh_use: MeshUse::Allowed,
+             timing: ConnTiming::start(),
+             dns_queries: Vec::new(),
++            reverse_host_direct_revoked: false,
++            revoked_reverse_host: None,
+         }
+     }
+ 
+@@ -314,8 +318,9 @@
+ /// `preHandleMetadata`. An error means a fake-ip with no record behind it.
+ pub(crate) fn pre_handle(flow: &mut FlowState, dns: &Resolver) -> Result<(), String> {
+     if let (true, None, Some(ip)) = (dns.mapping_enabled(), &flow.host, flow.dst_ip) {
+-        if let Some((host, query)) = dns.find_answer_by_ip(ip) {
++        if let Some((host, query, direct_allowed)) = dns.find_mapped_answer_by_ip(ip) {
+             flow.note_queries(query);
++            flow.reverse_host_direct_revoked = !direct_allowed;
+             flow.dns_mode = Some(DnsMode::RedirHost);
+             let is_fake = dns.is_fake_ip(ip);
+             let (node, found) = if is_fake {
 --- a/crates/tunnel/src/lib.rs
 +++ b/crates/tunnel/src/lib.rs
 @@ -16,10 +16,13 @@
@@ -1498,13 +1571,10 @@
                  })
              }
              Resolved::Rejected(reason) => Err(CoreError::Rejected(reason.to_string()).into()),
-@@ -186,6 +211,20 @@
-         match &self.exit_group {
-             Some(group) => concord_group::load_balancer_exit(group),
-             None => concord_group::node_exit(self.leaf.info()),
-+        }
-+    }
-+
+@@ -189,6 +214,20 @@
+         }
+     }
+ 
 +    pub fn packet_signature(&self) -> String {
 +        if let Some(sig) = &self.packet_sig {
 +            return sig.clone();
@@ -1516,10 +1586,13 @@
 +                let info = self.leaf.info();
 +                format!("{exit}\0{:?}\0{}", info.kind, info.addr)
 +            }
-         }
-     }
- 
-@@ -256,6 +295,217 @@
++        }
++    }
++
+     /// Mihomo's `Chains.String`: the outermost name with the exit in brackets.
+     pub fn chain_text(&self) -> String {
+         match (self.chain.first(), self.chain.last()) {
+@@ -256,14 +295,272 @@
          .put(key, flow.process.clone(), Instant::now());
  }
  
@@ -1656,6 +1729,15 @@
 +    is_own_ip(canonical)
 +}
 +
++fn is_explicit_direct(decision: &Decision) -> bool {
++    decision.rule.is_some()
++        && decision.target == "DIRECT"
++        && decision.chain.len() == 1
++        && decision.provider_chain.iter().all(|p| p.is_empty())
++        && decision.exit_group.is_none()
++        && decision.leaf.info().name.as_ref() == "DIRECT"
++}
++
 +/// Evaluate the resolved outbound, including nested groups, aliases and Smart
 +/// retries. Only VM packets and the protected resolver are subject to this veto.
 +pub(crate) fn enforce_packet_policy(
@@ -1669,12 +1751,7 @@
 +    }
 +    let protected = match flow.meta.inbound.kind {
 +        concord_common::InboundKind::Tun => {
-+            let explicit_direct = decision.rule.is_some()
-+                && decision.target == "DIRECT"
-+                && decision.chain.len() == 1
-+                && decision.provider_chain.iter().all(|p| p.is_empty())
-+                && decision.exit_group.is_none()
-+                && decision.leaf.info().name.as_ref() == "DIRECT";
++            let explicit_direct = is_explicit_direct(decision);
 +            let port = flow.meta.dst.port();
 +            let unpacked_fake = flow.meta.dst.ip().is_some_and(|ip| {
 +                matches!(
@@ -1703,6 +1780,7 @@
 +                && policy.guard_dns
 +                && (flow.meta.dst.domain().is_some_and(resolver)
 +                    || flow.host.as_deref().is_some_and(resolver)
++                    || flow.revoked_reverse_host.as_deref().is_some_and(resolver)
 +                    || flow.sniff_host.as_deref().is_some_and(resolver)
 +                    || raw_ip.is_some_and(|ip| is_https_resolver_ip(policy, ip))
 +                    || (flow.dst_ip != raw_ip
@@ -1737,11 +1815,49 @@
  pub(crate) async fn route(
      flow: &mut FlowState,
      runtime: &Runtime,
-@@ -263,7 +513,12 @@
+     live: &LiveOptions,
      touch: Touch,
  ) -> io::Result<Decision> {
-     let decided = decide(flow, runtime, live, touch).await;
+-    let decided = decide(flow, runtime, live, touch).await;
 -    if decided.is_ok() {
++    let mut precomputed = None;
++    if flow.reverse_host_direct_revoked
++        && flow.meta.inbound.kind == concord_common::InboundKind::Tun
++        && runtime.upstreams.policy.guard_direct_host
++        && flow.sniff_host.is_none()
++        && flow.meta.dst.domain().is_none()
++    {
++        // Unexpired reverse mappings retain protective restrictions (PROXY, REJECT, group->DIRECT
++        // fail-closed, and DoH guards) across node switches and DNS cache flushes, while revoking
++        // any domain-based explicit DIRECT whitelist grant until the domain is resolved again.
++        let mut probe = flow.clone();
++        let probed = decide(&mut probe, runtime, live, Touch::No).await;
++        if probed.as_ref().is_ok_and(is_explicit_direct) {
++            flow.revoked_reverse_host = flow.host.take();
++            flow.reverse_host_direct_revoked = false;
++            flow.dns_mode = None;
++            flow.ip_resolved = false;
++            flow.dns_queries.clear();
++            flow.dst_ip = match &flow.meta.dst {
++                concord_common::Address::Socket(addr) => {
++                    Some(concord_common::addr::unmap(addr.ip()))
++                }
++                concord_common::Address::Domain(text, _) => text
++                    .split_once('%')
++                    .map_or(text.as_str(), |(ip, _)| ip)
++                    .parse()
++                    .ok()
++                    .map(concord_common::addr::unmap),
++            };
++        } else if touch == Touch::No {
++            *flow = probe;
++            precomputed = Some(probed);
++        }
++    }
++    let decided = match precomputed {
++        Some(result) => result,
++        None => decide(flow, runtime, live, touch).await,
++    };
 +    if let Ok(decision) = &decided {
 +        // Port zero is also used by the host's read-only echo route check.
 +        // All real dials, including port zero, are checked again by prepare.
@@ -1751,7 +1867,7 @@
          flow.timing.mark(ConnStep::Routed);
      }
      decided
-@@ -375,7 +630,7 @@
+@@ -375,7 +672,7 @@
          payload: owner,
          index: None,
      };
@@ -1760,7 +1876,7 @@
  }
  
  fn resolve_named(
-@@ -386,7 +641,7 @@
+@@ -386,7 +683,7 @@
      name: &str,
  ) -> io::Result<Decision> {
      let resolved = runtime.outbounds.resolve(name, &flow.meta, host_key, touch);
@@ -1769,7 +1885,7 @@
  }
  
  async fn match_rules(
-@@ -463,7 +718,8 @@
+@@ -463,7 +760,8 @@
                          let name = leaf.info().name.clone();
                          let matched = matched_rule(&runtime.program, rule);
                          return Decision::of(
@@ -1779,7 +1895,7 @@
                              &name,
                              Resolved::Rematch(leaf),
                              Some(matched),
-@@ -479,6 +735,13 @@
+@@ -479,6 +777,13 @@
                      }
                      Resolved::PassRule => ("REJECT", look("REJECT")),
                      Resolved::Route { udp: false, .. } if flow.meta.network == Network::Udp => {
@@ -1793,7 +1909,7 @@
                          run.skip();
                          continue;
                      }
-@@ -493,7 +756,7 @@
+@@ -493,7 +798,7 @@
                      candidate
                  };
                  let matched = matched_rule(&runtime.program, rule);
