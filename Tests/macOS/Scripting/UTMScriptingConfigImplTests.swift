@@ -275,15 +275,19 @@ import XCTest
         let records: [[AnyHashable: Any]] = [
             ["index": 0, "mode": UTMScriptingQemuNetworkMode.emulated.rawValue, "address": "52:54:00:aa:bb:cc"],
             ["mode": UTMScriptingQemuNetworkMode.host.rawValue],
+            ["mode": UTMScriptingQemuNetworkMode.flclash.rawValue],
         ]
         try UTMScriptingConfigImpl(config).updateConfiguration(from: ["networkInterfaces": records])
-        XCTAssertEqual(config.networks.count, 2)
+        XCTAssertEqual(config.networks.count, 3)
         XCTAssertEqual(config.networks[0].mode, .emulated)
         XCTAssertEqual(config.networks[0].macAddress, "52:54:00:aa:bb:cc")
         XCTAssertEqual(config.networks[1].mode, .host)
+        XCTAssertEqual(config.networks[2].mode, .flClash)
         try UTMScriptingConfigImpl(config).updateConfiguration(from: ["networkInterfaces": [["index": 1]]])
         XCTAssertEqual(config.networks.count, 1)
         XCTAssertEqual(config.networks[0].mode, .host)
+        try UTMScriptingConfigImpl(config).updateConfiguration(from: ["networkInterfaces": [["index": 0, "mode": UTMScriptingQemuNetworkMode.flclash.rawValue]]])
+        XCTAssertEqual(config.networks[0].mode, .flClash)
     }
 
     func testUnknownNetworkIndexIsAnError() {

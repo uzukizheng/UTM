@@ -333,20 +333,26 @@ final class UTMRemoteDisplaySession {
         encoding += 1
         encoder.encode(buffer, time: captured, forceKeyframe: isKeyframe) { [weak self] encoded in
             Task { @MainActor in
-                self?.send(encoded, capturedAt: captured, isChange: isChange, pointerSequence: sequence, isProbe: isProbe, by: encoder)
+                self?.send(encoded, capturedAt: captured, isChange: isChange, requestedKeyframe: isKeyframe, pointerSequence: sequence, isProbe: isProbe, by: encoder)
             }
         }
     }
 
-    private func send(_ encoded: EncodedFrame?, capturedAt captured: UInt64, isChange: Bool, pointerSequence sequence: UInt32, isProbe: Bool, by frameEncoder: DisplayEncoder) {
+    private func send(_ encoded: EncodedFrame?, capturedAt captured: UInt64, isChange: Bool, requestedKeyframe: Bool, pointerSequence sequence: UInt32, isProbe: Bool, by frameEncoder: DisplayEncoder) {
         encoding = max(0, encoding - 1)
         guard !isClosed else {
             return
         }
         guard let encoded = encoded, frameEncoder === encoder else {
             // the rate controller may drop a frame; a frame from a replaced encoder is useless
+            if requestedKeyframe && frameEncoder === encoder {
+                isKeyframeRequested = true
+            }
             droppedByEncoder += 1
             return
+        }
+        if requestedKeyframe && !encoded.isKeyframe {
+            isKeyframeRequested = true
         }
         let number = nextFrameNumber
         nextFrameNumber &+= 1
@@ -446,13 +452,24 @@ final class UTMRemoteDisplaySession {
             windowTicks = 0
             windowSkips = 0
         }
-        guard !isBitrateFixed, let encoder = encoder, !recentRoundTrips.isEmpty else {
+        guard !isBitrateFixed, let encoder = encoder else {
             return
         }
         let interval = 1000 / Double(frameRate)
+        let skipRatio = windowTicks > 0 ? Double(windowSkips) / Double(windowTicks) : 0
+        guard !recentRoundTrips.isEmpty else {
+            if skipRatio > 0.2, let oldest = unacknowledged.values.min() {
+                let ageMs = Double(now &- oldest) / 1e6
+                let baseMs = minRoundTrip == .max ? 500 : Double(minRoundTrip) / 1e6
+                if ageMs > baseMs + interval {
+                    bitrate = max(Self.minBitrate, bitrate * 0.8)
+                    encoder.setBitrate(Int(bitrate))
+                }
+            }
+            return
+        }
         let sorted = recentRoundTrips.sorted()
         let queueing = sorted[sorted.count / 2] - (minRoundTrip == .max ? 0 : Double(minRoundTrip) / 1e6)
-        let skipRatio = windowTicks > 0 ? Double(windowSkips) / Double(windowTicks) : 0
         if queueing > interval || skipRatio > 0.2 {
             bitrate = max(Self.minBitrate, bitrate * 0.8)
             encoder.setBitrate(Int(bitrate))
@@ -488,9 +505,11 @@ final class UTMRemoteDisplaySession {
         encoder = try makeEncoder(width: width, height: height)
         isKeyframeRequested = true
         let request = Client.DisplayDidChangeFormat.Request(id: vmID, codec: format.codec, width: width, height: height)
-        let peer = peer
-        Task {
-            _ = try? await Client.DisplayDidChangeFormat.send(request, to: peer)
+        if let encoded = try? request.encode() {
+            let reply = peer.enqueuePreencoded(id: Client.DisplayDidChangeFormat.id.rawValue, data: encoded)
+            Task {
+                _ = try? await reply.wait()
+            }
         }
         logger.debug("remote display of \(vmID) is now \(width)x\(height)")
     }
@@ -812,8 +831,9 @@ final class UTMRemoteDisplaySession {
         if let target = request.bitrate {
             isBitrateFixed = target > 0
             if target > 0 {
-                bitrate = Double(target)
-                encoder?.setBitrate(target)
+                let clamped = min(max(Double(target), Self.minBitrate), Self.maxBitrate)
+                bitrate = clamped
+                encoder?.setBitrate(Int(clamped))
             }
         }
         return diagnostics()

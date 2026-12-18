@@ -646,9 +646,14 @@ extension UTMRemoteClient {
         /// cancelled: SwiftConnect waits for as long as the connection reports no error, which one whose other end went
         /// away without a word, as when this Mac slept, may never do.
         private func send<Kind: Message>(_ kind: Kind.Type, _ parameters: Kind.Request) async throws -> Kind.Reply {
-            let peer = peer
+            let encoded = try await parameters.encode()
+            guard !requests.isClosed else {
+                throw ClientError.connectionClosed
+            }
+            let reply = peer.enqueuePreencoded(id: Kind.id.rawValue, data: encoded)
             return try await requests.wait {
-                try await kind.send(parameters, to: peer)
+                let response = try await reply.wait()
+                return try await .decode(response)
             }
         }
 
@@ -768,7 +773,22 @@ extension UTMRemoteClient {
         }
 
         func openDisplay(id: UUID, codecs: [String], maxWidth: Int, maxHeight: Int, frameRate: Int, bitrate: Int? = nil) async throws -> M.OpenDisplay.Reply {
-            try await send(M.OpenDisplay.self, .init(id: id, codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, frameRate: frameRate, bitrate: bitrate))
+            let waitOpen = try enqueueOpenDisplay(id: id, codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, frameRate: frameRate, bitrate: bitrate)
+            return try await waitOpen()
+        }
+
+        func enqueueOpenDisplay(id: UUID, codecs: [String], maxWidth: Int, maxHeight: Int, frameRate: Int, bitrate: Int? = nil) throws -> @Sendable () async throws -> M.OpenDisplay.Reply {
+            guard !requests.isClosed else {
+                throw ClientError.connectionClosed
+            }
+            let encoded = try M.OpenDisplay.Request(id: id, codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, frameRate: frameRate, bitrate: bitrate).encode()
+            let reply = peer.enqueuePreencoded(id: M.OpenDisplay.id.rawValue, data: encoded)
+            let requests = requests
+            return {
+                try await requests.wait {
+                    try .decode(try await reply.wait())
+                }
+            }
         }
 
         func closeDisplay(id: UUID) async throws {

@@ -15,6 +15,7 @@
 //
 
 #if WITH_SERVER
+import Network
 import XCTest
 import SwiftConnect
 @testable import UTM
@@ -523,6 +524,77 @@ final class UTMRemoteMessageTests: XCTestCase {
         }
         XCTAssertFalse(UTMRemoteMessageServer.flClashControl.isOrderedStreamMessage)
         XCTAssertFalse(UTMRemoteMessageServer.listVirtualMachines.isOrderedStreamMessage)
+    }
+
+    @MainActor
+    func testRemoteSendEnqueuesSynchronouslyBeforeEnqueueCloseDisplay() async throws {
+        final class RecordingServer: LocalInterface, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var received: [UTMRemoteMessageServer] = []
+            var onClose: (() -> Void)?
+
+            func handle(message: UTMRemoteMessageServer, data: Data) async throws -> Data {
+                lock.lock()
+                received.append(message)
+                let closeCallback = message == .closeDisplay ? onClose : nil
+                lock.unlock()
+                closeCallback?()
+                switch message {
+                case .openDisplay:
+                    return try UTMRemoteMessageServer.OpenDisplay.Reply(
+                        codec: "avc1",
+                        width: 1280,
+                        height: 720,
+                        canShareClipboard: true
+                    ).encode()
+                case .closeDisplay:
+                    return try UTMRemoteMessageServer.CloseDisplay.Reply().encode()
+                default:
+                    throw PeerError.unsupportedMessage(message.rawValue)
+                }
+            }
+
+            func handle(error: Error) {}
+        }
+
+        final class StubClientLocal: LocalInterface, @unchecked Sendable {
+            func handle(message: UTMRemoteMessageClient, data: Data) async throws -> Data { Data() }
+            func handle(error: Error) {}
+        }
+
+        let pipe = InMemoryDuplexPipe()
+        defer { pipe.close() }
+        let server = RecordingServer()
+        let closed = expectation(description: "closeDisplay arrived after openDisplay")
+        server.onClose = { closed.fulfill() }
+
+        let serverPeer = UTMRemotePeer(
+            incoming: pipe.serverIncoming,
+            send: pipe.serverSend,
+            close: pipe.close,
+            localInterface: server
+        )
+        let clientPeer = UTMRemotePeer(
+            incoming: pipe.clientIncoming,
+            send: pipe.clientSend,
+            close: pipe.close,
+            localInterface: StubClientLocal()
+        )
+        _ = serverPeer
+
+        let dummyConnection = NWConnection(host: "127.0.0.1", port: 1, using: .tcp)
+        let remote = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConnection, host: "127.0.0.1")
+        let vmID = UUID()
+
+        let openTask = Task { @MainActor in
+            _ = try? await remote.openDisplay(id: vmID, codecs: ["avc1"], maxWidth: 1280, maxHeight: 720, frameRate: 60)
+        }
+        await Task.yield()
+        let waitClose = try remote.enqueueCloseDisplay(id: vmID)
+        try await waitClose()
+        await openTask.value
+        await fulfillment(of: [closed], timeout: 2.0)
+        XCTAssertEqual(server.received, [.openDisplay, .closeDisplay])
     }
 }
 

@@ -210,25 +210,19 @@ actor UTMRemoteServer {
     /// Completes the TLS handshake of an accepted local connection off the listener loop, cancelling it if it
     /// stalls so one half-open socket cannot block other clients from connecting.
     private func acceptLocalConnection(_ rawConnection: NWConnection) async {
-        let deadline = Task {
-            try await Task.sleep(nanoseconds: 15 * NSEC_PER_SEC)
-            if rawConnection.state != .ready {
-                rawConnection.cancel()
-            }
-        }
-        defer {
-            deadline.cancel()
-        }
-        let connection = try? await Connection(connection: rawConnection, connectionQueue: connectionQueue) { connection, error in
-            Task {
-                guard let fingerprint = connection.fingerprint else {
-                    return
+        let connectionQueue = connectionQueue
+        let connection = try? await UTMRemoteClient.withDeadline(15) {
+            try await Connection(connection: rawConnection, connectionQueue: connectionQueue) { connection, error in
+                Task {
+                    guard let fingerprint = connection.fingerprint else {
+                        return
+                    }
+                    if !(error is NWError) {
+                        // connection errors are too noisy
+                        await self.notifyError(error)
+                    }
+                    await self.disconnect(fingerprint, ifEstablishedWith: connection.connection)
                 }
-                if !(error is NWError) {
-                    // connection errors are too noisy
-                    await self.notifyError(error)
-                }
-                await self.disconnect(fingerprint, ifEstablishedWith: connection.connection)
             }
         }
         if let connection = connection {
@@ -344,25 +338,20 @@ actor UTMRemoteServer {
     /// blocked like a client on the local network.
     private func newRelayedConnection(_ connection: NWConnection) async {
         // the session handshake times out on its own, but only once TCP is up; don't wait forever for that
-        let deadline = Task {
-            try await Task.sleep(nanoseconds: UInt64(UTMRemoteRelay.handshakeTimeout * 2) * NSEC_PER_SEC)
-            if connection.state != .ready {
-                connection.cancel()
-            }
-        }
-        defer {
-            deadline.cancel()
-        }
+        let connectionQueue = connectionQueue
+        let timeout = Double(UTMRemoteRelay.handshakeTimeout * 2)
         do {
-            let relayed = try await Connection(connection: connection, connectionQueue: connectionQueue) { connection, error in
-                Task {
-                    guard let fingerprint = connection.fingerprint else {
-                        return
+            let relayed = try await UTMRemoteClient.withDeadline(timeout) {
+                try await Connection(connection: connection, connectionQueue: connectionQueue) { connection, error in
+                    Task {
+                        guard let fingerprint = connection.fingerprint else {
+                            return
+                        }
+                        if !(error is NWError) {
+                            await self.notifyError(error)
+                        }
+                        await self.disconnect(fingerprint, ifEstablishedWith: connection.connection)
                     }
-                    if !(error is NWError) {
-                        await self.notifyError(error)
-                    }
-                    await self.disconnect(fingerprint, ifEstablishedWith: connection.connection)
                 }
             }
             await newRemoteConnection(relayed)
@@ -385,13 +374,21 @@ actor UTMRemoteServer {
             if let connection = pendingConnections.removeValue(forKey: blockedClient.fingerprint) {
                 connection.close()
             }
+            if let remote = establishedConnections.removeValue(forKey: blockedClient.fingerprint) {
+                remote.close()
+                Task { @MainActor in
+                    await suspendSessions(for: remote)
+                }
+            }
         }
     }
 
     private func connectedClientsHasChanged() async {
-        let connectedClients = await state.connectedClients
-        for client in establishedConnections.keys {
-            if !connectedClients.contains(client) {
+        let (connectedClients, snapshotGeneration) = await MainActor.run {
+            (state.connectedClients, state.connectionGeneration)
+        }
+        for (client, candidate) in establishedConnections {
+            if !connectedClients.contains(client), candidate.establishedGeneration <= snapshotGeneration {
                 if let remote = establishedConnections.removeValue(forKey: client) {
                     remote.close()
                     Task { @MainActor in
@@ -448,7 +445,8 @@ actor UTMRemoteServer {
                     try await remote.handshake()
                 }
             } catch {
-                peer.close()
+                local.rejectActivation()
+                await remote.closeAndWait()
                 if let error = error as? NWError, case .posix(let code) = error, code == .ECONNRESET {
                     // if the user canceled the connection, we don't do anything
                     throw ServerError.silentError(error)
@@ -456,16 +454,27 @@ actor UTMRemoteServer {
                 throw error
             }
             guard await state.isServerActive, await !state.isBlocked(fingerprint) else {
-                peer.close()
+                local.rejectActivation()
+                await remote.closeAndWait()
                 return
             }
-            // a client that reconnects replaces its previous connection, which may not be noticed as closed yet
-            let previous = establishedConnections.updateValue(remote, forKey: fingerprint)
+            let previous = establishedConnections[fingerprint]
             if let previous = previous {
                 await migrateSessions(from: previous, to: remote)
-                previous.close()
+                await previous.closeAndWait()
             }
-            await state.connect(fingerprint)
+            guard let generation = await state.connectIfPermitted(fingerprint) else {
+                local.rejectActivation()
+                await remote.closeAndWait()
+                return
+            }
+            remote.establishedGeneration = generation
+            let displaced = establishedConnections.updateValue(remote, forKey: fingerprint)
+            if let displaced = displaced, displaced !== previous {
+                await migrateSessions(from: displaced, to: remote)
+                await displaced.closeAndWait()
+            }
+            local.activate()
         }
     }
 
@@ -798,15 +807,29 @@ extension UTMRemoteServer {
             }
         }
 
+        fileprivate private(set) var connectionGeneration: UInt64 = 0
+
         fileprivate func connect(_ fingerprint: ClientFingerprint, name: String? = nil) {
+            connectionGeneration &+= 1
             connectedClients.insert(fingerprint)
         }
 
+        fileprivate func connectIfPermitted(_ fingerprint: ClientFingerprint) -> UInt64? {
+            guard isServerActive && !isBlocked(fingerprint) else {
+                return nil
+            }
+            connectionGeneration &+= 1
+            connectedClients.insert(fingerprint)
+            return connectionGeneration
+        }
+
         func disconnect(_ fingerprint: ClientFingerprint) {
+            connectionGeneration &+= 1
             connectedClients.remove(fingerprint)
         }
 
         func disconnectAll() {
+            connectionGeneration &+= 1
             connectedClients.removeAll()
         }
 
@@ -818,7 +841,9 @@ extension UTMRemoteServer {
 
         func block(_ fingerprint: ClientFingerprint) {
             let (_, client) = client(forFingerprint: fingerprint)
+            connectionGeneration &+= 1
             approvedClients.remove(client)
+            connectedClients.remove(fingerprint)
             blockedClients.insert(client)
         }
 
@@ -914,12 +939,66 @@ extension UTMRemoteServer {
     class Local: LocalInterface {
         typealias M = UTMRemoteMessageServer
 
+        private enum Activation {
+            case pending([CheckedContinuation<Bool, Never>])
+            case active
+            case rejected
+        }
+
         private let server: UTMRemoteServer
         private weak var client: UTMRemoteServer.Remote?
         private var isAuthenticated: Bool = false
+        private let activationLock = NSLock()
+        private var activation: Activation = .pending([])
 
         private var data: UTMData {
             server.data
+        }
+
+        fileprivate func activate() {
+            activationLock.lock()
+            guard case .pending(let waiters) = activation else {
+                activationLock.unlock()
+                return
+            }
+            activation = .active
+            activationLock.unlock()
+            for waiter in waiters {
+                waiter.resume(returning: true)
+            }
+        }
+
+        fileprivate func rejectActivation() {
+            activationLock.lock()
+            let waiters: [CheckedContinuation<Bool, Never>]
+            if case .pending(let pending) = activation {
+                waiters = pending
+            } else {
+                waiters = []
+            }
+            activation = .rejected
+            activationLock.unlock()
+            for waiter in waiters {
+                waiter.resume(returning: false)
+            }
+        }
+
+        private func waitForActivation() async -> Bool {
+            await withCheckedContinuation { continuation in
+                activationLock.lock()
+                switch activation {
+                case .active:
+                    activationLock.unlock()
+                    continuation.resume(returning: true)
+                case .rejected:
+                    activationLock.unlock()
+                    continuation.resume(returning: false)
+                case .pending(var waiters):
+                    waiters.append(continuation)
+                    activation = .pending(waiters)
+                    activationLock.unlock()
+                }
+            }
         }
 
         private func requireClient() throws -> UTMRemoteServer.Remote {
@@ -935,7 +1014,10 @@ extension UTMRemoteServer {
         }
 
         func handle(message: M, data: Data) async throws -> Data {
-            guard isAuthenticated || message == .serverHandshake else {
+            if message == .serverHandshake {
+                return try await _handshake(parameters: .decode(data)).encode()
+            }
+            guard isAuthenticated, await waitForActivation() else {
                 throw ServerError.notAuthenticated
             }
             switch message {
@@ -1269,6 +1351,7 @@ extension UTMRemoteServer {
         typealias M = UTMRemoteMessageClient
         fileprivate(set) var peer: UTMRemotePeer<UTMRemoteMessageServer>!
         fileprivate let connection: NWConnection
+        fileprivate var establishedGeneration: UInt64 = 0
         let id = UUID()
         /// Displays of Apple virtual machines this client has open, by virtual machine
         @MainActor private var displaySessions: [UUID: UTMRemoteDisplaySession] = [:]
@@ -1277,14 +1360,24 @@ extension UTMRemoteServer {
             self.connection = connection
         }
 
+        @MainActor
+        private func closeDisplaySessions() {
+            for session in displaySessions.values {
+                session.close(reason: NSLocalizedString("The client disconnected.", comment: "UTMRemoteServer"), notifyClient: false)
+            }
+            displaySessions.removeAll()
+        }
+
         func close() {
             peer.close()
             Task { @MainActor in
-                for session in displaySessions.values {
-                    session.close(reason: NSLocalizedString("The client disconnected.", comment: "UTMRemoteServer"), notifyClient: false)
-                }
-                displaySessions.removeAll()
+                closeDisplaySessions()
             }
+        }
+
+        func closeAndWait() async {
+            peer.close()
+            await closeDisplaySessions()
         }
 
         @MainActor

@@ -159,7 +159,9 @@ final class UTMRemoteMacKeyboardModel: ObservableObject {
     @Published fileprivate private(set) var resetCount = 0
     private var held: Set<Int> = []
     private var chorded: Set<Int> = []
+    #if os(iOS)
     private let feedback = UIImpactFeedbackGenerator(style: .light)
+    #endif
     private let send: (Int, Bool) -> Void
 
     /// `send` gets a scan code and whether the key went down.
@@ -168,7 +170,9 @@ final class UTMRemoteMacKeyboardModel: ObservableObject {
     }
 
     fileprivate func press(_ key: UTMRemoteMacKey) {
+        #if os(iOS)
         feedback.impactOccurred()
+        #endif
         switch key.role {
         case .modifier:
             if latched.remove(key.scanCode) != nil {
@@ -468,7 +472,9 @@ final class RemoteTrackpadView: UIView {
     private var dragLocation: CGPoint?
     /// A gesture of three fingers or more: how many, and how far apart at its start and now.
     private var multiFinger: (fingers: Int, startSpread: CGFloat, spread: CGFloat)?
+    #if os(iOS)
     private let feedback = UIImpactFeedbackGenerator(style: .medium)
+    #endif
 
     private static let control = 0x1D
     private static let upArrow = 0xE048
@@ -583,7 +589,9 @@ final class RemoteTrackpadView: UIView {
     }
 
     private func pressShortcut(_ scanCodes: [Int]) {
+        #if os(iOS)
         feedback.impactOccurred()
+        #endif
         for scanCode in scanCodes {
             display.key(scanCode, isDown: true)
         }
@@ -604,7 +612,9 @@ final class RemoteTrackpadView: UIView {
         let location = recognizer.location(in: self)
         switch recognizer.state {
         case .began:
+            #if os(iOS)
             feedback.impactOccurred()
+            #endif
             dragLocation = location
             display.movePointer(by: .zero, buttons: 1)
         case .changed:

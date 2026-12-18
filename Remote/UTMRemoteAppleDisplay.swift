@@ -142,6 +142,8 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// Counts recoveries, so that a timer of an earlier one does not end a later one.
     @MainActor private var recoveryCount = 0
     @MainActor private var recoveryTimeoutTask: Task<Void, Never>?
+    @MainActor private var isPausedForBackground = false
+    @MainActor private var streamGeneration: UInt64 = 0
 
     // decoding, on `queue`
     private let queue = DispatchQueue(label: "UTM Remote Apple Display")
@@ -153,6 +155,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// A stream opened again numbers its frames from 0: pictures carry on from its first keyframe.
     private var isStartingOver = false
     private var lateFrames = 0
+    private var lastKeyframeRetryTime: UInt64 = 0
     /// Set while the picture comes back, until a frame is shown again.
     private var isAwaitingPicture = false
 
@@ -215,11 +218,25 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             replaceConnection(with: server)
             isRelayed = server.isRelayed
         }
+        isPausedForBackground = false
+        streamGeneration &+= 1
+        let generation = streamGeneration
+        let targetServer = self.server
         register()
         resetFrameTimer()
         let maxSize = Self.preferredMaxDisplaySize
         do {
-            let reply = try await self.server.openDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
+            let reply = try await targetServer.openDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
+            guard !isPausedForBackground, generation == streamGeneration, targetServer === self.server else {
+                if (isPausedForBackground || !isOpen), targetServer === self.server, let waitClose = try? targetServer.enqueueCloseDisplay(id: id) {
+                    Task {
+                        try? await UTMRemoteClient.withDeadline(2) {
+                            try await waitClose()
+                        }
+                    }
+                }
+                return
+            }
             self.frameRate = frameRate
             self.bitrate = bitrate
             let needsFallbackKeyframe = queue.sync { () -> Bool in
@@ -239,7 +256,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 syncStreamConfiguration(isKeyframeRequested: needsFallbackKeyframe, bitrate: bitrate > 0 ? bitrate : nil)
             }
         } catch {
-            unregister()
+            if generation == streamGeneration {
+                unregister()
+            }
             throw error
         }
     }
@@ -247,14 +266,27 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     /// Asks for another frame rate. The Mac takes one only when a display opens, so the stream opens again.
     @MainActor
     func setFrameRate(_ frameRate: Int) async {
-        guard isOpen, frameRate != self.frameRate else {
+        guard isOpen, !isPausedForBackground, frameRate != self.frameRate else {
             return
         }
+        streamGeneration &+= 1
+        let generation = streamGeneration
+        let targetServer = server
         resetFrameTimer()
         expectNewStream()
         let maxSize = Self.preferredMaxDisplaySize
         do {
-            let reply = try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
+            let reply = try await targetServer.openDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
+            guard isOpen, !isPausedForBackground, generation == streamGeneration, targetServer === self.server else {
+                if (!isOpen || isPausedForBackground), targetServer === self.server, let waitClose = try? targetServer.enqueueCloseDisplay(id: id) {
+                    Task {
+                        try? await UTMRemoteClient.withDeadline(2) {
+                            try await waitClose()
+                        }
+                    }
+                }
+                return
+            }
             self.frameRate = frameRate
             let needsFallbackKeyframe = queue.sync { () -> Bool in
                 codec = reply.codec
@@ -272,6 +304,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
                 setAudioEnabled(true)
             }
         } catch {
+            guard generation == streamGeneration else {
+                return
+            }
             // the Mac closed the old stream before it tried to open this one
             unregister()
             isOpen = false
@@ -516,6 +551,8 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
             return
         }
         isOpen = false
+        isPausedForBackground = false
+        streamGeneration &+= 1
         stopKeyRepeat()
         endRecovery()
         traffic.stop()
@@ -538,6 +575,8 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         guard isOpen else {
             return
         }
+        isPausedForBackground = true
+        streamGeneration &+= 1
         stopKeyRepeat()
         roundTripTask?.cancel()
         roundTripTask = nil
@@ -569,6 +608,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         guard isOpen else {
             return
         }
+        isPausedForBackground = false
+        streamGeneration &+= 1
+        let generation = streamGeneration
         stopKeyRepeat()
         if server !== self.server {
             replaceConnection(with: server)
@@ -583,15 +625,25 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         let maxSize = Self.preferredMaxDisplaySize
         let reply: UTMRemoteMessageServer.OpenDisplay.Reply
         do {
+            let waitOpen = try server.enqueueOpenDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
             reply = try await UTMRemoteClient.withDeadline(seconds) {
-                try await server.openDisplay(id: id, codecs: Self.codecs, maxWidth: maxSize.width, maxHeight: maxSize.height, frameRate: frameRate, bitrate: bitrate > 0 ? bitrate : nil)
+                try await waitOpen()
             }
         } catch PeerError.errorMessage(let message) {
-            didClose(reason: message)
+            if generation == streamGeneration {
+                didClose(reason: message)
+            }
             return
         }
-        guard isOpen, server === self.server else {
-            // closed, or opened again on another connection, meanwhile
+        guard isOpen, !isPausedForBackground, generation == streamGeneration, server === self.server else {
+            // closed, paused for background, or opened again meanwhile
+            if (!isOpen || isPausedForBackground), server === self.server, let waitClose = try? server.enqueueCloseDisplay(id: id) {
+                Task {
+                    try? await UTMRemoteClient.withDeadline(2) {
+                        try await waitClose()
+                    }
+                }
+            }
             return
         }
         let needsFallbackKeyframe = queue.sync { () -> Bool in
@@ -621,7 +673,7 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         guard isOpen, recovery == nil else {
             return
         }
-        if #available(iOS 17.4, macOS 14.4, *) {
+        if #available(iOS 17.4, macOS 14.4, visionOS 1.1, *) {
             keptPixelBuffer = layer.sampleBufferRenderer.displayedPixelBuffer()
         }
     }
@@ -785,7 +837,9 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
     }
 
     func receive(_ frame: Frame) {
-        resetFrameTimer()
+        if frame.isKeyframe {
+            resetFrameTimer()
+        }
         // the frame's fixed layout and its framing in; the empty reply that acknowledges it out
         traffic.didReceive(frame.data.count + frame.parameterSets.reduce(0) { $0 + $1.count + 2 } + 35 + UTMRemoteTrafficMeter.framing)
         traffic.didSend(UTMRemoteTrafficMeter.framing)
@@ -796,12 +850,17 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     func formatDidChange(codec: String, width: Int, height: Int) {
         queue.async {
+            if self.codec == codec, let format = self.formatDescription {
+                let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+                if Int(dimensions.width) == width && Int(dimensions.height) == height {
+                    return
+                }
+            }
             self.codec = codec
             self.formatDescription = nil
             self.needsKeyframe = true
+            self.lastKeyframeRetryTime = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
         }
-        // the keyframe of the new format may have arrived before this notice
-        requestKeyframe()
         Task { @MainActor in
             size = CGSize(width: width, height: height)
         }
@@ -865,18 +924,25 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         }
         // nothing decodes before a keyframe whose format could be read
         guard let format = formatDescription, !needsKeyframe || frame.isKeyframe else {
+            let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+            if now &- lastKeyframeRetryTime >= 1_000_000_000 {
+                lastKeyframeRetryTime = now
+                requestKeyframe()
+            }
             return
         }
         needsKeyframe = false
         if layer.status == .failed {
             layer.flush()
             needsKeyframe = true
+            lastKeyframeRetryTime = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
             requestKeyframe()
             return
         }
         guard let sample = Self.sampleBuffer(data: frame.data, format: format) else {
             return
         }
+        resetFrameTimer()
         layer.enqueue(sample)
         if isAwaitingPicture {
             isAwaitingPicture = false
@@ -991,12 +1057,24 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
         case .none:
             keyTapper.key(scanCode, isDown: isDown)
         case .copy:
-            Task { @MainActor in
-                copyToDevice()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    copyToDevice()
+                }
+            } else {
+                Task { @MainActor in
+                    copyToDevice()
+                }
             }
         case .paste:
-            Task { @MainActor in
-                pasteFromDevice()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    pasteFromDevice()
+                }
+            } else {
+                Task { @MainActor in
+                    pasteFromDevice()
+                }
             }
         case .done:
             break
@@ -1067,6 +1145,7 @@ final class UTMRemoteInputSender: @unchecked Sendable {
     private var isClosed = false
     private var inFlightContinuous = 0
     private var drainWakeup: CheckedContinuation<Void, Never>?
+    private var drainTask: Task<Void, Never>?
     private var sequence: UInt32 = 0
     private var isKeyPathLogged = false
 
@@ -1115,13 +1194,13 @@ final class UTMRemoteInputSender: @unchecked Sendable {
         if wakeup != nil {
             drainWakeup = nil
         }
-        lock.unlock()
-        wakeup?.resume()
         if isStarting {
-            Task {
+            drainTask = Task {
                 await drain()
             }
         }
+        lock.unlock()
+        wakeup?.resume()
     }
 
     func close() {
@@ -1132,7 +1211,10 @@ final class UTMRemoteInputSender: @unchecked Sendable {
         isSendingKeys = false
         let wakeup = drainWakeup
         drainWakeup = nil
+        let task = drainTask
+        drainTask = nil
         lock.unlock()
+        task?.cancel()
         wakeup?.resume()
         let reason = UTMRemoteClient.ClientError.connectionClosed.localizedDescription
         for event in dropped {
@@ -1287,6 +1369,9 @@ final class UTMRemoteInputSender: @unchecked Sendable {
                         } else {
                             // a Mac without it would never answer, and the input after would wait for good
                             for key in keys {
+                                guard !Task.isCancelled else {
+                                    break
+                                }
                                 try await server.sendDisplayKey(id: id, scanCode: key.scanCode, isDown: key.isDown)
                             }
                         }

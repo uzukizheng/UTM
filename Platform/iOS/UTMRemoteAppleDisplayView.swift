@@ -80,7 +80,9 @@ struct UTMRemoteAppleDisplayView: View {
             }
         }
         .background(Color.black.ignoresSafeArea())
+        #if os(iOS)
         .background(LandscapeWhenClosed())
+        #endif
         .statusBarHidden()
         .sheet(isPresented: $showingFlClash) {
             UTMRemoteFlClash(server: { [weak display] in display?.server }, id: display.id, name: display.name) { showingFlClash = false }
@@ -396,9 +398,11 @@ private struct UTMRemoteMacBookLayout {
 
     /// The radius of the top corners of a screen that `screen` covers from its top edge.
     static func cornerRadius(of screen: GeometryProxy) -> CGFloat {
+        #if os(iOS)
         if #available(iOS 27.0, *), let radii = screen.concentricCornerRadii {
             return max(radii.topLeading, radii.topTrailing)
         }
+        #endif
         return 0
     }
 
@@ -414,6 +418,7 @@ private struct UTMRemoteMacBookLayout {
         let cornerRadius = Self.cornerRadius(of: screen)
         var occlusions: [CGRect]?
         var fold: CGRect?
+        #if os(iOS)
         if #available(iOS 27.1, *) {
             occlusions = screen.reservedRegions(kind: .occlusion).map(\.frame)
             fold = screen.reservedRegions(kind: .division, options: .includeInactive)
@@ -426,6 +431,7 @@ private struct UTMRemoteMacBookLayout {
                 }
                 .first { $0.width > $0.height }
         }
+        #endif
         self.init(size: screen.size, safeTop: screen.safeAreaInsets.top, video: video, cornerRadius: cornerRadius, occlusions: occlusions, fold: fold)
     }
 
@@ -665,6 +671,7 @@ private struct UTMRemoteStatusBar: View {
     }
 }
 
+#if os(iOS)
 /// Keeps the window in landscape while a foldable phone is closed: in portrait on the outer screen of
 /// iPhone Duo, the keyboard deck takes most of the screen and leaves the picture small. Open, the inner
 /// screen turns as before, and phones without a hinge are not affected.
@@ -726,6 +733,7 @@ private struct LandscapeWhenClosed: UIViewRepresentable {
         }
     }
 }
+#endif
 
 private struct DisplayRepresentable: UIViewRepresentable {
     let display: UTMRemoteAppleDisplay
@@ -819,9 +827,11 @@ private final class RemoteAppleDisplayUIView: UIView, UIKeyInput {
             addGestureRecognizer(recognizer)
         }
         pan.require(toFail: press)
+        #if os(iOS)
         // no undo, redo or paste bar above the keyboard: keys go to the virtual machine
         inputAssistantItem.leadingBarButtonGroups = []
         inputAssistantItem.trailingBarButtonGroups = []
+        #endif
     }
 
     required init?(coder: NSCoder) {
@@ -1114,6 +1124,9 @@ struct UTMRemoteAppleVMControlsView: View {
                                 return
                             }
                             (data as? UTMRemoteData)?.appleDisplay = display
+                            if UIApplication.shared.applicationState == .background {
+                                display.pauseForBackground()
+                            }
                         }
                     } label: {
                         Label("Open Display", systemImage: "display")

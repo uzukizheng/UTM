@@ -64,6 +64,10 @@ final class UTMKVMRemoteAudio: UTMRemoteAudioSource {
         self.setSoundHandler = setSoundHandler
     }
 
+    deinit {
+        stop()
+    }
+
     func start() throws {
         setSoundHandler { [weak self] sampleBuffer in
             self?.record(sampleBuffer)

@@ -3335,8 +3335,8 @@ VMWizardOSMacView */
 "Nodes" = "节点";
 "Profiles" = "配置";
 "Connections" = "连接";
-"Subscriptions…" = "订阅管理…";
-"Subscriptions" = "订阅管理";
+"Type" = "类型";
+"Open" = "打开";
 "Subscription" = "订阅";
 "Active Profile" = "当前配置";
 "Reload" = "重新加载";
@@ -3345,11 +3345,9 @@ VMWizardOSMacView */
 "This VM will use the default nodes in the active profile." = "此虚拟机将使用当前配置中的默认节点。";
 "Local YAML changes apply automatically. Rule changes disconnect only connections whose route changes." = "本地 YAML 修改后自动生效。规则更新只断开实际出口发生变化的连接。";
 "Add Subscription…" = "添加订阅…";
-"No subscriptions for this VM" = "这台虚拟机还没有订阅";
 "Import a Clash YAML or node subscription URL." = "可以导入 Clash YAML 或节点订阅链接。";
 "Applied" = "已应用";
 "Only the active subscription updates automatically while the VM runs." = "虚拟机运行时，仅自动更新当前使用的订阅。";
-"Delete this subscription?" = "删除此订阅？";
 "Manual" = "手动更新";
 "Every %lld hours" = "每 %lld 小时";
 "Use" = "使用";
