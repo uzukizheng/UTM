@@ -292,7 +292,10 @@ extension UTMFlClashTests {
             requests += 1
             return Data(self.subscriptionProfile.utf8)
         }
-        defer { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
+        defer {
+            UTMFlClashProfiles.resetLocalOnly(for: id)
+            try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id))
+        }
         XCTAssertTrue(manager.localOnly)
         XCTAssertTrue(UTMFlClashProfiles.localOnly(for: nil))
         let blocked = await manager.perform { try await manager.update(subscription) }
@@ -358,7 +361,10 @@ extension UTMFlClashTests {
         let url = try XCTUnwrap(URL(string: "https://example.invalid/subscription?token=fixture"))
         let sub = UTMFlClashSubscription(name: "Test", address: url, intervalHours: 6, updated: .distantPast)
         let manager = UTMFlClashProfiles(vmID: id) { _ in Data(self.subscriptionProfile.utf8) }
-        defer { try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id)) }
+        defer {
+            UTMFlClashProfiles.resetLocalOnly(for: id)
+            try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id))
+        }
         try await manager.setLocalOnly(false)
         try await manager.update(sub)
         let file = manager.file(sub)
@@ -399,6 +405,7 @@ extension UTMFlClashTests {
         let package = root.appendingPathComponent("test.utm")
         try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
         defer {
+            UTMFlClashProfiles.resetLocalOnly(for: id)
             try? FileManager.default.removeItem(at: root)
             try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id))
         }
@@ -548,7 +555,10 @@ extension UTMFlClashTests {
         let id = UUID()
         let other = UUID()
         defer {
-            for vm in [id, other] { try? FileManager.default.removeItem(at: Profile.directory(vm)) }
+            for vm in [id, other] {
+                UTMFlClashProfiles.resetLocalOnly(for: vm)
+                try? FileManager.default.removeItem(at: Profile.directory(vm))
+            }
         }
         let manager = UTMFlClashProfiles(vmID: id)
         let address = try XCTUnwrap(URL(string: "https://example.invalid/private-subscription"))
@@ -598,7 +608,10 @@ extension UTMFlClashTests {
         XCTAssertNil(Profile.Usage("not-a-quota"))
         XCTAssertNil(Profile.Usage("upload=9223372036854775807; download=1"))
         let id = UUID()
-        defer { try? FileManager.default.removeItem(at: Profile.directory(id)) }
+        defer {
+            UTMFlClashProfiles.resetLocalOnly(for: id)
+            try? FileManager.default.removeItem(at: Profile.directory(id))
+        }
         let manager = UTMFlClashProfiles(vmID: id) { url in
             if url.lastPathComponent == "broken" { throw UTMFlClashError.download }
             return Data("rules:\n  - MATCH,REJECT".utf8)
@@ -858,6 +871,7 @@ extension UTMFlClashTests {
         let manager = UTMFlClashProfiles(vmID: id)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".yaml")
         defer {
+            UTMFlClashProfiles.resetLocalOnly(for: id)
             try? FileManager.default.removeItem(at: url)
             try? FileManager.default.removeItem(at: UTMFlClashSubscription.directory(id))
         }

@@ -41,6 +41,8 @@ actor UTMRemoteServer {
     private var natPort: SwiftPortmap.Port?
     /// The `UTMRemoteRelayHost` while relay mode is on; untyped because it needs macOS 12.3.
     private var relayHost: AnyObject?
+    private var serverGeneration: UInt64 = 0
+    private var isStartingServer = false
 
     private func _replaceCancellables(with set: Set<AnyCancellable>) {
         cancellables = set
@@ -126,6 +128,13 @@ actor UTMRemoteServer {
     }
 
     func start() async {
+        guard !isStartingServer else {
+            return
+        }
+        isStartingServer = true
+        defer {
+            isStartingServer = false
+        }
         do {
             try await center.requestAuthorization(options: .alert)
         } catch {
@@ -135,10 +144,20 @@ actor UTMRemoteServer {
             guard await !state.isServerActive else {
                 return
             }
+            serverGeneration &+= 1
+            let generation = serverGeneration
             try await keyManager.load()
+            guard generation == serverGeneration else {
+                return
+            }
             await state.setServerFingerprint(keyManager.fingerprint!)
             registerNotifications()
-            await startRelay()
+            await startRelay(generation: generation)
+            guard generation == serverGeneration else {
+                stopRelay()
+                unregisterNotifications()
+                return
+            }
             guard isServerLocalNetworkEnabled || !isServerRelayEnabled else {
                 // only through the relay: nothing listens on the local network, nor is announced there
                 await state.setServerActive(true)
@@ -161,12 +180,12 @@ actor UTMRemoteServer {
                             }
                         }
                     }
-                    try await listen()
+                    try await listen(generation: generation)
                 }
                 natPort = nil
                 // stop() cancels this task and waits for it, which this task cannot do for itself:
                 // when the listener ended on its own, let go of it first
-                if !Task.isCancelled {
+                if !Task.isCancelled, generation == serverGeneration {
                     listener = nil
                     await stop()
                 }
@@ -178,15 +197,15 @@ actor UTMRemoteServer {
     /// Takes clients on the local network until the server stops. Bonjour can fail the listener, as it
     /// does when the system's mDNSResponder restarts: listen again then, after a pause that grows while
     /// it keeps failing, instead of stopping the server and its relay with it.
-    private func listen() async throws {
+    private func listen(generation: UInt64) async throws {
         let port = serverPort > 0 && serverPort <= UInt16.max ? NWEndpoint.Port(integerLiteral: UInt16(serverPort)) : .any
         var failures = 0
-        while !Task.isCancelled {
+        while !Task.isCancelled && generation == serverGeneration {
             let started = Date()
             do {
                 for try await rawConnection in Connection.advertise(on: port, forServiceType: service, txtRecord: metadata, connectionQueue: connectionQueue, identity: keyManager.identity) {
                     Task {
-                        await self.acceptLocalConnection(rawConnection)
+                        await self.acceptLocalConnection(rawConnection, generation: generation)
                     }
                 }
                 // the listener was cancelled: the server is stopping
@@ -209,7 +228,11 @@ actor UTMRemoteServer {
 
     /// Completes the TLS handshake of an accepted local connection off the listener loop, cancelling it if it
     /// stalls so one half-open socket cannot block other clients from connecting.
-    private func acceptLocalConnection(_ rawConnection: NWConnection) async {
+    private func acceptLocalConnection(_ rawConnection: NWConnection, generation: UInt64) async {
+        guard generation == serverGeneration else {
+            rawConnection.cancel()
+            return
+        }
         let connectionQueue = connectionQueue
         let connection = try? await UTMRemoteClient.withDeadline(15) {
             try await Connection(connection: rawConnection, connectionQueue: connectionQueue) { connection, error in
@@ -226,11 +249,12 @@ actor UTMRemoteServer {
             }
         }
         if let connection = connection {
-            await newRemoteConnection(connection)
+            await newRemoteConnection(connection, generation: generation)
         }
     }
 
     func stop() async {
+        serverGeneration &+= 1
         await MainActor.run {
             state.setServerActive(false)
             state.disconnectAll()
@@ -257,7 +281,11 @@ actor UTMRemoteServer {
         }
     }
 
-    private func newRemoteConnection(_ connection: Connection) async {
+    private func newRemoteConnection(_ connection: Connection, generation: UInt64) async {
+        guard generation == serverGeneration, await state.isServerActive, generation == serverGeneration else {
+            connection.close()
+            return
+        }
         var remoteAddress = connection.connection.endpoint.hostname ?? "\(connection.connection.endpoint)"
         if UTMRemoteRelaySession.session(of: connection.connection) != nil {
             remoteAddress = String.localizedStringWithFormat(NSLocalizedString("%@ (relay)", comment: "UTMRemoteServer"), remoteAddress)
@@ -266,14 +294,19 @@ actor UTMRemoteServer {
             connection.close()
             return
         }
-        guard await !state.isBlocked(fingerprint) else {
+        guard await !state.isBlocked(fingerprint), generation == serverGeneration, await state.isServerActive else {
             connection.close()
             return
         }
         await state.seen(fingerprint, name: remoteAddress)
-        if await state.isApproved(fingerprint) {
+        let isApproved = await state.isApproved(fingerprint)
+        guard generation == serverGeneration, await state.isServerActive else {
+            connection.close()
+            return
+        }
+        if isApproved {
             await notifyNewConnection(remoteAddress: remoteAddress, fingerprint: fingerprint)
-            await establishConnection(connection)
+            await establishConnection(connection, generation: generation)
         } else if isServerAutoblock {
             await state.block(fingerprint)
             connection.close()
@@ -286,7 +319,7 @@ actor UTMRemoteServer {
 
     /// Registers with the relay server when relay mode is on. A relay problem is reported but does
     /// not stop the server, which still serves the local network.
-    private func startRelay() async {
+    private func startRelay(generation: UInt64) async {
         guard isServerRelayEnabled else {
             return
         }
@@ -307,7 +340,7 @@ actor UTMRemoteServer {
             }
             host.sessionHandler = { [weak self] connection, _ in
                 Task {
-                    await self?.newRelayedConnection(connection)
+                    await self?.newRelayedConnection(connection, generation: generation)
                 }
             }
             relayHost = host
@@ -350,7 +383,11 @@ actor UTMRemoteServer {
 
     /// A client the relay paired with us: once its handshake proves who it is, it is approved or
     /// blocked like a client on the local network.
-    private func newRelayedConnection(_ connection: NWConnection) async {
+    private func newRelayedConnection(_ connection: NWConnection, generation: UInt64) async {
+        guard generation == serverGeneration else {
+            connection.cancel()
+            return
+        }
         // the session handshake times out on its own, but only once TCP is up; don't wait forever for that
         let connectionQueue = connectionQueue
         let timeout = Double(UTMRemoteRelay.handshakeTimeout * 2)
@@ -368,7 +405,7 @@ actor UTMRemoteServer {
                     }
                 }
             }
-            await newRemoteConnection(relayed)
+            await newRemoteConnection(relayed, generation: generation)
         } catch {
             let failure = UTMRemoteRelaySession.session(of: connection)?.failure
             logger.debug("relayed session failed: \(failure?.localizedDescription ?? error.localizedDescription)")
@@ -376,9 +413,10 @@ actor UTMRemoteServer {
     }
 
     private func approvedClientsHasChanged(_ approvedClients: Set<State.Client>) async {
+        let generation = serverGeneration
         for approvedClient in approvedClients {
             if let connection = pendingConnections.removeValue(forKey: approvedClient.fingerprint) {
-                await establishConnection(connection)
+                await establishConnection(connection, generation: generation)
             }
         }
     }
@@ -444,8 +482,8 @@ actor UTMRemoteServer {
         }
     }
 
-    private func establishConnection(_ connection: Connection) async {
-        guard let fingerprint = connection.fingerprint else {
+    private func establishConnection(_ connection: Connection, generation: UInt64) async {
+        guard generation == serverGeneration, let fingerprint = connection.fingerprint else {
             connection.close()
             return
         }
@@ -467,7 +505,7 @@ actor UTMRemoteServer {
                 }
                 throw error
             }
-            guard await state.isServerActive, await !state.isBlocked(fingerprint) else {
+            guard generation == serverGeneration, await state.isServerActive, await !state.isBlocked(fingerprint) else {
                 local.rejectActivation()
                 await remote.closeAndWait()
                 return
@@ -477,12 +515,12 @@ actor UTMRemoteServer {
                 await migrateSessions(from: previous, to: remote)
                 await previous.closeAndWait()
             }
-            guard let generation = await state.connectIfPermitted(fingerprint) else {
+            guard generation == serverGeneration, let connectionGeneration = await state.connectIfPermitted(fingerprint) else {
                 local.rejectActivation()
                 await remote.closeAndWait()
                 return
             }
-            remote.establishedGeneration = generation
+            remote.establishedGeneration = connectionGeneration
             let displaced = establishedConnections.updateValue(remote, forKey: fingerprint)
             if let displaced = displaced, displaced !== previous {
                 await migrateSessions(from: displaced, to: remote)
@@ -491,7 +529,7 @@ actor UTMRemoteServer {
             let stillPermitted = await MainActor.run {
                 state.isServerActive && !state.isBlocked(fingerprint) && state.isConnected(fingerprint)
             }
-            guard stillPermitted, establishedConnections[fingerprint] === remote else {
+            guard generation == serverGeneration, stillPermitted, establishedConnections[fingerprint] === remote else {
                 if establishedConnections[fingerprint] === remote {
                     establishedConnections.removeValue(forKey: fingerprint)
                 }
@@ -521,7 +559,9 @@ actor UTMRemoteServer {
             // the relay knows this server by its fingerprint, so register again under the new one
             if relayHost != nil {
                 stopRelay()
-                await startRelay()
+                if await state.isServerActive {
+                    await startRelay(generation: serverGeneration)
+                }
             }
         }
     }

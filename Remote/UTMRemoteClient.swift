@@ -534,11 +534,27 @@ extension UTMRemoteClient {
         typealias M = UTMRemoteMessageClient
 
         fileprivate let data: UTMRemoteData
-        fileprivate weak var server: Remote?
+        private let serverLock = NSLock()
+        private weak var _server: Remote?
+
+        fileprivate var server: Remote? {
+            get {
+                serverLock.lock()
+                defer {
+                    serverLock.unlock()
+                }
+                return _server
+            }
+            set {
+                serverLock.lock()
+                _server = newValue
+                serverLock.unlock()
+            }
+        }
 
         init(data: UTMRemoteData, server: Remote? = nil) {
             self.data = data
-            self.server = server
+            self._server = server
         }
 
         private func activeDisplay(for id: UUID) -> UTMRemoteAppleDisplay? {
@@ -580,7 +596,12 @@ extension UTMRemoteClient {
                 return try M.DisplayDidChangeFormat.Reply().encode()
             case .displayDidClose:
                 let request = try M.DisplayDidClose.Request.decode(data)
-                activeDisplay(for: request.id)?.didClose(reason: request.reason, orderedSequence: server?.currentOrderedSequence ?? 0)
+                let currentServer = server
+                activeDisplay(for: request.id)?.didClose(
+                    reason: request.reason,
+                    from: currentServer,
+                    orderedSequence: currentServer?.currentOrderedSequence ?? 0
+                )
                 return try M.DisplayDidClose.Reply().encode()
             case .displayAudio:
                 let request = try M.DisplayAudio.Request.decode(data)
@@ -814,12 +835,15 @@ extension UTMRemoteClient {
                 throw ClientError.connectionClosed
             }
             let encoded = try M.OpenDisplay.Request(id: id, codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, frameRate: frameRate, bitrate: bitrate).encode()
-            let reply = peer.enqueuePreencoded(id: M.OpenDisplay.id.rawValue, data: encoded)
+            let reply = peer.enqueuePreencoded(
+                id: M.OpenDisplay.id.rawValue,
+                data: encoded,
+                onSuccessSequence: onReplySequence
+            )
             let requests = requests
             return {
                 try await requests.wait {
                     let sequenced = try await reply.waitWithSequence()
-                    onReplySequence?(sequenced.rxSequence)
                     return (reply: try .decode(sequenced.data), rxSequence: sequenced.rxSequence)
                 }
             }
@@ -896,9 +920,39 @@ extension UTMRemoteClient {
             try await send(M.ConfigureDisplay.self, .init(id: id, isKeyframeRequested: isKeyframeRequested, source: source, bitrate: bitrate)).diagnostics
         }
 
+        func enqueueConfigureDisplay(id: UUID, isKeyframeRequested: Bool, source: String? = nil, bitrate: Int? = nil) throws -> @Sendable () async throws -> String {
+            guard !requests.isClosed else {
+                throw ClientError.connectionClosed
+            }
+            let encoded = try M.ConfigureDisplay.Request(id: id, isKeyframeRequested: isKeyframeRequested, source: source, bitrate: bitrate).encode()
+            let reply = peer.enqueuePreencoded(id: M.ConfigureDisplay.id.rawValue, data: encoded)
+            let requests = requests
+            return {
+                try await requests.wait {
+                    let replyData = try await reply.wait()
+                    return try M.ConfigureDisplay.Reply.decode(replyData).diagnostics
+                }
+            }
+        }
+
         /// Turns a display's sound on or off; why there is none, if so.
         func configureDisplayAudio(id: UUID, isEnabled: Bool) async throws -> String? {
             try await send(M.ConfigureDisplayAudio.self, .init(id: id, isEnabled: isEnabled)).unavailableReason
+        }
+
+        func enqueueConfigureDisplayAudio(id: UUID, isEnabled: Bool) throws -> @Sendable () async throws -> String? {
+            guard !requests.isClosed else {
+                throw ClientError.connectionClosed
+            }
+            let encoded = try M.ConfigureDisplayAudio.Request(id: id, isEnabled: isEnabled).encode()
+            let reply = peer.enqueuePreencoded(id: M.ConfigureDisplayAudio.id.rawValue, data: encoded)
+            let requests = requests
+            return {
+                try await requests.wait {
+                    let replyData = try await reply.wait()
+                    return try M.ConfigureDisplayAudio.Reply.decode(replyData).unavailableReason
+                }
+            }
         }
 
         /// Pastes in a display's virtual machine through the Mac's clipboard: puts text there when given, and presses

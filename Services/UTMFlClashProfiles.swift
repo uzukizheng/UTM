@@ -206,6 +206,10 @@ final class UTMFlClashProfiles: ObservableObject {
         return !UserDefaults.standard.bool(forKey: permissionKey(id))
     }
 
+    nonisolated static func resetLocalOnly(for id: UUID) {
+        UserDefaults.standard.removeObject(forKey: permissionKey(id))
+    }
+
     func setLocalOnly(_ enabled: Bool) async throws {
         guard enabled != Self.localOnly(for: vmID) else {
             localOnly = enabled

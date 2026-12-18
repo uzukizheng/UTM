@@ -656,11 +656,14 @@ final class UTMRemoteMessageTests: XCTestCase {
 
         final class ForwardingClientLocal: LocalInterface, @unchecked Sendable {
             weak var server: UTMRemoteClient.Remote?
-            var slowFirstFrameGate: CheckedContinuation<Void, Never>?
+            var onSlowFrameParked: (() -> Void)?
+            private var isSlowFrameReleased = false
+            private var slowFirstFrameGate: CheckedContinuation<Void, Never>?
             private let lock = NSLock()
 
             func releaseSlowFrame() {
                 lock.lock()
+                isSlowFrameReleased = true
                 let gate = slowFirstFrameGate
                 slowFirstFrameGate = nil
                 lock.unlock()
@@ -674,8 +677,16 @@ final class UTMRemoteMessageTests: XCTestCase {
                     if frame.frameNumber == 999 {
                         await withCheckedContinuation { continuation in
                             lock.lock()
+                            if isSlowFrameReleased {
+                                lock.unlock()
+                                continuation.resume()
+                                return
+                            }
                             slowFirstFrameGate = continuation
+                            let callback = onSlowFrameParked
+                            onSlowFrameParked = nil
                             lock.unlock()
+                            callback?()
                         }
                     }
                     guard let display = UTMRemoteAppleDisplay.display(for: frame.id),
@@ -685,9 +696,10 @@ final class UTMRemoteMessageTests: XCTestCase {
                     return Data()
                 case .displayDidClose:
                     let req = try UTMRemoteMessageClient.DisplayDidClose.Request.decode(data)
+                    let currentServer = server
                     if let display = UTMRemoteAppleDisplay.display(for: req.id),
-                       server == nil || display.server === server {
-                        display.didClose(reason: req.reason, orderedSequence: server?.currentOrderedSequence ?? 0)
+                       currentServer == nil || display.server === currentServer {
+                        display.didClose(reason: req.reason, from: currentServer, orderedSequence: currentServer?.currentOrderedSequence ?? 0)
                     }
                     return try UTMRemoteMessageClient.DisplayDidClose.Reply().encode()
                 default:
@@ -711,6 +723,8 @@ final class UTMRemoteMessageTests: XCTestCase {
             localInterface: server
         )
         let clientLocal = ForwardingClientLocal()
+        let slowFrameParked = expectation(description: "slow frame 999 parked on orderedWorkerTask")
+        clientLocal.onSlowFrameParked = { slowFrameParked.fulfill() }
         let clientPeer = UTMRemotePeer(
             incoming: pipe.clientIncoming,
             send: pipe.clientSend,
@@ -725,13 +739,17 @@ final class UTMRemoteMessageTests: XCTestCase {
 
         // 1. Start opening display1, close display1 BEFORE OpenDisplay.Reply #1 returns, and immediately open display2.
         let display1 = UTMRemoteAppleDisplay(id: vmID, name: "VM", server: remote)
+        let display2 = UTMRemoteAppleDisplay(id: vmID, name: "VM", server: remote)
+        defer {
+            display1.close()
+            display2.close()
+        }
         let open1 = Task { @MainActor in
             try await display1.open(frameRate: 60, bitrate: 0)
         }
         await fulfillment(of: [firstOpenArrived], timeout: 2.0)
         display1.close()
 
-        let display2 = UTMRemoteAppleDisplay(id: vmID, name: "VM", server: remote)
         let open2 = Task { @MainActor in
             try await display2.open(frameRate: 60, bitrate: 0)
         }
@@ -753,22 +771,33 @@ final class UTMRemoteMessageTests: XCTestCase {
         let staleClosePayload = try UTMRemoteMessageClient.DisplayDidClose.Request(id: vmID, reason: "old session closed").encode()
         let staleCloseReply = serverPeer.enqueuePreencoded(id: UTMRemoteMessageClient.DisplayDidClose.id.rawValue, data: staleClosePayload)
 
-        // Let readerTask ingest both ordered messages (rxSequence 2 and 3) while orderedWorkerTask is parked on frame 999.
-        try await Task.sleep(nanoseconds: 50_000_000)
+        // Wait until orderedWorkerTask is parked on frame 999; serverPeer's FIFO outbound queue guarantees staleClose is
+        // already enqueued ahead of any reply to reopen()'s OpenDisplay.
+        await fulfillment(of: [slowFrameParked], timeout: 2.0)
 
-        // Reopen display2: OpenDisplay.Reply arrives with rxSequence > staleClose's rxSequence.
+        // Reopen display2: OpenDisplay.Reply arrives with rxSequence > staleClose's rxSequence and records its watermark synchronously on readerTask.
         try await display2.reopen(on: remote, timeout: 2.0)
         clientLocal.releaseSlowFrame()
-        _ = try? await slowReply.wait()
-        _ = try? await staleCloseReply.wait()
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await UTMRemoteClient.withDeadline(2.0) {
+            _ = try await slowReply.wait()
+            _ = try await staleCloseReply.wait()
+        }
+        await Task { @MainActor in }.value
 
         // Stale DisplayDidClose must NOT tear down display2!
         XCTAssertTrue(display2.isOpen)
         XCTAssertNil(display2.closedReason)
 
-        // 3. Closing display2 unregisters it, so subsequent orphan frames fail fast instead of being silently ACKed.
-        display2.close()
+        // 3. A genuine DisplayDidClose emitted AFTER reopen()'s OpenDisplay.Reply MUST close display2 cleanly.
+        let genuineClosePayload = try UTMRemoteMessageClient.DisplayDidClose.Request(id: vmID, reason: "VM stopped after reopen").encode()
+        _ = try await UTMRemoteClient.withDeadline(2.0) {
+            try await serverPeer.sendWithReply(message: UTMRemoteMessageClient.displayDidClose, data: genuineClosePayload)
+        }
+        await Task { @MainActor in }.value
+        XCTAssertFalse(display2.isOpen)
+        XCTAssertEqual(display2.closedReason, "VM stopped after reopen")
+
+        // 4. Server-closed display2 unregistered itself, so subsequent orphan frames fail fast instead of being silently ACKed.
         let orphanFrame = UTMRemoteMessageClient.DisplayFrame.Request(
             id: vmID, frameNumber: 1, captureTime: 2, pointerSequence: 0, isKeyframe: false, parameterSets: [], data: Data([0])
         )
