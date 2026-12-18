@@ -1247,10 +1247,13 @@
                  })
              }
              Resolved::Rejected(reason) => Err(CoreError::Rejected(reason.to_string()).into()),
-@@ -189,6 +214,20 @@
-         }
-     }
- 
+@@ -186,6 +211,20 @@
+         match &self.exit_group {
+             Some(group) => concord_group::load_balancer_exit(group),
+             None => concord_group::node_exit(self.leaf.info()),
++        }
++    }
++
 +    pub fn packet_signature(&self) -> String {
 +        if let Some(sig) = &self.packet_sig {
 +            return sig.clone();
@@ -1262,13 +1265,10 @@
 +                let info = self.leaf.info();
 +                format!("{exit}\0{:?}\0{}", info.kind, info.addr)
 +            }
-+        }
-+    }
-+
-     /// Mihomo's `Chains.String`: the outermost name with the exit in brackets.
-     pub fn chain_text(&self) -> String {
-         match (self.chain.first(), self.chain.last()) {
-@@ -256,6 +295,210 @@
+         }
+     }
+ 
+@@ -256,6 +295,217 @@
          .put(key, flow.process.clone(), Instant::now());
  }
  
@@ -1418,6 +1418,12 @@
 +    }
 +    let protected = match flow.meta.inbound.kind {
 +        concord_common::InboundKind::Tun => {
++            let explicit_direct = decision.rule.is_some()
++                && decision.target == "DIRECT"
++                && decision.chain.len() == 1
++                && decision.provider_chain.iter().all(|p| p.is_empty())
++                && decision.exit_group.is_none()
++                && decision.leaf.info().name.as_ref() == "DIRECT";
 +            let port = flow.meta.dst.port();
 +            let unpacked_fake = flow.meta.dst.ip().is_some_and(|ip| {
 +                matches!(
@@ -1456,9 +1462,10 @@
 +                is_forbidden_direct_ip_with(ip, policy.allow_loopback_direct)
 +                    || runtime.dns.is_fake_ip(ip)
 +            };
-+            (policy.guard_webrtc
-+                && (flow.meta.network == Network::Udp
-+                    || matches!(port, 3478 | 5349 | 19302..=19309)))
++            (policy.guard_direct_host && !explicit_direct)
++                || (policy.guard_webrtc
++                    && (flow.meta.network == Network::Udp
++                        || matches!(port, 3478 | 5349 | 19302..=19309)))
 +                || (policy.guard_dns && matches!(port, 53 | 853 | 784 | 8853))
 +                || doh
 +                || (policy.guard_direct_host
@@ -1479,7 +1486,7 @@
  pub(crate) async fn route(
      flow: &mut FlowState,
      runtime: &Runtime,
-@@ -263,7 +506,12 @@
+@@ -263,7 +513,12 @@
      touch: Touch,
  ) -> io::Result<Decision> {
      let decided = decide(flow, runtime, live, touch).await;
@@ -1493,7 +1500,7 @@
          flow.timing.mark(ConnStep::Routed);
      }
      decided
-@@ -375,7 +623,7 @@
+@@ -375,7 +630,7 @@
          payload: owner,
          index: None,
      };
@@ -1502,7 +1509,7 @@
  }
  
  fn resolve_named(
-@@ -386,7 +634,7 @@
+@@ -386,7 +641,7 @@
      name: &str,
  ) -> io::Result<Decision> {
      let resolved = runtime.outbounds.resolve(name, &flow.meta, host_key, touch);
@@ -1511,7 +1518,7 @@
  }
  
  async fn match_rules(
-@@ -463,7 +711,8 @@
+@@ -463,7 +718,8 @@
                          let name = leaf.info().name.clone();
                          let matched = matched_rule(&runtime.program, rule);
                          return Decision::of(
@@ -1521,7 +1528,7 @@
                              &name,
                              Resolved::Rematch(leaf),
                              Some(matched),
-@@ -479,6 +728,13 @@
+@@ -479,6 +735,13 @@
                      }
                      Resolved::PassRule => ("REJECT", look("REJECT")),
                      Resolved::Route { udp: false, .. } if flow.meta.network == Network::Udp => {
@@ -1535,7 +1542,7 @@
                          run.skip();
                          continue;
                      }
-@@ -493,7 +749,7 @@
+@@ -493,7 +756,7 @@
                      candidate
                  };
                  let matched = matched_rule(&runtime.program, rule);

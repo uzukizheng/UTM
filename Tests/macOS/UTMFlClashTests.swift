@@ -662,6 +662,19 @@ extension UTMFlClashTests {
         }
         config.qemu.additionalArguments = [QEMUArgument("-append \"console=ttyAMA0 rdinit=/init\"")]
         XCTAssertNoThrow(try config.validateFlClash())
+        for mode: QEMUSerialMode in [.tcpClient, .tcpServer] {
+            var serial = UTMQemuConfigurationSerial()
+            serial.mode = mode
+            serial.tcpHostAddress = "192.0.2.1"
+            config.serials = [serial]
+            XCTAssertThrowsError(try config.validateFlClash()) { error in
+                XCTAssertEqual(error as? UTMFlClashError, .tcpSerial)
+            }
+        }
+        var builtinSerial = UTMQemuConfigurationSerial()
+        builtinSerial.mode = .builtin
+        config.serials = [builtinSerial]
+        XCTAssertNoThrow(try config.validateFlClash())
     }
 }
 

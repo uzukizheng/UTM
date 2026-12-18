@@ -2248,3 +2248,123 @@ fn reloading_load_balance_members_dialer_proxy_or_proxy_hosts_closes_live_guest_
         assert_eq!(worker.join().unwrap(), 0);
     }
 }
+
+#[test]
+fn proxy_groups_and_direct_nodes_fail_closed_for_guest_tun_while_explicit_direct_works() {
+    use serde_json::json;
+
+    // 1. Default production policy: route checks for literal IP, static hosts, nested select
+    // groups, and {type: direct} nodes all fail closed once a group or node expands to DIRECT,
+    // while explicit ,DIRECT whitelist rules still route cleanly.
+    let cfg = r#"
+hosts:
+  static-host.test: 198.51.100.55
+  whitelist.corp.test: 198.51.100.66
+proxies:
+  - {name: Exit, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: CustomDirect, type: direct}
+proxy-groups:
+  - {name: Inner, type: select, proxies: [DIRECT, Exit]}
+  - {name: PROXY, type: select, proxies: [Exit, DIRECT, Inner, CustomDirect]}
+rules:
+  - DOMAIN,whitelist.corp.test,DIRECT
+  - IP-CIDR,198.51.100.77/32,DIRECT,no-resolve
+  - DOMAIN,custom-direct.test,CustomDirect
+  - MATCH,PROXY
+"#;
+    let guest = Guest::new(cfg);
+    let route = |g: &Guest, target: &str, port: &str| {
+        g.0.request(nodes::Request::Monitor(
+            json!({"action": "route", "kind": port, "name": target}),
+        ))
+    };
+
+    // Before switching PROXY away from Exit, MATCH routes via Exit.
+    assert!(
+        route(&guest, "192.0.2.10", "443")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("Exit")
+    );
+    // Custom {type: direct} proxy node must never authorize guest DIRECT egress.
+    assert!(route(&guest, "custom-direct.test", "443").is_none());
+
+    // Selecting DIRECT, nested Inner -> DIRECT, or CustomDirect on PROXY must fail closed
+    // for both literal IPs and static hosts mappings.
+    for choice in ["DIRECT", "Inner", "CustomDirect"] {
+        guest
+            .0
+            .request(nodes::Request::Select("PROXY".into(), choice.into()))
+            .unwrap();
+        assert!(
+            route(&guest, "192.0.2.10", "443").is_none(),
+            "literal IP via PROXY -> {choice} must fail closed"
+        );
+        assert!(
+            route(&guest, "static-host.test", "443").is_none(),
+            "static hosts via PROXY -> {choice} must fail closed"
+        );
+        assert!(
+            route(&guest, "192.0.2.10", "853").is_none(),
+            "guarded port 853 via PROXY -> {choice} must fail closed"
+        );
+    }
+
+    // Explicit ,DIRECT whitelist rules (both domain and IP-CIDR) remain authorized.
+    assert!(
+        route(&guest, "whitelist.corp.test", "443")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("DIRECT")
+    );
+    assert!(
+        route(&guest, "198.51.100.77", "443")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("DIRECT")
+    );
+
+    // 2. End-to-end guest data plane (using loopback-only mock receiver while keeping
+    // guard_direct_host, DNS, and WebRTC protections enabled):
+    // Fake-IP / literal-IP TCP via PROXY -> DIRECT or nested Inner -> DIRECT must NEVER reach
+    // the direct listener, whereas an explicit ,DIRECT whitelist rule succeeds.
+    let blocked_listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    blocked_listener1.set_nonblocking(true).unwrap();
+    let blocked_port1 = blocked_listener1.local_addr().unwrap().port();
+    let blocked_listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    blocked_listener2.set_nonblocking(true).unwrap();
+    let blocked_port2 = blocked_listener2.local_addr().unwrap().port();
+    let loopback_ok = protection::Protection {
+        allow_loopback_direct: true,
+        ..Default::default()
+    };
+    let (blocked_guest, fake_ip) = local_guest_with_policy(
+        "proxies:\n  - {name: Exit, type: socks5, server: 127.0.0.1, port: 1}\nproxy-groups:\n  - {name: Inner, type: select, proxies: [DIRECT]}\n  - {name: PROXY, type: select, proxies: [DIRECT, Inner, Exit]}\nrules:\n  - DOMAIN,allowed.test,DIRECT\n  - MATCH,PROXY",
+        loopback_ok.clone(),
+    );
+
+    blocked_guest.connect((fake_ip, blocked_port1).into());
+    blocked_guest
+        .0
+        .request(nodes::Request::Select("PROXY".into(), "Inner".into()))
+        .unwrap();
+    blocked_guest.connect((fake_ip, blocked_port2).into());
+
+    // Explicit ,DIRECT whitelist rule connects cleanly, while neither group-expanded
+    // DIRECT attempt ever reaches its direct host listener.
+    let allowed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let allowed_port = allowed_listener.local_addr().unwrap().port();
+    let (allowed_guest, allowed_fake) = local_guest_with_policy(
+        "proxies:\n  - {name: Exit, type: socks5, server: 127.0.0.1, port: 1}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT, Exit]}\nrules:\n  - DOMAIN,vm.test,DIRECT\n  - MATCH,PROXY",
+        loopback_ok,
+    );
+    allowed_guest.connect((allowed_fake, allowed_port).into());
+    let mut buf = [0u8; 5];
+    accept(&allowed_listener).read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello");
+    assert!(blocked_listener1.accept().is_err());
+    assert!(blocked_listener2.accept().is_err());
+}

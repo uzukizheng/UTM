@@ -3301,6 +3301,7 @@ VMWizardOSMacView */
 "No profile selected" = "未选择配置文件";
 "Traffic follows this virtual machine’s FlClash rules. Unmatched traffic is blocked. Other adapters and USB passthrough are disabled." = "流量按此虚拟机的 FlClash 规则分流，未匹配的流量将被阻止。此模式下禁用其他网卡和 USB 直通。";
 "FlClash requires a single network adapter. Remove the other adapters before saving." = "FlClash 模式只允许一张网卡。请先移除其他网卡再保存。";
+"FlClash does not allow TCP serial ports because they bypass virtual machine network routing. Change the serial port mode before saving." = "FlClash 模式不允许使用 TCP 串口，因为该通道会绕过虚拟机网络分流。请先更改串口模式再保存。";
 "Select a readable FlClash YAML profile in Network settings." = "请在网络设置中选择可读取的 FlClash YAML 配置文件。";
 "FlClash could not load this profile. Check the YAML, rule mode, rules and proxy names." = "FlClash 无法加载配置。请检查 YAML 格式、规则模式、分流规则和代理名称。";
 "The FlClash network could not start. No other network was connected." = "FlClash 网络无法启动，虚拟机未接入其他网络。";

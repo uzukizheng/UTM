@@ -104,7 +104,7 @@
 
 | 现象 | 为什么这是必须保留的防泄漏特性（而非 Bug） | 正确配置方式 |
 |---|---|---|
-| **1. `select` 代理组（如 `PROXY` 或 `🎯 全球直连` 组）选中 `DIRECT` 时，走该组的流量与 DNS 100% 断网** | 代理组可被订阅默认项、配置模板或面板误触切到 `DIRECT`。一旦代理组选 `DIRECT` 也能放行外部/宿主 DNS，一次误点就会让全量 `MATCH,PROXY` 流量裸奔漏出宿主真实 IP。`enforce_packet_policy` 必须在内部 `#RULES` DNS 落到 `DIRECT` 时硬拦截断网。 | 内网白名单必须在本地 YAML 或「虚拟机覆写 → 分流规则」中**直接写目标为 `DIRECT` 的显式规则**（如 `DOMAIN-SUFFIX,woa.com,DIRECT`），不要通过 `select` 代理组中转直连。 |
+| **1. `select` 代理组（如 `PROXY` 或 `🎯 全球直连` 组）选中 `DIRECT` 时，走该组的流量与 DNS 100% 断网** | 代理组可被订阅默认项、配置模板或面板误触切到 `DIRECT`。一旦代理组选 `DIRECT` 也能放行直连数据流或外部/宿主 DNS，一次误点就会让全量 `MATCH,PROXY`（含字面量 IP、静态 `hosts` 与已缓存 Fake-IP）裸奔漏出宿主真实 IP。`enforce_packet_policy` 必须在客机 `Tun` 数据连接与内部 `#RULES` DNS 落到非显式 `,DIRECT` 规则（如代理组展开或 `type: direct` 节点）时统一硬拦截断网。 | 内网白名单必须在本地 YAML 或「虚拟机覆写 → 分流规则」中**直接写目标为 `DIRECT` 的显式规则**（如 `DOMAIN-SUFFIX,woa.com,DIRECT`、`IP-CIDR,10.0.0.0/8,DIRECT`），不要通过 `select` 代理组或 `type: direct` 节点中转直连。 |
 | **2. 代理节点 `server:` 填域名（未配静态 `hosts`）时解析报 `Refused` / `IpNotFound`，即使关闭「DNS 防泄漏」开关也一样** | 建立代理隧道之前去解析代理服务器域名，请求必然先从宿主机真实网络/SmartVPN 裸发出去，直接向宿主网络暴露代理节点域名（Bootstrap 泄漏）。因此 `proxy-server-nameserver` 固定为 `rcode://refused`。 | 将代理节点的 `server:` 填写为字面量 IP 地址，或在配置 `hosts:` 段为该节点域名提供静态 IP 映射。 |
 | **3. `RULE-SET,corp,DIRECT`、单标签后缀 `DOMAIN-SUFFIX,corp,DIRECT`、通配符或订阅中的 `DIRECT` 不会查询宿主机 SmartVPN DNS** | 若对规则集、通配符或单标签顶级域（如误写 `com` / `cn`）开放 `dns_open(NULL)`，一条宽泛规则就会把大量外部访问记录泄漏给宿主机/企业 DNS。 | 宿主机分流 DNS 严格遵循最小权限，请在本地 YAML 或 VM 覆写中使用 `DOMAIN,git.corp.com,DIRECT` 或**至少含两个标签**的 `DOMAIN-SUFFIX,corp.com,DIRECT`。 |
 | **4. 宿主机侧返回 `198.18.0.0/15` 地址时无法按 `DIRECT` 直连** | `198.18.0.0/15` 是默认 Fake-IP 合成地址池；硬封锁该网段直连可彻底防止客机缓存的过期 Fake-IP 在核心重载/重启失配后裸发到宿主机物理网卡上暴露特征。 | 企业内网使用标准私网/内网段（如 `10/8`、`172.16/12`、`192.168/16`、`100.64/10`、`9/8`、`30/8`）均可正常直连。 |

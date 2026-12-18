@@ -65,9 +65,10 @@ or reviews, **never treat the following intentional fail-closed behaviors as
 1. **Proxy groups selecting `DIRECT` MUST fail-closed (lose DNS/network):** Any rule
    routed via a proxy group (`select` or otherwise, e.g. `PROXY` or `🎯 全球直连`)
    whose active member is `DIRECT` (or a `{type: direct}` node) is intentionally
-   blocked from making `#RULES` direct DNS dials by `enforce_packet_policy`, and
-   never receives host split-DNS (`Route::Host`). Whitelist `DIRECT` is authorized
-   **only** by explicit local `,DIRECT` rules — never by group selection.
+   blocked on both guest `Tun` connections and `#RULES` direct DNS dials by
+   `enforce_packet_policy`, and never receives host split-DNS (`Route::Host`).
+   Whitelist `DIRECT` is authorized **only** by explicit `,DIRECT` rules — never by
+   group selection or `{type: direct}` proxy nodes.
 2. **`proxy-server-nameserver` MUST stay `rcode://refused`:** Proxy server endpoints
    must use literal IPs or static `hosts:` entries. Resolving a proxy server's
    domain before the proxy tunnel exists would bootstrap over the host network/VPN

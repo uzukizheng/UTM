@@ -10,6 +10,7 @@ enum UTMFlClashError: LocalizedError {
     case invalidOverrides
     case customArguments
     case extraNetwork
+    case tcpSerial
     case invalidSubnet
     case subnetConflict
     case noFreeSubnet
@@ -42,6 +43,8 @@ enum UTMFlClashError: LocalizedError {
             return NSLocalizedString("FlClash allows only the Linux kernel command line (-append) in custom QEMU arguments. Remove other arguments that could add network adapters.", comment: "FlClash")
         case .extraNetwork:
             return NSLocalizedString("FlClash requires a single network adapter. Remove the other adapters before saving.", comment: "FlClash")
+        case .tcpSerial:
+            return NSLocalizedString("FlClash does not allow TCP serial ports because they bypass virtual machine network routing. Change the serial port mode before saving.", comment: "FlClash")
         case .invalidSubnet:
             return NSLocalizedString("Enter a private IPv4 /30 network address, such as 192.168.126.0/30.", comment: "FlClash")
         case .subnetConflict:

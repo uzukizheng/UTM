@@ -441,6 +441,12 @@ pub(crate) fn enforce_packet_policy(
     }
     let protected = match flow.meta.inbound.kind {
         concord_common::InboundKind::Tun => {
+            let explicit_direct = decision.rule.is_some()
+                && decision.target == "DIRECT"
+                && decision.chain.len() == 1
+                && decision.provider_chain.iter().all(|p| p.is_empty())
+                && decision.exit_group.is_none()
+                && decision.leaf.info().name.as_ref() == "DIRECT";
             let port = flow.meta.dst.port();
             let unpacked_fake = flow.meta.dst.ip().is_some_and(|ip| {
                 matches!(
@@ -479,9 +485,10 @@ pub(crate) fn enforce_packet_policy(
                 is_forbidden_direct_ip_with(ip, policy.allow_loopback_direct)
                     || runtime.dns.is_fake_ip(ip)
             };
-            (policy.guard_webrtc
-                && (flow.meta.network == Network::Udp
-                    || matches!(port, 3478 | 5349 | 19302..=19309)))
+            (policy.guard_direct_host && !explicit_direct)
+                || (policy.guard_webrtc
+                    && (flow.meta.network == Network::Udp
+                        || matches!(port, 3478 | 5349 | 19302..=19309)))
                 || (policy.guard_dns && matches!(port, 53 | 853 | 784 | 8853))
                 || doh
                 || (policy.guard_direct_host

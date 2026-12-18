@@ -156,6 +156,7 @@ extension UTMQemuVirtualMachine: UTMFlClashMachine {
     func validateFlClash() throws {
         guard usesFlClash else { return }
         guard networks.count == 1 else { throw UTMFlClashError.extraNetwork }
+        guard !serials.contains(where: { $0.mode == .tcpClient || $0.mode == .tcpServer }) else { throw UTMFlClashError.tcpSerial }
         guard networks[0].flClashSettings.flClashProfileURL != nil else { throw UTMFlClashError.missingProfile }
         if let subnet = networks[0].flClashSettings.ipv4Subnet {
             _ = try UTMFlClashSubnet.parse(subnet)
