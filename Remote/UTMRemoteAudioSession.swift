@@ -116,7 +116,9 @@ final class UTMRemoteAudioSession {
         stopCapture = nil
     }
 
-    /// Stops recording if an audio packet has gone unacknowledged past `stallTimeout`, restoring the Mac's sound.
+    /// Stops recording if an audio packet has gone unacknowledged past `stallTimeout`, restoring the Mac's sound,
+    /// and notifies the client with an empty `DisplayAudio` message so an active foreground client can ask for
+    /// sound again once the link recovers.
     func checkStalled(now: UInt64 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) {
         guard stopCapture != nil,
               let oldest = unacknowledgedTimes.values.min(),
@@ -125,6 +127,23 @@ final class UTMRemoteAudioSession {
         }
         failure = NSLocalizedString("The client stopped acknowledging sound.", comment: "UTMRemoteAudioSession")
         stop()
+        notifyStopped()
+    }
+
+    private func notifyStopped() {
+        let notice = Client.DisplayAudio.Request(
+            id: vmID,
+            sequence: sequence,
+            sampleRate: 0,
+            channels: 0,
+            magicCookie: Data(),
+            packets: []
+        )
+        guard let encoded = try? notice.encode() else {
+            return
+        }
+        sequence &+= 1
+        _ = peer.enqueuePreencoded(id: Client.DisplayAudio.id.rawValue, data: encoded)
     }
 
     var isRunning: Bool {

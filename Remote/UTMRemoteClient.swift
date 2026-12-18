@@ -40,6 +40,13 @@ actor UTMRemoteClient {
     /// Counts the times the user left a Mac. An attempt to connect made before must neither take the
     /// user back there nor report its failure, perhaps on another Mac's list.
     private var departures = 0
+    #if DEBUG
+    private var testConnectOverride: ((State.SavedServer) async throws -> Remote)?
+
+    func setConnectOverrideForTesting(_ handler: ((State.SavedServer) async throws -> Remote)?) {
+        testConnectOverride = handler
+    }
+    #endif
 
     nonisolated var fingerprint: [UInt8] {
         keyManager.fingerprint ?? []
@@ -152,6 +159,17 @@ actor UTMRemoteClient {
     }
 
     func connect(_ server: State.SavedServer) async throws {
+        #if DEBUG
+        if let testConnectOverride = testConnectOverride {
+            let remote = try await testConnectOverride(server)
+            let previous: Remote? = self.server
+            self.server = remote
+            connectedServer = server
+            previous?.close()
+            await state.setConnected(true)
+            return
+        }
+        #endif
         let departures = self.departures
         var isSuccessful = false
         try await keyManager.load()
@@ -605,10 +623,11 @@ extension UTMRemoteClient {
                 return try M.DisplayDidClose.Reply().encode()
             case .displayAudio:
                 let request = try M.DisplayAudio.Request.decode(data)
+                let currentServer = server
                 guard let display = activeDisplay(for: request.id) else {
                     throw ClientError.displayNotOpen
                 }
-                display.receiveAudio(request)
+                display.receiveAudio(request, from: currentServer)
                 // the reply, SerializableVoid, is empty: it acknowledges the sound
                 return Data()
             case .displayClipboardDidCopy:
@@ -623,7 +642,11 @@ extension UTMRemoteClient {
         }
 
         private func _listHasChanged(parameters: M.ListHasChanged.Request) async throws -> M.ListHasChanged.Reply {
-            await data.remoteListHasChanged(ids: parameters.ids)
+            await data.remoteListHasChanged(
+                ids: parameters.ids,
+                from: server,
+                wireSequence: UTMRemoteIncomingFrame.sequence
+            )
             return .init()
         }
 
@@ -718,6 +741,19 @@ extension UTMRemoteClient {
 
         func listVirtualMachines() async throws -> [UUID] {
             try await _listVirtualMachines(parameters: .init()).ids
+        }
+
+        func listVirtualMachinesSnapshot() async throws -> (ids: [UUID], sequence: UInt64) {
+            let encoded = try M.ListVirtualMachines.Request().encode()
+            guard !requests.isClosed else {
+                throw ClientError.connectionClosed
+            }
+            let reply = peer.enqueuePreencoded(id: M.ListVirtualMachines.id.rawValue, data: encoded)
+            return try await requests.wait {
+                let sequenced = try await reply.waitWithSequence()
+                let decoded = try M.ListVirtualMachines.Reply.decode(sequenced.data)
+                return (ids: decoded.ids, sequence: sequenced.rxSequence)
+            }
         }
 
         func reorderVirtualMachines(fromIds ids: [UUID], toOffset offset: Int) async throws {

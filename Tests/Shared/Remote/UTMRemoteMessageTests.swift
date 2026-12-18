@@ -1137,6 +1137,337 @@ final class UTMRemoteMessageTests: XCTestCase {
             // Expected error response so server immediately stops streaming & releases audio tap.
         }
     }
+
+    @MainActor
+    func testOutOfOrderListHasChangedAndReconnectSnapshotPreserveNewestVMList() async throws {
+        actor DelayedInfoServer: LocalInterface {
+            typealias ID = UTMRemoteMessageServer
+            private var held: CheckedContinuation<Void, Never>?
+            private var holdNextSingleQuery = true
+            private var onHeld: (() -> Void)?
+            private let snapshotIDs: [UUID]
+            private var namePrefix: String
+
+            init(snapshotIDs: [UUID], namePrefix: String, onHeld: (() -> Void)?) {
+                self.snapshotIDs = snapshotIDs
+                self.namePrefix = namePrefix
+                self.onHeld = onHeld
+            }
+
+            func armSingleHold(_ callback: @escaping () -> Void) {
+                holdNextSingleQuery = true
+                onHeld = callback
+            }
+
+            func setNamePrefix(_ prefix: String) {
+                namePrefix = prefix
+            }
+
+            func releaseHeld() {
+                holdNextSingleQuery = false
+                held?.resume()
+                held = nil
+            }
+
+            nonisolated func handle(error: Error) {}
+
+            func handle(message: ID, data: Data) async throws -> Data {
+                switch message {
+                case .listVirtualMachines:
+                    return try ID.ListVirtualMachines.Reply(ids: snapshotIDs).encode()
+                case .getVirtualMachineInformation:
+                    let req = try ID.GetVirtualMachineInformation.Request.decode(data)
+                    let capturedPrefix = namePrefix
+                    if req.ids.count == 1 && holdNextSingleQuery {
+                        holdNextSingleQuery = false
+                        let notify = onHeld
+                        onHeld = nil
+                        await withCheckedContinuation { continuation in
+                            held = continuation
+                            notify?()
+                        }
+                    }
+                    let infos = req.ids.map {
+                        ID.VirtualMachineInformation(
+                            id: $0,
+                            name: "\(capturedPrefix)-\($0.uuidString.prefix(4))",
+                            path: "/Mock.utm",
+                            isShortcut: false,
+                            isSuspended: false,
+                            isTakeoverAllowed: false,
+                            backend: .qemu,
+                            state: .started,
+                            mountedDrives: [:]
+                        )
+                    }
+                    return try ID.GetVirtualMachineInformation.Reply(informations: infos).encode()
+                default:
+                    throw PeerError.unsupportedMessage(message.rawValue)
+                }
+            }
+        }
+
+        let vmA = UUID()
+        let vmB = UUID()
+        let vmC = UUID()
+        let data = UTMRemoteData()
+
+        // 1. Two concurrent ListHasChanged messages where the first [vmA] ("Stale") reply returns AFTER
+        //    the second [vmA, vmB] ("Fresh") reply: neither list membership nor vmA's updated name may regress.
+        let firstListHeld = expectation(description: "first ListHasChanged info held")
+        let server1 = DelayedInfoServer(snapshotIDs: [vmA], namePrefix: "Stale", onHeld: { firstListHeld.fulfill() })
+        let pipe1 = InMemoryDuplexPipe()
+        let serverPeer1 = UTMRemotePeer(incoming: pipe1.serverIncoming, send: pipe1.serverSend, close: pipe1.close, localInterface: server1)
+        let local1 = UTMRemoteClient.Local(data: data)
+        let clientPeer1 = UTMRemotePeer(incoming: pipe1.clientIncoming, send: pipe1.clientSend, close: pipe1.close, localInterface: local1)
+        let dummyConn = NWConnection(host: "127.0.0.1", port: 1, using: .tcp)
+        let remote1 = UTMRemoteClient.Remote(peer: clientPeer1, connection: dummyConn, host: "127.0.0.1")
+        await data.remoteClient.setConnectOverrideForTesting { _ in remote1 }
+        defer {
+            Task { await data.remoteClient.setConnectOverrideForTesting(nil) }
+            remote1.close()
+            serverPeer1.close()
+            pipe1.close()
+        }
+        try await data.remoteClient.connect(.init())
+
+        typealias ListMsg = UTMRemoteMessageClient.ListHasChanged
+        let firstPush = serverPeer1.enqueuePreencoded(id: ListMsg.id.rawValue, data: try ListMsg.Request(ids: [vmA]).encode())
+        await fulfillment(of: [firstListHeld], timeout: 2.0)
+
+        await server1.setNamePrefix("Fresh")
+        let secondPush = serverPeer1.enqueuePreencoded(id: ListMsg.id.rawValue, data: try ListMsg.Request(ids: [vmA, vmB]).encode())
+        _ = try await UTMRemoteClient.withDeadline(2.0) { try await secondPush.wait() }
+        XCTAssertEqual(data.virtualMachines.map(\.id), [vmA, vmB])
+        XCTAssertTrue(data.virtualMachines.first?.detailsTitleLabel.hasPrefix("Fresh-") == true)
+
+        await server1.releaseHeld()
+        _ = try await UTMRemoteClient.withDeadline(2.0) { try await firstPush.wait() }
+        XCTAssertEqual(data.virtualMachines.map(\.id), [vmA, vmB], "Late ListHasChanged reply overwrote newer VM list")
+        XCTAssertTrue(data.virtualMachines.first?.detailsTitleLabel.hasPrefix("Fresh-") == true, "Late ListHasChanged reply overwrote newer VM name")
+
+        // 2. Real UTMRemoteData.reconnect(to:) where initial listRefreshFromRemote([vmA]) is overtaken by
+        //    a newer ListHasChanged([vmA, vmB, vmC]) on the reconnected stream.
+        let reconnectHeld = expectation(description: "reconnect getVirtualMachineInformation held")
+        let server2 = DelayedInfoServer(snapshotIDs: [vmA], namePrefix: "ReconnectOld", onHeld: { reconnectHeld.fulfill() })
+        let pipe2 = InMemoryDuplexPipe()
+        let serverPeer2 = UTMRemotePeer(incoming: pipe2.serverIncoming, send: pipe2.serverSend, close: pipe2.close, localInterface: server2)
+        let local2 = UTMRemoteClient.Local(data: data)
+        let clientPeer2 = UTMRemotePeer(incoming: pipe2.clientIncoming, send: pipe2.clientSend, close: pipe2.close, localInterface: local2)
+        let remote2 = UTMRemoteClient.Remote(peer: clientPeer2, connection: dummyConn, host: "127.0.0.1")
+        await data.remoteClient.setConnectOverrideForTesting { _ in remote2 }
+        defer {
+            remote2.close()
+            serverPeer2.close()
+            pipe2.close()
+        }
+
+        let reconnectJob = Task { @MainActor in
+            try await data.reconnect(to: .init())
+        }
+        await fulfillment(of: [reconnectHeld], timeout: 2.0)
+
+        await server2.setNamePrefix("ReconnectFresh")
+        let newerDuringReconnect = serverPeer2.enqueuePreencoded(
+            id: ListMsg.id.rawValue,
+            data: try ListMsg.Request(ids: [vmA, vmB, vmC]).encode()
+        )
+        _ = try await UTMRemoteClient.withDeadline(2.0) { try await newerDuringReconnect.wait() }
+        XCTAssertEqual(data.virtualMachines.map(\.id), [vmA, vmB, vmC])
+
+        await server2.releaseHeld()
+        try await reconnectJob.value
+        XCTAssertEqual(data.virtualMachines.map(\.id), [vmA, vmB, vmC], "Late reconnect snapshot overwrote newer ListHasChanged")
+        XCTAssertTrue(data.virtualMachines.first?.detailsTitleLabel.hasPrefix("ReconnectFresh-") == true)
+    }
+
+    @MainActor
+    func testAudioStallTimeoutRecoversInForegroundAndStaysStoppedInBackground() async throws {
+        final class MockAudioSource: UTMRemoteAudioSource {
+            var onPackets: (([Data], Data) -> Void)?
+            let sampleRate = 48_000.0
+            let channels = 2
+            let diagnostics: [String: Any] = [:]
+            private(set) var started = 0
+            private(set) var stopped = 0
+
+            func start() throws { started += 1 }
+            func stop() { stopped += 1 }
+        }
+
+        @MainActor
+        final class AudioSessionHost: LocalInterface, @unchecked Sendable {
+            typealias ID = UTMRemoteMessageServer
+            let vmID: UUID
+            let source: MockAudioSource
+            var peer: UTMRemotePeer<UTMRemoteMessageServer>!
+            private(set) var audio: UTMRemoteAudioSession?
+            private(set) var audioEnableRequests = 0
+            var onAudioRestarted: (() -> Void)?
+
+            init(vmID: UUID, source: MockAudioSource) {
+                self.vmID = vmID
+                self.source = source
+            }
+
+            nonisolated func handle(error: Error) {}
+
+            nonisolated func handle(message: ID, data: Data) async throws -> Data {
+                try await Task { @MainActor in
+                    switch message {
+                    case .openDisplay:
+                        return try ID.OpenDisplay.Reply(codec: "avc1", width: 1280, height: 720, canShareClipboard: true).encode()
+                    case .closeDisplay:
+                        self.audio?.stop()
+                        self.audio = nil
+                        return try ID.CloseDisplay.Reply().encode()
+                    case .configureDisplay:
+                        return try ID.ConfigureDisplay.Reply(diagnostics: "{}").encode()
+                    case .configureDisplayAudio:
+                        let req = try ID.ConfigureDisplayAudio.Request.decode(data)
+                        guard req.isEnabled else {
+                            self.audio?.stop()
+                            self.audio = nil
+                            return try ID.ConfigureDisplayAudio.Reply(unavailableReason: nil).encode()
+                        }
+                        self.audioEnableRequests += 1
+                        if let existing = self.audio, !existing.isRunning {
+                            self.audio = nil
+                        }
+                        if self.audio == nil {
+                            self.audio = try UTMRemoteAudioSession(vmID: self.vmID, peer: self.peer, source: self.source)
+                            if self.audioEnableRequests >= 2 {
+                                self.onAudioRestarted?()
+                                self.onAudioRestarted = nil
+                            }
+                        }
+                        return try ID.ConfigureDisplayAudio.Reply(unavailableReason: nil).encode()
+                    default:
+                        throw PeerError.unsupportedMessage(message.rawValue)
+                    }
+                }.value
+            }
+        }
+
+        final class GatedClientLocal: LocalInterface, @unchecked Sendable {
+            typealias ID = UTMRemoteMessageClient
+            private let inner: UTMRemoteClient.Local
+            private let lock = NSLock()
+            private var holdFirstAudioPacket = true
+            private var heldContinuation: CheckedContinuation<Void, Never>?
+            var onFirstAudioHeld: (() -> Void)?
+
+            init(inner: UTMRemoteClient.Local) {
+                self.inner = inner
+            }
+
+            func releaseHeldAudio() {
+                lock.lock()
+                holdFirstAudioPacket = false
+                let cont = heldContinuation
+                heldContinuation = nil
+                lock.unlock()
+                cont?.resume()
+            }
+
+            func handle(error: Error) {
+                inner.handle(error: error)
+            }
+
+            func handle(message: ID, data: Data) async throws -> Data {
+                if message == .displayAudio {
+                    let shouldHold: Bool = {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        if holdFirstAudioPacket {
+                            holdFirstAudioPacket = false
+                            return true
+                        }
+                        return false
+                    }()
+                    if shouldHold {
+                        await withCheckedContinuation { cont in
+                            lock.lock()
+                            heldContinuation = cont
+                            let callback = onFirstAudioHeld
+                            onFirstAudioHeld = nil
+                            lock.unlock()
+                            callback?()
+                        }
+                    }
+                }
+                return try await inner.handle(message: message, data: data)
+            }
+        }
+
+        let vmID = UUID()
+        let source = MockAudioSource()
+        let host = AudioSessionHost(vmID: vmID, source: source)
+        let data = UTMRemoteData()
+        let pipe = InMemoryDuplexPipe()
+        let serverPeer = UTMRemotePeer(incoming: pipe.serverIncoming, send: pipe.serverSend, close: pipe.close, localInterface: host)
+        host.peer = serverPeer
+
+        let dummyConn = NWConnection(host: "127.0.0.1", port: 1, using: .tcp)
+        var remoteRef: UTMRemoteClient.Remote!
+        let innerLocal = UTMRemoteClient.Local(data: data)
+        let gatedLocal = GatedClientLocal(inner: innerLocal)
+        let clientPeer = UTMRemotePeer(incoming: pipe.clientIncoming, send: pipe.clientSend, close: pipe.close, localInterface: gatedLocal)
+        remoteRef = UTMRemoteClient.Remote(peer: clientPeer, connection: dummyConn, host: "127.0.0.1")
+        defer {
+            host.audio?.stop()
+            remoteRef.close()
+            serverPeer.close()
+            pipe.close()
+        }
+
+        let display = UTMRemoteAppleDisplay(id: vmID, name: "VM", server: remoteRef)
+        defer { display.close() }
+
+        // 1. Open display and enable sound -> initial capture session starts (started == 1).
+        try await display.open(frameRate: 60, bitrate: 0)
+        display.setAudioEnabled(true)
+        let barrier1 = try remoteRef.enqueueConfigureDisplay(id: vmID, isKeyframeRequested: false, bitrate: 1)
+        _ = try await barrier1()
+        XCTAssertEqual(source.started, 1)
+        XCTAssertEqual(host.audio?.isRunning, true)
+
+        // 2. Delay the client's first DisplayAudio ACK past the 12s audio stall threshold while video remains open.
+        let firstAudioHeld = expectation(description: "first audio packet held before ACK")
+        gatedLocal.onFirstAudioHeld = { firstAudioHeld.fulfill() }
+        source.onPackets?([Data([0x01]), Data([0x02])], Data())
+        await fulfillment(of: [firstAudioHeld], timeout: 2.0)
+
+        let stalledAudio = try XCTUnwrap(host.audio)
+        stalledAudio.checkStalled(now: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 13_000_000_000)
+        XCTAssertFalse(stalledAudio.isRunning)
+        XCTAssertEqual(source.stopped, 1)
+
+        // 3. Link recovers (< 15s video timeout): delayed ACK drains, empty-packet stall notice reaches
+        //    the active foreground display, and client automatically re-requests ConfigureDisplayAudio(true).
+        let audioRestarted = expectation(description: "foreground client automatically re-enabled audio after stall")
+        host.onAudioRestarted = { audioRestarted.fulfill() }
+        gatedLocal.releaseHeldAudio()
+        await fulfillment(of: [audioRestarted], timeout: 2.0)
+
+        XCTAssertEqual(source.started, 2)
+        XCTAssertEqual(host.audio?.isRunning, true)
+        XCTAssertEqual(host.audioEnableRequests, 2)
+
+        // 4. When paused for background, a stall notice MUST NOT re-request audio or re-mute the Mac.
+        display.pauseForBackground()
+        let barrier2 = try remoteRef.enqueueConfigureDisplay(id: vmID, isKeyframeRequested: false, bitrate: 1)
+        _ = try await barrier2()
+        let requestsBeforeBackgroundNotice = host.audioEnableRequests
+        display.receiveAudio(
+            .init(id: vmID, sequence: 99, sampleRate: 0, channels: 0, magicCookie: Data(), packets: []),
+            from: remoteRef
+        )
+        await Task { @MainActor in }.value
+        let barrier3 = try remoteRef.enqueueConfigureDisplay(id: vmID, isKeyframeRequested: false, bitrate: 1)
+        _ = try await barrier3()
+        XCTAssertEqual(host.audioEnableRequests, requestsBeforeBackgroundNotice, "Backgrounded display must not re-enable Mac audio capture")
+    }
 }
 
 private final class InMemoryDuplexPipe: @unchecked Sendable {

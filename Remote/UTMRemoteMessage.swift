@@ -740,7 +740,9 @@ extension UTMRemoteMessageClient {
     }
 
     /// A stretch of an open display's sound, once the client asked for it. The client's reply
-    /// acknowledges it: the server drops sound rather than let a queue build up.
+    /// acknowledges it: the server drops sound rather than let a queue build up. An empty `packets`
+    /// list tells the client that recording stopped after an acknowledgement stall so an active
+    /// foreground client can ask for sound again once the link recovers.
     struct DisplayAudio: Message {
         static let id = UTMRemoteMessageClient.displayAudio
 
@@ -849,6 +851,10 @@ fileprivate struct UTMRemotePeerFlag: OptionSet {
     static let none = UTMRemotePeerFlag([])
     static let response = UTMRemotePeerFlag(rawValue: 1 << 0)
     static let error = UTMRemotePeerFlag(rawValue: 1 << 1)
+}
+
+enum UTMRemoteIncomingFrame {
+    @TaskLocal static var sequence: UInt64 = 0
 }
 
 final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendable {
@@ -1081,8 +1087,10 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
 
         orderedWorkerTask = Task { [localInterface] in
             for await item in orderedStream {
-                state.setCurrentOrderedSequence(item.sequence)
-                await Self.dispatchRequest(item.message, payload: item.payload, token: item.token, localInterface: localInterface, state: state)
+                await UTMRemoteIncomingFrame.$sequence.withValue(item.sequence) {
+                    state.setCurrentOrderedSequence(item.sequence)
+                    await Self.dispatchRequest(item.message, payload: item.payload, token: item.token, localInterface: localInterface, state: state)
+                }
             }
         }
 
@@ -1118,7 +1126,9 @@ final class UTMRemotePeer<LocalID: UTMRemoteOrderedMessageID>: @unchecked Sendab
                                 orderedContinuation.yield(OrderedRequest(message: message, token: token, sequence: frameSequence, payload: payload))
                             } else {
                                 Task {
-                                    await Self.dispatchRequest(message, payload: payload, token: token, localInterface: localInterface, state: state)
+                                    await UTMRemoteIncomingFrame.$sequence.withValue(frameSequence) {
+                                        await Self.dispatchRequest(message, payload: payload, token: token, localInterface: localInterface, state: state)
+                                    }
                                 }
                             }
                         }

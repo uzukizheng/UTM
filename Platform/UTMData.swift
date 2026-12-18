@@ -1494,6 +1494,10 @@ class UTMRemoteData: UTMData {
     /// Set when the app returns to the foreground while `reconnectTask` is still finishing (for example during
     /// `listRefreshFromRemote()` after `reopenAppleDisplays` already ran in the background).
     private var isForegroundResumeDeferred = false
+    private var appliedListConnectionID: ObjectIdentifier?
+    private var appliedListWireSequence: UInt64 = 0
+    private var nextLocalListRevision: UInt64 = 0
+    private var appliedLocalListRevision: UInt64 = 0
 
     #if os(macOS)
     private var wakeObserver: NSObjectProtocol?
@@ -2002,12 +2006,67 @@ class UTMRemoteData: UTMData {
     }
     #endif
 
+    private func beginRemoteListUpdate() -> UInt64 {
+        nextLocalListRevision &+= 1
+        return nextLocalListRevision
+    }
+
+    private func claimRemoteListApplication(
+        for server: UTMRemoteClient.Remote,
+        currentServer: UTMRemoteClient.Remote?,
+        wireSequence: UInt64,
+        localRevision: UInt64
+    ) -> Bool {
+        guard currentServer === server, !server.isClosed else {
+            return false
+        }
+        let connectionID = ObjectIdentifier(server)
+        if appliedListConnectionID != connectionID {
+            appliedListConnectionID = connectionID
+            appliedListWireSequence = wireSequence
+            appliedLocalListRevision = localRevision
+            return true
+        }
+        if wireSequence > 0 && appliedListWireSequence > 0 {
+            guard wireSequence > appliedListWireSequence else {
+                return false
+            }
+        } else {
+            guard localRevision > appliedLocalListRevision else {
+                return false
+            }
+        }
+        if wireSequence > appliedListWireSequence {
+            appliedListWireSequence = wireSequence
+        }
+        if localRevision > appliedLocalListRevision {
+            appliedLocalListRevision = localRevision
+        }
+        return true
+    }
+
     private func listRefreshFromRemote() async throws {
+        let localRevision = beginRemoteListUpdate()
+        guard let server = await remoteClient.server else {
+            throw UTMRemoteClient.ClientError.connectionClosed
+        }
+        #if !os(macOS)
+        if let capabilities = server.capabilities {
+            UTMCapabilities.current = capabilities
+        }
+        #endif
+        let snapshot = try await server.listVirtualMachinesSnapshot()
+        let items = try await server.getVirtualMachineInformation(for: snapshot.ids)
+        let currentServer = await remoteClient.server
+        guard claimRemoteListApplication(
+            for: server,
+            currentServer: currentServer,
+            wireSequence: snapshot.sequence,
+            localRevision: localRevision
+        ) else {
+            return
+        }
         #if os(macOS)
-        // this Mac's own capabilities stay what they are
-        let server = await remoteClient.server!
-        let ids = try await server.listVirtualMachines()
-        let items = try await server.getVirtualMachineInformation(for: ids)
         // a virtual machine keeps its object, and with it its window, on a connection made again
         let vms = items.map { item -> VMData in
             if let existing = virtualMachines.first(where: { $0.id == item.id }) as? VMRemoteData, existing.backend == item.backend {
@@ -2017,29 +2076,35 @@ class UTMRemoteData: UTMData {
             return VMRemoteData(fromRemoteItem: item)
         }
         #else
-        if let capabilities = await self.remoteClient.server.capabilities {
-            UTMCapabilities.current = capabilities
-        }
-        let ids = try await remoteClient.server.listVirtualMachines()
-        let items = try await remoteClient.server.getVirtualMachineInformation(for: ids)
         let openSessionVms = VMSessionState.allActiveSessions.values.map({ $0.vm })
         let vms = items.map { item in
             let wrapped = openSessionVms.first(where: { $0.id == item.id }) as? UTMRemoteSpiceVirtualMachine
             return VMRemoteData(fromRemoteItem: item, existingWrapped: wrapped)
         }
         #endif
-        await loadVirtualMachines(vms)
+        await loadVirtualMachines(vms, server: server, localRevision: localRevision, wireSequence: snapshot.sequence)
     }
 
-    private func loadVirtualMachines(_ vms: [VMData]) async {
+    private func loadVirtualMachines(
+        _ vms: [VMData],
+        server: UTMRemoteClient.Remote,
+        localRevision: UInt64,
+        wireSequence: UInt64
+    ) async {
         listReplace(with: vms)
+        let connectionID = ObjectIdentifier(server)
         for vm in vms {
+            guard !server.isClosed,
+                  appliedListConnectionID == connectionID,
+                  (wireSequence > 0 ? appliedListWireSequence == wireSequence : appliedLocalListRevision == localRevision) else {
+                break
+            }
             let remoteVM = vm as! VMRemoteData
             if remoteVM.isLoaded {
                 continue
             }
             do {
-                try await remoteVM.load(withRemoteServer: remoteClient.server)
+                try await remoteVM.load(withRemoteServer: server)
             } catch {
                 remoteVM.unavailableReason = error.localizedDescription
             }
@@ -2047,25 +2112,51 @@ class UTMRemoteData: UTMData {
         }
     }
 
-    func remoteListHasChanged(ids: [UUID]) async {
+    func remoteListHasChanged(
+        ids: [UUID],
+        from sourceServer: UTMRemoteClient.Remote? = nil,
+        wireSequence: UInt64 = 0
+    ) async {
+        let localRevision = beginRemoteListUpdate()
+        let activeServer = await remoteClient.server
+        if let sourceServer = sourceServer, sourceServer !== activeServer {
+            return
+        }
+        guard let server = sourceServer ?? activeServer, !server.isClosed else {
+            return
+        }
+        var fetchedItems: [UTMRemoteMessageServer.VirtualMachineInformation] = []
+        if !ids.isEmpty {
+            guard let items = try? await server.getVirtualMachineInformation(for: ids) else {
+                return
+            }
+            fetchedItems = items
+        }
+        let currentServer = await remoteClient.server
+        guard claimRemoteListApplication(
+            for: server,
+            currentServer: currentServer,
+            wireSequence: wireSequence,
+            localRevision: localRevision
+        ) else {
+            return
+        }
         var existing = virtualMachines.reduce(into: [:]) { partialResult, vm in
             partialResult[vm.id] = vm
         }
         // those listed already too: one renamed on the Mac keeps its ID
-        if !ids.isEmpty, let items = try? await remoteClient.server.getVirtualMachineInformation(for: ids) {
-            for item in items {
-                if let vm = existing[item.id] {
-                    (vm as? VMRemoteData)?.updateName(item.name)
-                    if let usesFlClash = item.usesFlClash {
-                        (vm as? VMRemoteData)?.usesFlClash = usesFlClash
-                    }
-                } else {
-                    existing[item.id] = VMRemoteData(fromRemoteItem: item)
+        for item in fetchedItems {
+            if let vm = existing[item.id] {
+                (vm as? VMRemoteData)?.updateName(item.name)
+                if let usesFlClash = item.usesFlClash {
+                    (vm as? VMRemoteData)?.usesFlClash = usesFlClash
                 }
+            } else {
+                existing[item.id] = VMRemoteData(fromRemoteItem: item)
             }
         }
         let vms = ids.compactMap({ existing[$0] })
-        await loadVirtualMachines(vms)
+        await loadVirtualMachines(vms, server: server, localRevision: localRevision, wireSequence: wireSequence)
     }
 
     func remoteQemuConfigurationHasChanged(id: UUID, configuration: UTMQemuConfiguration) async {

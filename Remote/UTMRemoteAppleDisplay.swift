@@ -1045,11 +1045,30 @@ final class UTMRemoteAppleDisplay: ObservableObject, Identifiable {
 
     // MARK: - From the Mac
 
-    func receiveAudio(_ audio: UTMRemoteMessageClient.DisplayAudio.Request) {
+    func receiveAudio(_ audio: UTMRemoteMessageClient.DisplayAudio.Request, from sourceServer: UTMRemoteClient.Remote? = nil) {
         // the packets, their framing and the rest of the message in; the empty reply out
         traffic.didReceive(audio.packets.reduce(0) { $0 + $1.count + 8 } + audio.magicCookie.count + 48 + UTMRemoteTrafficMeter.framing)
         traffic.didSend(UTMRemoteTrafficMeter.framing)
+        guard !audio.packets.isEmpty else {
+            Task { @MainActor [weak self] in
+                self?.recoverAudioAfterServerStall(from: sourceServer)
+            }
+            return
+        }
         audioPlayer.play(packets: audio.packets, sequence: audio.sequence, sampleRate: audio.sampleRate, channels: audio.channels, magicCookie: audio.magicCookie)
+    }
+
+    @MainActor
+    private func recoverAudioAfterServerStall(from sourceServer: UTMRemoteClient.Remote?) {
+        if let sourceServer = sourceServer, sourceServer !== server {
+            return
+        }
+        guard isOpen, !isClosed, !isPausedForBackground, !Self.isInBackground,
+              isAudioEnabled, Self.display(for: id) === self else {
+            audioPlayer.stop()
+            return
+        }
+        setAudioEnabled(true)
     }
 
     func receive(_ frame: Frame) {
