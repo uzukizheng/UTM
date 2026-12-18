@@ -2368,3 +2368,156 @@ rules:
     assert!(blocked_listener1.accept().is_err());
     assert!(blocked_listener2.accept().is_err());
 }
+
+fn answer_proxied_dns(guest: &Guest, proxy: &TcpListener, name: &[u8], ip: [u8; 4], ttl: u32) {
+    guest.udp((ROUTER, 53).into(), name);
+    let mut peer = socks_request(proxy);
+    let mut request = [0u8; 10];
+    peer.read_exact(&mut request).unwrap();
+    assert_eq!(&request[4..8], &[127, 0, 0, 1]);
+    peer.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    let mut len = [0u8; 2];
+    peer.read_exact(&mut len).unwrap();
+    let mut answer = vec![0; u16::from_be_bytes(len) as usize];
+    peer.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer[12..name.len()], &name[12..]);
+    answer[2] = 0x81;
+    answer[3] = 0x80;
+    answer[7] = 1;
+    answer[10] = 0;
+    answer[11] = 0;
+    answer.truncate(name.len());
+    answer.extend([0xc0, 12, 0, 1, 0, 1]);
+    answer.extend(ttl.to_be_bytes());
+    answer.extend([0, 4]);
+    answer.extend(ip);
+    peer.write_all(&(answer.len() as u16).to_be_bytes())
+        .unwrap();
+    peer.write_all(&answer).unwrap();
+    let packet = guest.receive();
+    let dns = parse_udp(&parse_ip(&packet[14..]).unwrap()).unwrap();
+    assert!(dns.payload.ends_with(&ip));
+}
+
+fn query_route(guest: &Guest, name: &str, port: &str) -> String {
+    guest
+        .0
+        .request(nodes::Request::Monitor(
+            serde_json::json!({"action": "route", "kind": port, "name": name}),
+        ))
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "BLOCKED".to_string())
+}
+
+#[test]
+fn normal_and_redir_host_modes_preserve_preceding_domain_proxy_rule_on_guest_tcp() {
+    for mode in ["redir-host", "normal"] {
+        // 1. Route decision check when followed by an IP-CIDR ,DIRECT rule.
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let yaml = format!(
+            "proxies:\n  - {{name: Exit, type: socks5, server: 127.0.0.1, port: {}}}\ndns:\n  enable: true\n  enhanced-mode: {mode}\n  nameserver: ['tcp://127.0.0.1:9953']\nrules:\n  - DOMAIN,vm.test,Exit\n  - IP-CIDR,10.20.0.0/16,DIRECT,no-resolve\n  - MATCH,REJECT",
+            proxy.local_addr().unwrap().port()
+        );
+        let guest = Guest::new(&yaml);
+        answer_proxied_dns(&guest, &proxy, PRIVACY_QUERY, [10, 20, 0, 44], 60);
+        let by_domain = query_route(&guest, "vm.test", "443");
+        let by_ip = query_route(&guest, "10.20.0.44", "443");
+        assert!(by_domain.contains("Exit"), "mode={mode} by_domain={by_domain}");
+        assert!(by_ip.contains("Exit"), "mode={mode} by_ip={by_ip}");
+
+        // 2. Actual guest NIC TCP flow check against competing loopback SOCKS proxies.
+        let exit = TcpListener::bind("127.0.0.1:0").unwrap();
+        let net = TcpListener::bind("127.0.0.1:0").unwrap();
+        let flow_yaml = format!(
+            "proxies:\n  - {{name: Exit, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: Net, type: socks5, server: 127.0.0.1, port: {}}}\ndns:\n  enable: true\n  enhanced-mode: {mode}\n  nameserver: ['tcp://127.0.0.1:9953']\nrules:\n  - DOMAIN,vm.test,Exit\n  - IP-CIDR,10.20.0.0/16,Net,no-resolve\n  - MATCH,REJECT",
+            exit.local_addr().unwrap().port(),
+            net.local_addr().unwrap().port()
+        );
+        let flow_guest = Guest::new(&flow_yaml);
+        answer_proxied_dns(&flow_guest, &exit, PRIVACY_QUERY, [10, 20, 0, 44], 60);
+        exit.set_nonblocking(true).unwrap();
+        net.set_nonblocking(true).unwrap();
+        flow_guest.connect(([10, 20, 0, 44], 443).into());
+        let deadline = Instant::now() + WAIT;
+        let (mut peer, which) = loop {
+            if let Ok((s, _)) = exit.accept() {
+                break (s, "Exit");
+            }
+            if let Ok((s, _)) = net.accept() {
+                break (s, "Net");
+            }
+            assert!(Instant::now() < deadline, "mode={mode} timed out waiting for guest TCP");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(WAIT)).unwrap();
+        peer.read_exact(&mut [0; 3]).unwrap();
+        peer.write_all(&[5, 0]).unwrap();
+        let mut hdr = [0u8; 4];
+        peer.read_exact(&mut hdr).unwrap();
+        let n = match hdr[3] {
+            1 => 4,
+            3 => {
+                let mut l = [0];
+                peer.read_exact(&mut l).unwrap();
+                l[0] as usize
+            }
+            _ => panic!("unexpected ATYP {}", hdr[3]),
+        };
+        let mut addr = vec![0u8; n + 2];
+        peer.read_exact(&mut addr).unwrap();
+        peer.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        let mut body = [0u8; 5];
+        peer.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"hello");
+        assert_eq!(which, "Exit", "mode={mode} routed guest TCP to IP-CIDR fallback instead of DOMAIN rule");
+    }
+}
+
+#[test]
+fn expired_and_flushed_redir_host_mappings_do_not_authorize_direct() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let yaml = format!(
+        "proxies:\n  - {{name: Exit, type: socks5, server: 127.0.0.1, port: {}}}\ndns:\n  enable: true\n  enhanced-mode: redir-host\n  nameserver: ['tcp://127.0.0.1:9953']\nrules:\n  - DOMAIN-KEYWORD,vm.test,DIRECT\n  - MATCH,Exit",
+        proxy.local_addr().unwrap().port()
+    );
+    let guest = Guest::new(&yaml);
+    assert!(query_route(&guest, "192.0.2.44", "443").contains("Exit"));
+
+    // 1. TTL = 1 expires naturally without needing a manual flush.
+    answer_proxied_dns(&guest, &proxy, PRIVACY_QUERY, [192, 0, 2, 44], 1);
+    assert!(query_route(&guest, "192.0.2.44", "443").contains("DIRECT"));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        if query_route(&guest, "192.0.2.44", "443").contains("Exit") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        query_route(&guest, "192.0.2.44", "443").contains("Exit"),
+        "TTL=1 reverse mapping did not expire"
+    );
+
+    // 2. Clear upstream stale-while-revalidate cache, issue a long-TTL mapping (60s) on a new
+    //    address 192.0.2.77, and verify Monitor flush immediately invalidates it too.
+    assert_eq!(
+        guest
+            .0
+            .request(nodes::Request::Monitor(serde_json::json!({"action": "flush"}))),
+        Some(serde_json::json!(true))
+    );
+    answer_proxied_dns(&guest, &proxy, PRIVACY_QUERY, [192, 0, 2, 77], 60);
+    assert!(query_route(&guest, "192.0.2.77", "443").contains("DIRECT"));
+    assert!(query_route(&guest, "192.0.2.44", "443").contains("Exit"));
+    assert_eq!(
+        guest
+            .0
+            .request(nodes::Request::Monitor(serde_json::json!({"action": "flush"}))),
+        Some(serde_json::json!(true))
+    );
+    assert!(
+        query_route(&guest, "192.0.2.77", "443").contains("Exit"),
+        "Monitor flush did not clear active reverse DNS mapping"
+    );
+}

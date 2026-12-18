@@ -450,9 +450,158 @@
      }
  
      pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
+@@ -254,6 +254,7 @@
+ 
+     pub fn clear_cache(&self) {
+         self.system.flush();
++        self.clear_mappings();
+         self.clear_groups();
+     }
+ 
+@@ -265,9 +266,17 @@
+     pub fn reset_connections_and_clear_cache(&self) {
+         self.system.flush();
+         self.reset_clients();
++        self.clear_mappings();
+         self.clear_groups();
+     }
+ 
++    fn clear_mappings(&self) {
++        self.enhancer.clear_mapping();
++        if let Some(own) = &self.own {
++            own.clear_mappings();
++        }
++    }
++
+     fn clear_groups(&self) {
+         for group in self.groups() {
+             group.clear_cache();
 --- a/crates/dns/src/enhance.rs
 +++ b/crates/dns/src/enhance.rs
-@@ -157,8 +157,11 @@
+@@ -1,6 +1,7 @@
+ use std::io;
+ use std::net::IpAddr;
+ use std::sync::Mutex;
++use std::time::{Duration, Instant};
+ 
+ use concord_common::dial::DnsHop;
+ use concord_common::query_trail::traced;
+@@ -23,10 +24,34 @@
+ const MAPPING_SIZE: usize = 4096;
+ const FAKE_RECORD_TTL: u32 = 600;
+ const HOSTS_TTL: u32 = 10;
++const ZERO_TTL_MAPPING_GRACE: Duration = Duration::from_millis(500);
+ 
+-/// The name each answered address was asked for, and the record that answered it.
+-type Mapping = LruCache<IpAddr, (Host, Option<u64>)>;
++#[derive(Clone)]
++pub(crate) struct MappedHost {
++    host: Host,
++    query: Option<u64>,
++    expires_at: Option<Instant>,
++}
+ 
++impl MappedHost {
++    fn is_expired(&self, now: Instant) -> bool {
++        self.expires_at.is_some_and(|exp| now >= exp)
++    }
++}
++
++fn ttl_expiry(now: Instant, ttl: u32) -> Instant {
++    let lifetime = if ttl == 0 {
++        ZERO_TTL_MAPPING_GRACE
++    } else {
++        Duration::from_secs(u64::from(ttl))
++    };
++    now.checked_add(lifetime)
++        .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365))
++}
++
++/// The name each answered address was asked for, the record that answered it, and when its TTL expires.
++type Mapping = LruCache<IpAddr, MappedHost>;
++
+ /// What fake-ip and redir-host add on top of the plain resolver: the pools, the
+ /// address-to-name memory the tunnel reads, and the filter.
+ pub(crate) struct Enhancer {
+@@ -60,23 +85,57 @@
+     }
+ 
+     pub(crate) fn insert_mapping(&self, ip: IpAddr, host: &str, query: Option<u64>) {
+-        self.insert_mappings([ip], host, query);
++        if let Some(mapping) = &self.mapping {
++            lock(mapping).insert(
++                ip,
++                MappedHost {
++                    host: Host::from(host),
++                    query,
++                    expires_at: None,
++                },
++            );
++        }
+     }
+ 
+-    fn insert_mappings(
++    pub(crate) fn insert_mapping_with_ttl(
+         &self,
+-        ips: impl IntoIterator<Item = IpAddr>,
++        ip: IpAddr,
+         host: &str,
+         query: Option<u64>,
++        ttl: u32,
+     ) {
++        self.insert_mappings_with_ttl([(ip, ttl)], host, query);
++    }
++
++    fn insert_mappings_with_ttl(
++        &self,
++        ips: impl IntoIterator<Item = (IpAddr, u32)>,
++        host: &str,
++        query: Option<u64>,
++    ) {
+         if let Some(mapping) = &self.mapping {
++            let now = Instant::now();
++            let host = Host::from(host);
+             let mut mapping = lock(mapping);
+-            for ip in ips {
+-                mapping.insert(ip, (Host::from(host), query));
++            for (ip, ttl) in ips {
++                mapping.insert(
++                    ip,
++                    MappedHost {
++                        host: host.clone(),
++                        query,
++                        expires_at: Some(ttl_expiry(now, ttl)),
++                    },
++                );
+             }
+         }
+     }
+ 
++    pub(crate) fn clear_mapping(&self) {
++        if let Some(mapping) = &self.mapping {
++            lock(mapping).clear();
++        }
++    }
++
+     pub(crate) fn fake_ip_enabled(&self) -> bool {
+         self.mode == DnsMode::FakeIp
+     }
+@@ -90,10 +149,13 @@
+         if let (Some(mine), Some(theirs)) = (&self.mapping, &old.mapping)
+             && !std::ptr::eq(mine, theirs)
+         {
++            let now = Instant::now();
+             let mut mine = lock(mine);
+             let theirs = lock(theirs);
+             for (ip, entry) in theirs.entries_oldest_first() {
+-                mine.insert(ip, entry.clone());
++                if !entry.is_expired(now) {
++                    mine.insert(ip, entry.clone());
++                }
+             }
+         }
+         [(&self.pool4, &old.pool4), (&self.pool6, &old.pool6)]
+@@ -157,8 +219,11 @@
      pub(crate) async fn serve(&self, req: &Message, origin: Origin) -> io::Result<Message> {
          let asked = Asked::of(req)?;
          let query = asked.query();
@@ -465,7 +614,27 @@
              msg::query_domain(query)
          } else {
              String::new()
-@@ -237,9 +240,14 @@
+@@ -207,6 +272,9 @@
+         if let Some(mut resp) = self.scripts.kept_reply(script, host, query.query_type) {
+             resp.metadata.id = req.metadata.id;
+             resp.queries = req.queries.clone();
++            if msg::is_ip_request(query) {
++                self.record_response_mappings(&resp, host, None);
++            }
+             return Ok(Some(resp));
+         }
+         let generation = self.scripts.generation();
+@@ -222,6 +290,9 @@
+                 resp = self
+                     .ask_script_servers(script, host, generation, &servers, req, initiator)
+                     .await?;
++                if msg::is_ip_request(query) {
++                    self.record_response_mappings(&resp, host, None);
++                }
+             }
+             DnsScriptAnswer::Resolve => return Ok(None),
+         }
+@@ -237,9 +308,14 @@
          let query = asked.query();
          let mut resp = msg::empty_answer(asked.message());
          match query.query_type {
@@ -481,7 +650,16 @@
              RecordType::CNAME => {
                  if let Some(cname) = msg::cname_record(&query.name, HOSTS_TTL, &record.domain) {
                      resp.answers.insert(0, cname);
-@@ -290,6 +298,9 @@
+@@ -269,7 +345,7 @@
+                 _ => continue,
+             }
+             if let Some(host) = host {
+-                self.enhancer.insert_mapping(*ip, host, None);
++                self.enhancer.insert_mapping_with_ttl(*ip, host, None, ttl);
+             }
+         }
+     }
+@@ -290,6 +366,9 @@
              return answer;
          }
          let en = &self.enhancer;
@@ -491,6 +669,52 @@
          let mut strip_hints = false;
          if en.mode == DnsMode::FakeIp {
              if en
+@@ -305,7 +384,7 @@
+                 return Ok(resp);
+             }
+         }
+-        let mut resp = if en.mode == DnsMode::Normal {
++        let mut resp = if en.mapping.is_none() {
+             self.resolve_asked(asked, origin).await?
+         } else {
+             self.resolve_mapped(asked, host, initiator).await?
+@@ -354,13 +433,17 @@
+         let (resp, queries) = traced(self.resolve_asked(asked, Origin::Listener(initiator))).await;
+         let resp = resp?;
+         if msg::is_ip_request(asked.query()) {
+-            let ips = msg::ips_in(&resp).filter(|ip| concord_platform::is_global_unicast(*ip));
+-            self.enhancer
+-                .insert_mappings(ips, host, queries.last().copied());
++            self.record_response_mappings(&resp, host, queries.last().copied());
+         }
+         Ok(resp)
+     }
+ 
++    fn record_response_mappings(&self, resp: &Message, host: &str, query: Option<u64>) {
++        let ips =
++            msg::ips_with_ttl_in(resp).filter(|(ip, _)| concord_platform::is_global_unicast(*ip));
++        self.enhancer.insert_mappings_with_ttl(ips, host, query);
++    }
++
+     async fn resolve_asked(&self, asked: &Asked<'_>, origin: Origin) -> io::Result<Message> {
+         let req = asked.message();
+         let qtype = asked.query().query_type;
+@@ -407,8 +490,14 @@
+             return Some((host, None));
+         }
+         let mapping = self.enhancer.mapping.as_ref()?;
++        let now = Instant::now();
+         let mut mapping = lock(mapping);
+-        mapping.get(&ip).map(|(host, query)| (host.clone(), *query))
++        let entry = mapping.get(&ip)?;
++        if entry.is_expired(now) {
++            mapping.remove(&ip);
++            return None;
++        }
++        Some((entry.host.clone(), entry.query))
+     }
+ 
+     pub(crate) fn fake_ip_host(&self, ip: IpAddr) -> Option<Host> {
 --- a/crates/dns/src/hosts.rs
 +++ b/crates/dns/src/hosts.rs
 @@ -153,6 +153,7 @@
@@ -573,6 +797,33 @@
  pub use engine::{DnsMemory, Resolver, ResolverDeps};
  pub use fakeip::FakeIpPool;
  pub use hosts::{HostValue, Hosts};
+--- a/crates/dns/src/msg.rs
++++ b/crates/dns/src/msg.rs
+@@ -169,6 +169,24 @@
+         RData::A(A(ip)) => Some(unmap(IpAddr::V4(*ip))),
+         RData::AAAA(AAAA(ip)) => Some(unmap(IpAddr::V6(*ip))),
+         _ => None,
++    })
++}
++
++pub fn ips_with_ttl_in(msg: &Message) -> impl Iterator<Item = (IpAddr, u32)> {
++    let cname_cap = msg
++        .answers
++        .iter()
++        .filter(|record| matches!(record.data, RData::CNAME(_)))
++        .map(|record| record.ttl)
++        .min();
++    msg.answers.iter().filter_map(move |record| {
++        let ip = match &record.data {
++            RData::A(A(ip)) => unmap(IpAddr::V4(*ip)),
++            RData::AAAA(AAAA(ip)) => unmap(IpAddr::V6(*ip)),
++            _ => return None,
++        };
++        let ttl = cname_cap.map_or(record.ttl, |cap| record.ttl.min(cap));
++        Some((ip, ttl))
+     })
+ }
+ 
 --- a/crates/dns/src/resolver.rs
 +++ b/crates/dns/src/resolver.rs
 @@ -269,6 +269,7 @@
@@ -820,22 +1071,6 @@
      }
  
      pub fn info(&self) -> &OutboundInfo {
---- a/crates/group/src/outbounds/build.rs
-+++ b/crates/group/src/outbounds/build.rs
-@@ -308,10 +308,12 @@
-                     ConfigError::new(format!("proxy {} is the duplicate name", def.name)).into(),
-                 );
-             }
-+            let dialer = (!def.common.dialer_proxy.is_empty())
-+                .then(|| Arc::from(def.common.dialer_proxy.as_str()));
-             let (name, entry) = match factory.build_def(&def) {
-                 Ok(outbound) => {
-                     let name = outbound.info().name.clone();
--                    (name, Entry::Leaf(Leaf::new(outbound, None)))
-+                    (name, Entry::Leaf(Leaf::with_dialer(outbound, None, dialer)))
-                 }
-                 Err(failure) => {
-                     profile
 --- a/crates/group/src/outbounds.rs
 +++ b/crates/group/src/outbounds.rs
 @@ -389,6 +389,133 @@
@@ -972,6 +1207,22 @@
      /// After the leaf, each hop already denotes a configured group, even if a provider now shadows it.
      fn chain_group(&self, name: &str) -> Option<&Arc<Group>> {
          match self.table.get(name)? {
+--- a/crates/group/src/outbounds/build.rs
++++ b/crates/group/src/outbounds/build.rs
+@@ -308,10 +308,12 @@
+                     ConfigError::new(format!("proxy {} is the duplicate name", def.name)).into(),
+                 );
+             }
++            let dialer = (!def.common.dialer_proxy.is_empty())
++                .then(|| Arc::from(def.common.dialer_proxy.as_str()));
+             let (name, entry) = match factory.build_def(&def) {
+                 Ok(outbound) => {
+                     let name = outbound.info().name.clone();
+-                    (name, Entry::Leaf(Leaf::new(outbound, None)))
++                    (name, Entry::Leaf(Leaf::with_dialer(outbound, None, dialer)))
+                 }
+                 Err(failure) => {
+                     profile
 --- a/crates/group/src/provider/mod.rs
 +++ b/crates/group/src/provider/mod.rs
 @@ -124,15 +124,20 @@

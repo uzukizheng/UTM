@@ -631,6 +631,159 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn default_fakeip_split_dns_reverse_mapping_expires_and_flushes_without_losing_fake_ips() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network};
+                        use std::sync::atomic::{AtomicU8, Ordering};
+
+                        static LAST: AtomicU8 = AtomicU8::new(44);
+                        static TTL: AtomicU8 = AtomicU8::new(1);
+                        fn mocked_resolver(
+                            name: &str,
+                            _class: u16,
+                            kind: u16,
+                        ) -> io::Result<Message> {
+                            assert_eq!(name, "app.corp.test");
+                            assert_eq!(kind, 1);
+                            let mut answer = question(name, RecordType::A);
+                            answer.metadata.message_type = MessageType::Response;
+                            answer.add_answer(Record::from_rdata(
+                                answer.queries[0].name.clone(),
+                                u32::from(TTL.load(Ordering::SeqCst)),
+                                hickory_proto::rr::RData::A(A::new(
+                                    192,
+                                    0,
+                                    2,
+                                    LAST.load(Ordering::SeqCst),
+                                )),
+                            ));
+                            Ok(answer)
+                        }
+
+                        LAST.store(44, Ordering::SeqCst);
+                        TTL.store(1, Ordering::SeqCst);
+
+                        let profile = "proxies:\n  - {name: Exit, type: socks5, server: 127.0.0.1, port: 1}\nrules:\n  - DOMAIN-SUFFIX,corp.test,DIRECT\n  - DOMAIN,proxied.example,Exit\n  - MATCH,Exit";
+                        let engine = Engine::new(EngineConfig {
+                            platform: Arc::new(NativePlatform::new()),
+                            android: false,
+                            sink: Arc::new(NullSink),
+                        });
+                        let home = tempfile::tempdir().unwrap();
+                        let mut settings = crate::protection::Protection::default();
+                        settings.source.trusted_rules = usize::MAX;
+                        let (raw, policy) = settings.prepare(profile.as_bytes()).unwrap();
+                        let tunnel = engine.packet_tunnel();
+                        let mut host = Resolver::new(policy.domains);
+                        host.lookup = mocked_resolver;
+                        tunnel.stage_packet_policy(policy.packet, Some(Arc::new(host)));
+                        engine
+                            .init_async(home.path().to_str().unwrap(), 0)
+                            .await
+                            .unwrap();
+                        crate::install(&engine, raw, Default::default())
+                            .await
+                            .unwrap();
+
+                        let runtime = tunnel.runtime().unwrap();
+                        let dns = &runtime.dns;
+                        assert!(dns.fake_ip_enabled());
+
+                        // Allocate a Fake-IP for a proxied domain and verify it survives DNS cache flush.
+                        let fake_q = question("proxied.example", RecordType::A).to_vec().unwrap();
+                        let fake_msg = Message::from_vec(
+                            &dns.handle_query_udp(&fake_q, Initiator::App).await.unwrap(),
+                        )
+                        .unwrap();
+                        let fake_ip: std::net::IpAddr =
+                            fake_msg.answers[0].data.to_string().parse().unwrap();
+                        assert!(dns.is_fake_ip(fake_ip));
+
+                        let route = |target: &str| {
+                            let mut inbound = InboundInfo::new(InboundKind::Tun);
+                            inbound.name = Arc::from("UTM");
+                            tunnel.explain_flow(concord_tunnel::ExplainFlow {
+                                meta: FlowMeta {
+                                    network: Network::Tcp,
+                                    inbound,
+                                    src: "192.168.127.2:40102".parse().unwrap(),
+                                    dst: Address::new(target, 443),
+                                    dscp: 0,
+                                },
+                                dst_ip: None,
+                                sniff_host: None,
+                                dscp: 0,
+                                process: None,
+                            })
+                        };
+
+                        // 1. Before querying app.corp.test, raw 192.0.2.44 falls through to MATCH,Exit.
+                        assert_eq!(route("192.0.2.44").await.unwrap().target, "Exit");
+
+                        // 2. Split-DNS returns 192.0.2.44 with TTL = 1 -> reverse mapping authorizes DIRECT.
+                        let q = question("app.corp.test", RecordType::A).to_vec().unwrap();
+                        let r1 = Message::from_vec(
+                            &dns.handle_query_udp(&q, Initiator::App).await.unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(r1.answers[0].data.to_string(), "192.0.2.44");
+                        assert_eq!(r1.answers[0].ttl, 1);
+                        assert_eq!(route("192.0.2.44").await.unwrap().target, "DIRECT");
+
+                        // 3. Once the 1s TTL expires, hot-reloading the profile must NOT migrate
+                        //    expired reverse mappings via patch_from, while preserving Fake-IP pools.
+                        tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+                        let (reloaded_raw, reloaded_policy) =
+                            settings.prepare(profile.as_bytes()).unwrap();
+                        let mut reloaded_host = Resolver::new(reloaded_policy.domains);
+                        reloaded_host.lookup = mocked_resolver;
+                        tunnel.stage_packet_policy(
+                            reloaded_policy.packet,
+                            Some(Arc::new(reloaded_host)),
+                        );
+                        crate::install(&engine, reloaded_raw, Default::default())
+                            .await
+                            .unwrap();
+                        assert_eq!(route("192.0.2.44").await.unwrap().target, "Exit");
+
+                        // 4. Re-query with long TTL (60s) on a new address 192.0.2.77 -> DIRECT, then
+                        //    clear_dns_cache() immediately invalidates 192.0.2.77 while preserving Fake-IPs.
+                        let runtime = tunnel.runtime().unwrap();
+                        let dns = &runtime.dns;
+                        LAST.store(77, Ordering::SeqCst);
+                        TTL.store(60, Ordering::SeqCst);
+                        let r2 = Message::from_vec(
+                            &dns.handle_query_udp(&q, Initiator::App).await.unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(r2.answers[0].data.to_string(), "192.0.2.77");
+                        assert_eq!(route("192.0.2.77").await.unwrap().target, "DIRECT");
+                        assert_eq!(route("192.0.2.44").await.unwrap().target, "Exit");
+
+                        engine.clear_dns_cache();
+                        assert_eq!(route("192.0.2.77").await.unwrap().target, "Exit");
+                        assert_eq!(
+                            dns.fake_ip_reverse(fake_ip).as_deref(),
+                            Some("proxied.example"),
+                            "Fake-IP pool must remain usable for guest sockets across reloads and DNS cache flushes"
+                        );
+
+                        engine.shutdown().await;
+                    });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn boundaries_and_exact_names_are_explicit() {
         let yaml = b"rules:\n  - DOMAIN-SUFFIX,corp.test,DIRECT\n  - DOMAIN,service.other.test,DIRECT\n  - DOMAIN-SUFFIX,dev.test,DIRECT\n  - MATCH,DIRECT";
         let (list, _) =

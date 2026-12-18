@@ -172,6 +172,24 @@ pub fn ips_in(msg: &Message) -> impl Iterator<Item = IpAddr> {
     })
 }
 
+pub fn ips_with_ttl_in(msg: &Message) -> impl Iterator<Item = (IpAddr, u32)> {
+    let cname_cap = msg
+        .answers
+        .iter()
+        .filter(|record| matches!(record.data, RData::CNAME(_)))
+        .map(|record| record.ttl)
+        .min();
+    msg.answers.iter().filter_map(move |record| {
+        let ip = match &record.data {
+            RData::A(A(ip)) => unmap(IpAddr::V4(*ip)),
+            RData::AAAA(AAAA(ip)) => unmap(IpAddr::V6(*ip)),
+            _ => return None,
+        };
+        let ttl = cname_cap.map_or(record.ttl, |cap| record.ttl.min(cap));
+        Some((ip, ttl))
+    })
+}
+
 /// The first `ech` parameter among the answer's HTTPS records, in answer order.
 pub fn ech_config_list(msg: &Message) -> Option<Vec<u8>> {
     msg.answers.iter().find_map(|record| match &record.data {

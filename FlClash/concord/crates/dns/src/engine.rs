@@ -254,6 +254,7 @@ impl Resolver {
 
     pub fn clear_cache(&self) {
         self.system.flush();
+        self.clear_mappings();
         self.clear_groups();
     }
 
@@ -265,7 +266,15 @@ impl Resolver {
     pub fn reset_connections_and_clear_cache(&self) {
         self.system.flush();
         self.reset_clients();
+        self.clear_mappings();
         self.clear_groups();
+    }
+
+    fn clear_mappings(&self) {
+        self.enhancer.clear_mapping();
+        if let Some(own) = &self.own {
+            own.clear_mappings();
+        }
     }
 
     fn clear_groups(&self) {

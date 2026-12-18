@@ -1,6 +1,7 @@
 use std::io;
 use std::net::IpAddr;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use concord_common::dial::DnsHop;
 use concord_common::query_trail::traced;
@@ -23,9 +24,33 @@ use std::sync::Arc;
 const MAPPING_SIZE: usize = 4096;
 const FAKE_RECORD_TTL: u32 = 600;
 const HOSTS_TTL: u32 = 10;
+const ZERO_TTL_MAPPING_GRACE: Duration = Duration::from_millis(500);
 
-/// The name each answered address was asked for, and the record that answered it.
-type Mapping = LruCache<IpAddr, (Host, Option<u64>)>;
+#[derive(Clone)]
+pub(crate) struct MappedHost {
+    host: Host,
+    query: Option<u64>,
+    expires_at: Option<Instant>,
+}
+
+impl MappedHost {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
+}
+
+fn ttl_expiry(now: Instant, ttl: u32) -> Instant {
+    let lifetime = if ttl == 0 {
+        ZERO_TTL_MAPPING_GRACE
+    } else {
+        Duration::from_secs(u64::from(ttl))
+    };
+    now.checked_add(lifetime)
+        .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365))
+}
+
+/// The name each answered address was asked for, the record that answered it, and when its TTL expires.
+type Mapping = LruCache<IpAddr, MappedHost>;
 
 /// What fake-ip and redir-host add on top of the plain resolver: the pools, the
 /// address-to-name memory the tunnel reads, and the filter.
@@ -60,20 +85,54 @@ impl Enhancer {
     }
 
     pub(crate) fn insert_mapping(&self, ip: IpAddr, host: &str, query: Option<u64>) {
-        self.insert_mappings([ip], host, query);
+        if let Some(mapping) = &self.mapping {
+            lock(mapping).insert(
+                ip,
+                MappedHost {
+                    host: Host::from(host),
+                    query,
+                    expires_at: None,
+                },
+            );
+        }
     }
 
-    fn insert_mappings(
+    pub(crate) fn insert_mapping_with_ttl(
         &self,
-        ips: impl IntoIterator<Item = IpAddr>,
+        ip: IpAddr,
+        host: &str,
+        query: Option<u64>,
+        ttl: u32,
+    ) {
+        self.insert_mappings_with_ttl([(ip, ttl)], host, query);
+    }
+
+    fn insert_mappings_with_ttl(
+        &self,
+        ips: impl IntoIterator<Item = (IpAddr, u32)>,
         host: &str,
         query: Option<u64>,
     ) {
         if let Some(mapping) = &self.mapping {
+            let now = Instant::now();
+            let host = Host::from(host);
             let mut mapping = lock(mapping);
-            for ip in ips {
-                mapping.insert(ip, (Host::from(host), query));
+            for (ip, ttl) in ips {
+                mapping.insert(
+                    ip,
+                    MappedHost {
+                        host: host.clone(),
+                        query,
+                        expires_at: Some(ttl_expiry(now, ttl)),
+                    },
+                );
             }
+        }
+    }
+
+    pub(crate) fn clear_mapping(&self) {
+        if let Some(mapping) = &self.mapping {
+            lock(mapping).clear();
         }
     }
 
@@ -90,10 +149,13 @@ impl Enhancer {
         if let (Some(mine), Some(theirs)) = (&self.mapping, &old.mapping)
             && !std::ptr::eq(mine, theirs)
         {
+            let now = Instant::now();
             let mut mine = lock(mine);
             let theirs = lock(theirs);
             for (ip, entry) in theirs.entries_oldest_first() {
-                mine.insert(ip, entry.clone());
+                if !entry.is_expired(now) {
+                    mine.insert(ip, entry.clone());
+                }
             }
         }
         [(&self.pool4, &old.pool4), (&self.pool6, &old.pool6)]
@@ -210,6 +272,9 @@ impl Resolver {
         if let Some(mut resp) = self.scripts.kept_reply(script, host, query.query_type) {
             resp.metadata.id = req.metadata.id;
             resp.queries = req.queries.clone();
+            if msg::is_ip_request(query) {
+                self.record_response_mappings(&resp, host, None);
+            }
             return Ok(Some(resp));
         }
         let generation = self.scripts.generation();
@@ -225,6 +290,9 @@ impl Resolver {
                 resp = self
                     .ask_script_servers(script, host, generation, &servers, req, initiator)
                     .await?;
+                if msg::is_ip_request(query) {
+                    self.record_response_mappings(&resp, host, None);
+                }
             }
             DnsScriptAnswer::Resolve => return Ok(None),
         }
@@ -277,7 +345,7 @@ impl Resolver {
                 _ => continue,
             }
             if let Some(host) = host {
-                self.enhancer.insert_mapping(*ip, host, None);
+                self.enhancer.insert_mapping_with_ttl(*ip, host, None, ttl);
             }
         }
     }
@@ -316,7 +384,7 @@ impl Resolver {
                 return Ok(resp);
             }
         }
-        let mut resp = if en.mode == DnsMode::Normal {
+        let mut resp = if en.mapping.is_none() {
             self.resolve_asked(asked, origin).await?
         } else {
             self.resolve_mapped(asked, host, initiator).await?
@@ -365,11 +433,15 @@ impl Resolver {
         let (resp, queries) = traced(self.resolve_asked(asked, Origin::Listener(initiator))).await;
         let resp = resp?;
         if msg::is_ip_request(asked.query()) {
-            let ips = msg::ips_in(&resp).filter(|ip| concord_platform::is_global_unicast(*ip));
-            self.enhancer
-                .insert_mappings(ips, host, queries.last().copied());
+            self.record_response_mappings(&resp, host, queries.last().copied());
         }
         Ok(resp)
+    }
+
+    fn record_response_mappings(&self, resp: &Message, host: &str, query: Option<u64>) {
+        let ips =
+            msg::ips_with_ttl_in(resp).filter(|(ip, _)| concord_platform::is_global_unicast(*ip));
+        self.enhancer.insert_mappings_with_ttl(ips, host, query);
     }
 
     async fn resolve_asked(&self, asked: &Asked<'_>, origin: Origin) -> io::Result<Message> {
@@ -418,8 +490,14 @@ impl Resolver {
             return Some((host, None));
         }
         let mapping = self.enhancer.mapping.as_ref()?;
+        let now = Instant::now();
         let mut mapping = lock(mapping);
-        mapping.get(&ip).map(|(host, query)| (host.clone(), *query))
+        let entry = mapping.get(&ip)?;
+        if entry.is_expired(now) {
+            mapping.remove(&ip);
+            return None;
+        }
+        Some((entry.host.clone(), entry.query))
     }
 
     pub(crate) fn fake_ip_host(&self, ip: IpAddr) -> Option<Host> {
